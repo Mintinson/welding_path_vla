@@ -514,6 +514,8 @@ class DeploymentConfig:
         record_video: 是否记录全局与腕部相机视频。
         action_steps: 每次动作块预测后连续执行的动作数；``None`` 保留 checkpoint 配置。
         inference_steps: Flow Matching 去噪步数；``None`` 保留 checkpoint 配置。
+        profile: 记录每条 rollout 的阶段耗时和实际动作块复用率。
+        scene_limit: scene 模式每任务最多运行前 N 个固定场景；None 保留完整场景库。
     """
 
     mode: str = "scene"
@@ -528,6 +530,8 @@ class DeploymentConfig:
     record_video: bool = True
     action_steps: int | None = None
     inference_steps: int | None = None
+    profile: bool = False
+    scene_limit: int | None = None
     # PAIR 部署消融：保留已训练的 Bridge，只将注入动作流的残差置零。
     zero_pair_residual: bool = False
     max_ik_residual: float | None = None
@@ -804,6 +808,8 @@ class AppConfig:
             raise ValueError("deployment counts must be positive")
         if self.deployment.mode not in {"scene", "random"}:
             raise ValueError("deployment.mode must be scene or random")
+        if self.deployment.scene_limit is not None and self.deployment.scene_limit < 1:
+            raise ValueError("deployment.scene_limit must be positive or null")
         if any(
             value is not None and value < 1
             for value in (

@@ -236,4 +236,7 @@ deployment:
   # null 保留 checkpoint 的推理参数；部署时可用 CLI 单独覆盖，不影响训练配置。
   action_steps: null
   inference_steps: null
+  # 诊断时先限制为一个固定场景；正式评估保持 scene_limit: null。
+  profile: false
+  scene_limit: null
   max_target_increment_m: 0.025

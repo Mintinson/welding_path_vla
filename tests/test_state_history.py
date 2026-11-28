@@ -140,9 +140,11 @@ def test_runtime_records_every_tick_with_eight_step_action_queue():
             replace(base, timestamp=time, state=state_sequence([time])[0].numpy())
         )
     assert len(batches) == 2
+    assert runtime.prediction_count == 2
     torch.testing.assert_close(batches[-1][OBS_STATE][0], state_sequence([0, 4 / 30, 8 / 30]))
     assert not batches[-1][f"{OBS_STATE}_is_pad"].any()
     runtime.discard_pending_actions()
+    assert runtime.queue_clear_count == 1
     assert runtime.state_history.samples
     # 直接调用 observation_sample 也会记录；重复时间不会增加缓冲长度。
     latest = replace(base, timestamp=8 / 30)
@@ -154,11 +156,13 @@ def test_runtime_records_every_tick_with_eight_step_action_queue():
         replace(base, timestamp=time, state=state_sequence([time])[0].numpy())
     )
     assert chunk.shape == (8, 9) and not runtime.action_queue
+    assert runtime.prediction_count == 3
     torch.testing.assert_close(batches[-1][OBS_STATE][0], state_sequence([1 / 30, 5 / 30, time]))
     runtime.preprocessor = SimpleNamespace(reset=lambda: None)
     runtime.postprocessor = SimpleNamespace(reset=lambda: None)
     runtime.reset()
     assert not runtime.state_history.samples and not runtime.action_queue
+    assert runtime.prediction_count == 0 and runtime.queue_clear_count == 0
 
 
 def test_dataset_factory_changes_only_state_and_restores_itself():

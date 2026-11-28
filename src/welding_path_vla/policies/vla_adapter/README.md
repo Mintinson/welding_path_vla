@@ -37,6 +37,10 @@ policy:
 VLA-Adapter 策略本身不调用 `torch.compile`。旧 checkpoint 中的 `compile_model` 和
 `compile_mode` 字段仅用于兼容配置加载，不再触发策略内部编译。
 
+Flow 推理在每个动作块内复用不变的 Bridge 条件 K/V、RoPE 和 mask；新观测重新计算，
+不改变积分步数、精度、训练梯度或 checkpoint 权重格式。
+部署阶段计时和单场景诊断用法见[部署耗时诊断](../../../../docs/simulation-deployment.md#13-部署耗时诊断与-vla-adapter-flow-加速)。
+
 训练默认冻结视觉编码器和 Qwen 基座原权重，对 Qwen 和视觉编码器的线性层应用 rank-64
 LoRA；ActionQuery、状态投影、完整 Bridge、动作头和 Prismatic projector 作为 checkpoint
 的完整模块保存。`use_vision_lora: false` 可用于视觉冻结消融，不会关闭 Qwen LoRA。

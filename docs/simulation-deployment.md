@@ -104,7 +104,9 @@ includes:
 | `deployment.output_root` | checkpoint 实验目录的公共根目录，固定为 `outputs/deploy` |
 | `deployment.scene_bank_path` | 固定场景清单路径；随机模式不读取 |
 | `deployment.include_tasks` | scene 和 random 模式通用的任务 ID 过滤器；空列表表示全部任务，不会改变 `deployment.mode` |
-| `deployment.episodes` | 连续执行的 episode 数量 |
+| `deployment.episodes` | random 模式连续执行的 episode 数量；scene 模式不使用此字段 |
+| `deployment.scene_limit` | scene 模式每任务只运行前 N 个固定场景；默认 null，执行全部场景 |
+| `deployment.profile` | 将阶段耗时、实际预测次数与动作复用率写入 episode summary |
 | `deployment.max_steps` | 每条 episode 的最大策略步数 |
 | `deployment.seed` | 随机模式第 0 条 episode 的随机种子 |
 | `deployment.record_video` | 是否录制全局与腕部相机视频 |
@@ -535,3 +537,71 @@ GPU 时可能污染渲染缓冲区，因此默认让策略在 GPU 0 推理、EGL
 
 不同策略对比时，应保持任务配置、seed、episode 数、相机、`relative_action` 语义、自然退出
 条件和论文评估阈值一致。模型特有的图像尺寸、tokenizer 和去噪步数由各自 checkpoint 保持。
+
+## 13. 部署耗时诊断与 VLA-Adapter Flow 加速
+
+先用一个固定场景定位瓶颈，避免每次诊断都跑完整的 25 场景。
+
+`configs/vla_adapter_flow.yaml` 继承 `configs/policies/vla_adapter.yaml` 中的
+`deployment.max_steps=3300`。只筛选 `pipe_bottom` 不会改变它；25 个场景若全部 timeout，
+最多执行 82,500 个策略步。默认是一个 runtime 串行执行场景，GPU 0 推理、GPU 1 渲染，
+没有把两张 A100 合起来执行单次预测。
+
+服务器在已激活的 `welding_vla` 环境中运行以下命令；本机通过 `pixi run --as-is` 执行：
+
+```bash
+python scripts/deploy_simulation_policy.py \
+  --config_path=configs/vla_adapter_flow.yaml \
+  --policy.checkpoint=outputs/train_v2/vla_adapter_pipe_bottom/checkpoints/180000/pretrained_model \
+  --deployment.include_tasks='["pipe_bottom"]' \
+  --deployment.scene_limit=1 \
+  --deployment.max_steps=100 \
+  --deployment.profile=true
+```
+
+`--deployment.episodes=1` 不会限制 scene 模式的场景数，必须使用 `scene_limit`。
+正式评价去掉该覆盖或设为 `null`，根目录 `metrics_summary.json` 会记录实际的 `scene_limit`。
+上述 100 步只用于快速诊断；正式评价还应去掉 `max_steps=100` 覆盖。
+子集和截短 rollout 的成功率不能当作完整 25 场景结果。
+
+每个 episode 的 `summary.json` 中新增 `diagnostics.performance`：
+
+| 字段 | 如何解释 |
+| --- | --- |
+| `model_load_s` | 模型、processor、adapter 加载及设备搬运耗时；整次部署只发生一次，不能跨 episode 求和 |
+| `phases_s.environment_init` | 创建 MuJoCo/EGL 环境的秒数 |
+| `phases_s.scene_setup` | 固定场景重放、完整专家预检、初始观测等准备时间 |
+| `phases_s.policy` | 动作获取总时间，包含图像/文本处理、模型、后处理和动作拷回 CPU |
+| `phases_s.action` | 动作解码、外层 IK、安全检查及仿真总时间 |
+| `phases_s.simulation` | `simulation.step` 的时间，包含 600 Hz 物理、120 Hz 控制 IK 和相机渲染 |
+| `phases_s.video_append` | 控制循环中提交视频帧的时间，可反映编码队列阻塞 |
+| `phases_s.finalization` | 末帧保留、轨迹压缩、评价、诊断和视频 flush 的时间 |
+| `predictions` / `steps_per_prediction` | 真实预测次数 / 每次预测平均执行多少步 |
+| `queue_clears` | 位移限幅后清空待执行动作队列的次数，包含原队列为空的情况 |
+| `n_action_steps` / `num_steps` | 从实际加载的 checkpoint 读取的动作复用与 Flow 积分步数 |
+| `renderer` | 当前 EGL context 的 OpenGL renderer；可检查是否为软件渲染 |
+
+`loop` 包含 `policy`、`action` 和 `video_append`，`action` 又包含 `simulation`，这些时间不能
+直接相加。`wall_s` 从环境创建开始，到视频 finish 及计时报告生成为止，不包含模型加载、
+最后一次 summary 写盘和环境 close。计时不额外插入 CUDA 同步；实际模型动作拷回 CPU
+已形成同步边界，因此 `policy` 计入完成该次预测所需的 GPU 执行等待。
+
+若 `steps_per_prediction` 接近 1，而 checkpoint 的 `n_action_steps=8`，同时 `queue_clears`
+很高，说明限幅频繁使动作复用失效。相同轨迹步数下预测次数可能接近理想复用时的 8 倍；
+应检查动作尺度、轨迹和训练效果，不能为了速度取消限幅后的清队列或其他安全规则。
+若 `simulation` 或 `scene_setup` 占主导，则继续 profile CPU、IK 和渲染；若
+`video_append/finalization` 占主导，可用 `--deployment.record_video=false` 做一次对照。
+关闭录制只改变视频输出，策略仍需要双相机观测，因此不会消除推理所需的渲染。
+
+VLA-Adapter Flow 已默认缓存同一动作块内不变的 adapter/raw K/V、RoPE 表及 token mask。
+以前 10 步 Flow 会在每层重复做 10 次条件投影，现在只做 1 次；动作本身的 Q/K/V、attention
+和速度场仍逐步计算。缓存只存在于当前 `sample_flow` 调用，新动作块重新计算；训练保持正常
+梯度路径。模型参数与 state_dict 名称未变，旧 checkpoint 可直接加载，不需要重新训练。
+
+本机 RTX 4060 的独立对照采用 24 层、hidden=896、512 raw tokens、64 queries、30 动作、
+10 步 Flow、FP32。旧版 Bridge/Flow 均值 172.50 ms，缓存后 83.66 ms（约 2.06 倍），
+固定输入/噪声的输出最大绝对差为 0。该测试使用随机权重和条件，不包含视觉主干、Qwen、
+模型加载、仿真或视频，不能作为双 A100 上整套 25 场景的加速倍数。
+原始结果在 `outputs/benchmarks/deployment_speed_20261112/flow_bridge_comparison.json`。
+本次未连接服务器，也未加载用户服务器上的 `180000` 权重，因此服务器完整 rollout 的
+阶段占比和总加速倍数仍需用上述单场景 profile 命令确认。

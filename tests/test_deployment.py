@@ -115,6 +115,31 @@ def test_scene_include_tasks_filters_scene_without_switching_mode(
     assert calls == [("scene", ["pipe_top"], ["pipe_top"])]
 
 
+def test_scene_limit_selects_first_scenes_without_modifying_bank(tmp_path, monkeypatch) -> None:
+    """快速诊断只限制固定场景数，不把 scene 模式改为随机模式。"""
+    config = AppConfig.load("configs/deploy/smolvla.yaml")
+    config.deployment.include_tasks = ["pipe_bottom"]
+    config.deployment.scene_limit = 1
+    scene = {"task": {"task_id": "pipe_bottom"}, "episode": 0}
+    bank = {"scenes": [scene, {**scene, "episode": 1}]}
+    calls = []
+    monkeypatch.setattr(simulation_rollout, "load_scene_bank", lambda path: bank)
+    monkeypatch.setattr(simulation_rollout, "deployment_output_dir", lambda config: tmp_path)
+
+    def capture(config, runtime, scenes, root):
+        calls.append([item["episode"] for item in scenes])
+        return []
+
+    monkeypatch.setattr(simulation_rollout, "deploy_task_episodes", capture)
+    assert deploy_episodes(config, object()) == []
+    assert calls == [[0]]
+    assert len(bank["scenes"]) == 2
+    assert json.loads((tmp_path / "metrics_summary.json").read_text())["scene_limit"] == 1
+    config.deployment.scene_limit = 0
+    with pytest.raises(ValueError, match="scene_limit"):
+        config.validate()
+
+
 def test_all_tasks_write_subdirectories_and_combined_metrics(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -194,11 +219,7 @@ def test_unreachable_staging_does_not_abort_remaining_episodes(
     reports = simulation_rollout.deploy_task_episodes(config, object())
     assert [report.termination_reason for report in reports] == ["setup_failure", "completed"]
     root = deployment_output_dir(config) / config.task.task_id
-    assert (
-        root
-        / "episode_000000"
-        / "summary.json"
-    ).exists()
+    assert (root / "episode_000000" / "summary.json").exists()
     assert not (root / "summary.json").exists()
     assert not (root / "metrics_summary.json").exists()
     metrics = rollout_metric_summary(config, reports)
@@ -262,9 +283,14 @@ def test_fixed_scene_bank_uses_user_deployment_config_for_every_episode(
             "",
             (),
             {},
-            {"success": episode == 0, "coverage_ratio": 0.9,
-             "direction_ratio": 1.0, "reached_start": episode == 0,
-             "tracking_frames": 1, "cte_p95_m": 0.001},
+            {
+                "success": episode == 0,
+                "coverage_ratio": 0.9,
+                "direction_ratio": 1.0,
+                "reached_start": episode == 0,
+                "tracking_frames": 1,
+                "cte_p95_m": 0.001,
+            },
         )
 
     output_calls = 0
@@ -296,7 +322,16 @@ def test_rollout_metric_summary_reports_arrival_timeout_and_tracking_cte() -> No
     """批量指标使用全部 episode 分母，并单独报告到达率与超时率。"""
     reports = [
         SimulationRolloutReport(
-            "l_joint", 0, 0, 10, True, "completed", False, "", (), {},
+            "l_joint",
+            0,
+            0,
+            10,
+            True,
+            "completed",
+            False,
+            "",
+            (),
+            {},
             {
                 "success": True,
                 "coverage_ratio": 1.0,
@@ -307,7 +342,16 @@ def test_rollout_metric_summary_reports_arrival_timeout_and_tracking_cte() -> No
             },
         ),
         SimulationRolloutReport(
-            "l_joint", 1, 1, 10, False, "timeout", False, "", (), {},
+            "l_joint",
+            1,
+            1,
+            10,
+            False,
+            "timeout",
+            False,
+            "",
+            (),
+            {},
             {
                 "success": False,
                 "coverage_ratio": 0.0,
@@ -321,7 +365,16 @@ def test_rollout_metric_summary_reports_arrival_timeout_and_tracking_cte() -> No
             "l_joint", 2, 2, 0, False, "setup_failure", False, "", (), {}, None
         ),
         SimulationRolloutReport(
-            "l_joint", 3, 3, 4, False, "collision", True, "", (), {},
+            "l_joint",
+            3,
+            3,
+            4,
+            False,
+            "collision",
+            True,
+            "",
+            (),
+            {},
             {
                 "success": False,
                 "coverage_ratio": 0.2,
