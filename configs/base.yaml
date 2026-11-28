@@ -172,6 +172,11 @@ training:
   # checkpoint 已由 LeRobot 单独保存，避免 W&B 再复制一份大型模型。
   wandb_disable_artifact: true
   amp_dtype: bfloat16
+  # 保留原有 CPU 增强为默认；gpu 在训练设备上按样本批量执行四种颜色增强。
+  image_aug: false
+  image_aug_backend: dataloader
+  image_aug_gpu_compile: false
+  image_aug_gpu_chunk_size: 32
   resume: false
   peft: null
   # 默认关闭；开启前先用 scripts/build_phase_index.py 生成 phase sidecar。

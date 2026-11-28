@@ -25,6 +25,7 @@ from welding_path_vla.policies.data import (
     lerobot_task_filter,
     validate_dataset,
 )
+from welding_path_vla.policies.image_augmentation import gpu_image_augmentation
 from welding_path_vla.policies.phase_sampling import phase_balanced_sampler
 from welding_path_vla.policies.process import (
     lerobot_config_argument,
@@ -105,11 +106,11 @@ def make_policy_config(policy: PolicyConfig, spec: LeRobotPolicySpec) -> Any:
     return config
 
 
-def image_transforms_config(enabled: bool) -> Any:
-    """构造仅改变光照和颜色的训练增强，保持焊接几何标注不变。"""
+def image_transforms_config(enabled: bool, backend: str = "dataloader") -> Any:
+    """构造颜色参数；GPU 模式关闭数据集增强，由训练迭代器单独执行。"""
     from lerobot.transforms import ImageTransformsConfig
 
-    config = ImageTransformsConfig(enable=enabled, max_num_transforms=4)
+    config = ImageTransformsConfig(enable=enabled and backend == "dataloader", max_num_transforms=4)
     names = ("brightness", "contrast", "saturation", "hue")
     config.tfs = {name: config.tfs[name] for name in names}
     config.tfs["saturation"].kwargs["saturation"] = (0.8, 1.2)
@@ -142,7 +143,9 @@ def apply_training_overrides(config: Any, policy: PolicyConfig, training: Traini
     config.dataset.video_backend = training.video_backend
     config.dataset.episodes = filtered_episode_indices(training)
     config.dataset.eval_split = training.eval_split
-    config.dataset.image_transforms = image_transforms_config(training.image_aug)
+    config.dataset.image_transforms = image_transforms_config(
+        training.image_aug, training.image_aug_backend
+    )
     config.policy.device = policy.device
     for name in (
         "scheduler_warmup_steps",
@@ -215,7 +218,9 @@ def make_train_config(
             episodes=filtered_episode_indices(training),
             video_backend=training.video_backend,
             eval_split=training.eval_split,
-            image_transforms=image_transforms_config(training.image_aug),
+            image_transforms=image_transforms_config(
+                training.image_aug, training.image_aug_backend
+            ),
             return_uint8=spec.return_uint8,
             use_imagenet_stats=spec.use_imagenet_stats,
         ),
@@ -286,7 +291,10 @@ def training_plan(
         "train_episodes": report.episodes - eval_episodes,
         "eval_episodes": eval_episodes,
         "video_backend": training.video_backend,
-        "image_aug": config.dataset.image_transforms.enable,
+        "image_aug": training.image_aug,
+        "image_aug_backend": training.image_aug_backend,
+        "image_aug_gpu_compile": training.image_aug_gpu_compile,
+        "image_aug_gpu_chunk_size": training.image_aug_gpu_chunk_size,
         "batch_size_per_process": training.batch_size,
         "steps": training.steps,
         "output_dir": training.output_dir,
@@ -341,6 +349,7 @@ def train(policy: PolicyConfig, training: TrainingConfig, spec: LeRobotPolicySpe
         synchronized_lerobot_config_validation(config, accelerator),
         lerobot_task_filter(policy),
         relative_processor_factory(policy.welding_prompt_fields),
+        gpu_image_augmentation(training, image_transforms_config(training.image_aug)),
         phase_balanced_sampler(
             training.phase_sampling,
             training.dataset_root,

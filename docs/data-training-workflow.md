@@ -291,7 +291,49 @@ pixi run train-policy \
 筛选先转换为 LeRobot `DatasetConfig.episodes`，再由官方 factory 对所选 episode 建立
 train/eval 划分；训练集的状态与 relative EE action 统计也会按筛选结果重算。
 
-### 7.1 按轨迹阶段重采样
+### 7.1 CPU / GPU 图像增强
+
+保留 LeRobot 0.6.0，不需要更新依赖。`training.image_aug` 是总开关；
+`training.image_aug_backend` 默认为 `dataloader`，沿用原来的 CPU worker 增强。
+通过项目训练入口开启 GPU 后端：
+
+```bash
+pixi run --as-is train-policy \
+  --config_path=configs/traj_vla_qwen_a100.yaml \
+  --training.image_aug=true \
+  --training.image_aug_backend=gpu \
+  --training.image_aug_gpu_chunk_size=8
+```
+
+也可以在项目 YAML 的 `training` 中设置这些字段。增强仍只包含亮度、对比度、
+饱和度和色相，范围与现有 CPU 配置相同；不加入平移、旋转或裁剪。GPU 后端关闭
+DataLoader 增强，在训练 batch 进入原有 processor 前执行。留出集评估和部署不增强，
+checkpoint 的 policy processor 不包含随机增强步骤。这些选项属于项目入口，不能直接
+传给 LeRobot 0.6 的 `lerobot-train`。
+
+每个样本独立采样，同一相机的历史帧共享颜色参数；全局和腕部相机独立采样，与现有
+CPU 路径一致，不代表模拟了共享的物理光照。腕部全图与 ROI 来自同一次原图增强，
+避免独立扰动两份输入。GPU 在 float32 中完成全部增强后才对 uint8 取整，与旧 CPU
+逐算子取整的结果可能略有差异，因此 CPU/GPU 消融不应要求逐像素一致。
+
+`image_aug_gpu_compile` 默认为 `false`，确认训练正常后可设为 `true`；首次调用有编译
+开销，图像形状或块大小变化可能重新编译。`image_aug_gpu_chunk_size` 默认 32，显存有限
+时可降到 8 或 4，`null` 表示整批计算。分块不改变同一种子的增强结果，但整批输入、
+输出的显存占用仍然存在。增强在 Accelerate 为当前 rank 选择的设备执行；CPU 训练也可
+用相同批量实现调试，只有 CUDA 设备才会在 GPU 上计算。
+
+GPU 模式将参数、种子规则、相机键和起始 step 记录到
+`<training.output_dir>/image_augmentation.json`，dry-run 也会显示后端、编译和分块设置。
+随机数生成器独立于模型，按 `(seed + global_step * world_size + rank) % 2**63` 采样。
+恢复时从 checkpoint step 继续；在设备、样本、batch、world size、种子和增强设置相同的
+条件下，增强与连续训练一致。恢复仍以本次传入的项目 YAML/CLI 为准，不会从 sidecar
+自动覆盖设置；sidecar 更新为本次运行的配置。CPU/GPU 的速度、显存和闭环效果需要分别测量。
+
+本机 ACT 的 24 组训练及独立算子测试见
+[GPU 增强性能实测](act-gpu-augmentation-benchmark-2026-11-12.md)。当前 batch=2、4 workers
+下吞吐基本不变，主要收益是减少 CPU 开销；workers=0 时加速更明显。
+
+### 7.2 按轨迹阶段重采样
 
 新导出的 LeRobot 数据集会在每次 `export-lerobot` / `export_lerobot_many` 完成一个 source 后，自动
 写入 `meta/phase_index.npz`，并在 `meta/welding_path_vla_export.json` 记录其编码方式。该 sidecar

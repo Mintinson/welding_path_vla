@@ -407,6 +407,10 @@ class TrainingConfig:
         wandb_mode: W&B 运行模式；默认离线，之后可使用 ``wandb sync`` 上传。
         wandb_project: W&B 项目名称。
         wandb_disable_artifact: 是否禁止 W&B 复制大型 checkpoint，只保留指标。
+        image_aug: 是否启用四种颜色增强，不改变图像几何关系。
+        image_aug_backend: dataloader 在 CPU worker 增强；gpu 在训练设备批量增强。
+        image_aug_gpu_compile: 是否编译 GPU 增强计算；首次调用会触发编译。
+        image_aug_gpu_chunk_size: GPU 增强每块的样本数；None 表示整批计算。
     """
 
     dataset_repo_id: str | None = None
@@ -431,6 +435,9 @@ class TrainingConfig:
     wandb_disable_artifact: bool = True
     amp_dtype: str = "bfloat16"
     image_aug: bool = False
+    image_aug_backend: str = "dataloader"
+    image_aug_gpu_compile: bool = False
+    image_aug_gpu_chunk_size: int | None = 32
     resume: bool = False
     peft: dict[str, Any] | None = None
     phase_sampling: PhaseSamplingConfig = field(default_factory=PhaseSamplingConfig)
@@ -750,6 +757,13 @@ class AppConfig:
             raise ValueError("policy horizon and training steps must be positive")
         if self.training.amp_dtype not in {"float16", "bfloat16"}:
             raise ValueError("training.amp_dtype must be float16 or bfloat16")
+        if self.training.image_aug_backend not in {"dataloader", "gpu"}:
+            raise ValueError("training.image_aug_backend must be dataloader or gpu")
+        if (
+            self.training.image_aug_gpu_chunk_size is not None
+            and self.training.image_aug_gpu_chunk_size < 1
+        ):
+            raise ValueError("training.image_aug_gpu_chunk_size must be positive or null")
         if self.training.wandb_mode not in {"online", "offline", "disabled"}:
             raise ValueError("training.wandb_mode must be online, offline, or disabled")
         phase_ratios = (
