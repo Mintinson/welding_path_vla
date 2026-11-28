@@ -35,6 +35,8 @@ robot:
   model_asset: elfin5/elfin5pro_robot.xml
   initial_joint_deg: [90.9411, -72.1133, 22.0613, 45.5546, 128.4704, -51.3849]
   joint_velocity_limit: 1.57
+  # 仿真 IK 姿态参考的角速度上限（rad/s，约 90°/s），不代表实际 TCP 速度保证。
+  tcp_angular_speed_limit_rad_s: 1.57
   ik_damping: 0.01
   ik_max_step: 0.08
   ik_tolerance: 0.0005

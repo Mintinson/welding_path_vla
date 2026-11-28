@@ -65,12 +65,20 @@ class SceneConfig:
 
 @dataclass(slots=True)
 class RobotConfig:
+    """机器人模型、IK 及仿真执行参数。
+
+    Attributes:
+        tcp_angular_speed_limit_rad_s: 仿真每次 IK 参考姿态相对实测姿态的角速度上限，
+            单位 rad/s；约束参考增量，不替代实际 TCP 速度监测或关节限幅。
+    """
+
     model_id: str = "elfin5pro_photo_layout_v6"
     model_asset: str = "elfin5/elfin5pro_robot.xml"
     initial_joint_deg: list[float] = field(
         default_factory=lambda: [90.9411, -72.1133, 22.0613, 45.5546, 128.4704, -51.3849]
     )
     joint_velocity_limit: float = 1.57
+    tcp_angular_speed_limit_rad_s: float = 1.57
     ik_damping: float = 0.01
     ik_max_step: float = 0.08
     ik_tolerance: float = 0.0005
@@ -569,6 +577,9 @@ class AppConfig:
         self.timing.validate()
         if len(self.robot.initial_joint_deg) != 6:
             raise ValueError("robot.initial_joint_deg must contain six values")
+        angular_speed = self.robot.tcp_angular_speed_limit_rad_s
+        if not math.isfinite(angular_speed) or angular_speed <= 0:
+            raise ValueError("robot.tcp_angular_speed_limit_rad_s must be finite and positive")
         if self.workpiece.kind not in {
             "l_joint",
             "pipe_on_plate",
