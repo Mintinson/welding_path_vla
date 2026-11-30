@@ -1,5 +1,6 @@
 """SLA JAX 后端与项目公共命令之间的薄适配。"""
 
+import os
 from dataclasses import asdict
 from pathlib import Path
 
@@ -56,6 +57,11 @@ class SLAPipeline:
 
     def deploy_simulation(self, config, checkpoint):
         """复用固定场景、安全门和轨迹评价。"""
+        # JAX 运行时已按 policy.device 选卡，无需限制整个进程的可见设备。
+        # robosuite 的 EGL 会优先读取 CUDA_VISIBLE_DEVICES；设为 0 会隐藏
+        # 配置中的渲染卡，使 JAX 与阴影渲染共卡并触发原始画面花屏。
+        if config.camera.offscreen_backend == "egl" and config.camera.render_gpu_device_id >= 0:
+            os.environ.setdefault("MUJOCO_EGL_DEVICE_ID", str(config.camera.render_gpu_device_id))
         from welding_path_vla.policies.simulation_rollout import deploy_episodes
 
         from .runtime import SLARuntime

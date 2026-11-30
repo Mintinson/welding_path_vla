@@ -80,6 +80,18 @@ python scripts/deploy_simulation_policy.py --config_path=configs/deploy/sla_curv
 
 离线评价沿用公共留出采样和报告schema。仿真复用固定场景、安全门、动作限幅与指标。整块预测先解码为世界系目标，再按8步入队；限幅时清空旧锚点队列。短训验收证明可以学习、保存、恢复及闭环，不承诺任务成功率；正式25场景评价由后续实验开展。
 
+SLA 部署由 `policy.device` 选择 JAX 设备，并按 `camera.render_gpu_device_id` 设置 EGL 设备；不要为单卡推理把整个进程限制为 `CUDA_VISIBLE_DEVICES=0`。robosuite 会让该变量覆盖渲染设备选择，本机实测 JAX 与 EGL 共用 GPU0 会污染阴影和策略输入。默认部署使用 GPU0 推理、GPU1 渲染，保留已有阴影和编码参数；显式设置的 `MUJOCO_EGL_DEVICE_ID` 仍由调用方控制。诊断与验收见 [2026-11-18 渲染修复](validation/sla-rendering-2026-11-18.md)。
+
+已有固定场景 rollout 可以从保存的关节轨迹重建视频，输出到新的目录：
+
+```zsh
+python scripts/rerender_simulation_rollout.py \
+  --episode=outputs/deploy/sla_curve_plate_a100/2026-11-18-00-40/curve_plate/episode_000000 \
+  --output=outputs/validation/sla_video_rerender
+```
+
+重建只恢复画面，不重新预测动作或计算评价结果；受污染观测影响的策略效果必须重新运行部署评价。
+
 首期通过项目仿真入口调用 JAX runtime。真机性能及轨迹验证、原生 `lerobot-rollout` 的 PyTorch加载接口不属于本期验收。
 
 ## 自动验收进度
