@@ -1,0 +1,69 @@
+"""SLA JAX 后端与项目公共命令之间的薄适配。"""
+
+from dataclasses import asdict
+from pathlib import Path
+
+
+class SLAPipeline:
+    """保留项目训练、评估和部署入口的原生 JAX 策略管道。"""
+
+    def command(self, policy, training):
+        """返回可复现的公共入口命令及全部覆盖参数。"""
+        from welding_path_vla.policies.training import cli_value
+
+        values = {
+            **{f"policy.{k}": v for k, v in asdict(policy).items()},
+            **{f"training.{k}": v for k, v in asdict(training).items()},
+        }
+        return [
+            "zsh",
+            "scripts/sla_env.zsh",
+            "scripts/train_policy.py",
+            *(f"--{key}={cli_value(value)}" for key, value in values.items()),
+        ]
+
+    def training_plan(self, policy, training):
+        """无需 JAX 或模型下载即可检查数据和训练计划。"""
+        from welding_path_vla.policies.data import validate_dataset
+
+        return {
+            "backend": "jax",
+            "policy": asdict(policy),
+            "training": asdict(training),
+            "log_file": str(Path(training.output_dir) / "train.log"),
+            "metrics_file": str(Path(training.output_dir) / "metrics.jsonl"),
+            "dataset": asdict(validate_dataset(training, policy)),
+            "command": self.command(policy, training),
+        }
+
+    def train(self, policy, training):
+        """调用原生 SLA 训练实现。"""
+        from .training import train
+
+        return train(policy, training)
+
+    def load(self, checkpoint, device):
+        """从自包含 checkpoint 加载运行时。"""
+        from .runtime import SLARuntime
+
+        return SLARuntime.from_pretrained(checkpoint, device)
+
+    def evaluate(self, config, checkpoint):
+        """使用现有留出帧与报告协议评价 JAX 模型。"""
+        from .evaluation import evaluate_checkpoint
+
+        return evaluate_checkpoint(config, checkpoint)
+
+    def deploy_simulation(self, config, checkpoint):
+        """复用固定场景、安全门和轨迹评价。"""
+        from welding_path_vla.policies.simulation_rollout import deploy_episodes
+
+        from .runtime import SLARuntime
+
+        runtime = SLARuntime.from_pretrained(
+            checkpoint,
+            config.policy.device,
+            action_steps=config.deployment.action_steps,
+            inference_steps=config.deployment.inference_steps,
+        )
+        return deploy_episodes(config, runtime)

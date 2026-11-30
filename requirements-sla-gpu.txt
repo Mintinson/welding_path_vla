@@ -1,0 +1,4 @@
+# 只安装 JAX GPU 插件，不拉取 NVIDIA 运行库。
+# 使用前先检查本机 CUDA12.1、现有 cuDNN/NCCL 的探针结果。
+jax-cuda12-plugin==0.5.3
+jax-cuda12-pjrt==0.5.3

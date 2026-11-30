@@ -1,0 +1,14 @@
+includes:
+  - sla.yaml
+
+policy:
+  parameters:
+    # 单机双卡数据并行：fsdp轴长度1，batch轴长度2；两张卡均参与计算。
+    # PCIe连接下复制冻结主干，避免每个micro-batch反复all-gather全部参数。
+    fsdp_devices: 1
+    gradient_accumulation_steps: 1
+
+training:
+  # 全局32、每卡16，与原4×8累积保持相同的有效batch。
+  batch_size: 32
+  output_dir: /root/.cache/welding_path_vla/outputs/sla_curve_plate_a100_2

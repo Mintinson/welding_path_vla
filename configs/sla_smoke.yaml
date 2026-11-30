@@ -1,0 +1,10 @@
+includes:
+  - sla.yaml
+policy:
+  parameters:
+    warmup_steps: 100
+training:
+  output_dir: outputs/train/sla_curve_plate_smoke
+  steps: 1000
+  eval_steps: 200
+  save_freq: 500

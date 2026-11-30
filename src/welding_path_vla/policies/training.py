@@ -36,6 +36,8 @@ class TrainingRequest:
     def command(self) -> list[str]:
         """生成与统一 YAML 对应的 LeRobot 训练命令。"""
         self.validate()
+        if self.policy.family == "sla":
+            return get_policy_pipeline("sla").command(self.policy, self.training)
         episodes = filtered_episode_indices(self.training)
         options = {
             "dataset.repo_id": self.training.dataset_repo_id,

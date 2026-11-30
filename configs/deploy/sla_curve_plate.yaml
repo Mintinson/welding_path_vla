@@ -1,0 +1,7 @@
+includes:
+  - ../sla.yaml
+policy:
+  checkpoint: outputs/train/sla_curve_plate_smoke
+deployment:
+  episodes: 3
+  include_tasks: [curve_plate]

@@ -6,18 +6,11 @@ from typing import Any, Protocol
 
 from welding_path_vla.core.config import AppConfig, PolicyConfig
 from welding_path_vla.policies.lerobot_pipeline import LeRobotPipeline
-from welding_path_vla.policies.spec import POLICY_SPECS, LeRobotPolicySpec
+from welding_path_vla.policies.spec import POLICY_SPECS
 
 
 class PolicyPipeline(Protocol):
     """不同策略需要实现的项目级接口。"""
-
-    @property
-    def spec(self) -> LeRobotPolicySpec:
-        """返回驱动公共流程的策略规格。"""
-        ...
-
-    def training_overrides(self, config: PolicyConfig) -> dict[str, Any]: ...
 
     def train(self, policy: PolicyConfig, training: Any) -> Any: ...
 
@@ -35,6 +28,10 @@ PIPELINES = {name: LeRobotPipeline(spec) for name, spec in POLICY_SPECS.items()}
 
 def get_policy_pipeline(family: str) -> PolicyPipeline:
     """按项目配置中的策略名称返回统一 pipeline。"""
+    if family == "sla":
+        from welding_path_vla.policies.sla.pipeline import SLAPipeline
+
+        return SLAPipeline()
     pipeline = PIPELINES.get(family)
     if pipeline is None:
         raise ValueError(f"policy pipeline is not implemented: {family}")

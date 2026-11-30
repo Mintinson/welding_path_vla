@@ -1,0 +1,4 @@
+# 固定上游数值核心保留原始格式和 jaxtyping 字符串维度注解。
+extend = "../../../../../pyproject.toml"
+[lint]
+ignore = ["E501", "F722", "RUF100", "I001", "UP035", "UP040", "UP046", "UP047", "RUF059", "RUF001"]

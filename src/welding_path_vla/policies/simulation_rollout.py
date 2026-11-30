@@ -493,6 +493,8 @@ def deployment_task_configs(config: AppConfig) -> tuple[AppConfig, ...]:
 def checkpoint_experiment_name(checkpoint: str | None) -> str:
     """从 checkpoint 路径提取训练实验目录名。"""
     path = Path(checkpoint or "checkpoint")
+    if path.name.isdigit() and (path / "assets/sla.json").is_file():
+        return path.parent.name
     if path.name == "pretrained_model" and path.parent.parent.name == "checkpoints":
         return path.parent.parent.parent.name
     return path.name
@@ -549,8 +551,7 @@ def rollout_metric_summary(
             "complete_episodes": len(complete),
             "success_rate": len(success) / count if count else 0.0,
             "success_episodes": len(success),
-            "arrival_rate": sum(bool(item.get("reached_start", False)) for item in metrics)
-            / count
+            "arrival_rate": sum(bool(item.get("reached_start", False)) for item in metrics) / count
             if count
             else 0.0,
             "arrival_episodes": sum(bool(item.get("reached_start", False)) for item in metrics),
@@ -558,15 +559,11 @@ def rollout_metric_summary(
             "timeout_episodes": len(timeout),
             "collision_rate": len(collision) / count if count else 0.0,
             "collision_episodes": len(collision),
-            "coverage_ratio_mean": sum(
-                float(item.get("coverage_ratio", 0.0)) for item in metrics
-            )
+            "coverage_ratio_mean": sum(float(item.get("coverage_ratio", 0.0)) for item in metrics)
             / count
             if count
             else 0.0,
-            "direction_ratio_mean": sum(
-                float(item.get("direction_ratio", 0.0)) for item in metrics
-            )
+            "direction_ratio_mean": sum(float(item.get("direction_ratio", 0.0)) for item in metrics)
             / count
             if count
             else 0.0,

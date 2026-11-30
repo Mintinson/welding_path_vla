@@ -1,0 +1,24 @@
+includes:
+  - sla_smoke.yaml
+
+# 完整预训练模型的两步 GPU 验收，复用正式数据与动作契约。
+policy:
+  parameters:
+    gradient_accumulation_steps: 1
+    warmup_steps: 1
+training:
+  output_dir: outputs/train/sla_curve_plate_validation
+  batch_size: 2
+  num_workers: 0
+  steps: 2
+  eval_steps: 1
+  max_eval_samples: 2
+  save_freq: 1
+  log_freq: 1
+policy_evaluation:
+  batch_size: 1
+  max_batches: 2
+  held_out_episodes: 2
+deployment:
+  include_tasks: [curve_plate]
+  episodes: 1

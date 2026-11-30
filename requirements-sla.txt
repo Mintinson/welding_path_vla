@@ -1,0 +1,15 @@
+# SLA 原生 JAX 增量依赖；使用 welding_vla，不安装上游整包依赖。
+# 仅列 CPU/JAX 核心依赖；GPU 插件与库先检查本机复用，再按缺项补充。
+jax==0.5.3
+flax==0.10.2
+orbax-checkpoint==0.11.13
+optax==0.2.4
+chex==0.1.90
+jaxtyping==0.2.36
+sentencepiece==0.2.0
+augmax==0.4.1
+etils[epath,epy]==1.14.0
+treescope==0.1.11
+beartype==0.19.0
+ml_collections==1.1.0
+einops==0.8.2
