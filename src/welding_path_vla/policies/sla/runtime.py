@@ -137,6 +137,13 @@ class SLARuntime:
         """丢弃旧 TCP 锚点下尚未执行的动作。"""
         self.action_queue.clear()
 
+    def seed_inference(self, seed: int) -> None:
+        """从本场仿真的种子重新开始 JAX 动作采样。"""
+        import jax
+
+        with jax.default_device(self.device):
+            self.rng = jax.random.key(np.uint32(seed))
+
     def reset(self) -> None:
         """清空跨步动作队列。"""
         self.discard_pending_actions()

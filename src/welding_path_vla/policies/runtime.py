@@ -155,6 +155,12 @@ class LeRobotRuntime:
         )
         return cls(policy, preprocessor, postprocessor, selected, spec)
 
+    def seed_inference(self, seed: int) -> None:
+        """设置仿真 episode 内 PyTorch 动作头使用的默认随机序列。"""
+        import torch
+
+        torch.manual_seed(seed)
+
     def reset(self) -> None:
         """清空策略和 processor 的跨步状态。"""
         self.policy.reset()

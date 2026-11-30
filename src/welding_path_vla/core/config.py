@@ -493,7 +493,8 @@ class DeploymentConfig:
         include_tasks: 要执行的任务 ID；空列表表示全部任务。
         episodes: 每个任务执行的 episode 数量。
         max_steps: 每条 episode 允许的最大策略步数。
-        seed: 第 0 条 episode 使用的随机种子。
+        seed: 第 0 条 episode 的环境采样种子。
+        inference_seed: 推理种子的基值；未指定时使用 seed。
         task_group_size: 连续多少个 rollout episode 共享一组任务参数。
         balance_directions: 是否让相邻参数组交替使用 forward/reverse。
         record_video: 是否记录全局与腕部相机视频。
@@ -508,6 +509,7 @@ class DeploymentConfig:
     episodes: int = 5
     max_steps: int = 1_000
     seed: int = 20260724
+    inference_seed: int | None = None
     task_group_size: int = 2
     balance_directions: bool = True
     record_video: bool = True
@@ -779,6 +781,8 @@ class AppConfig:
             raise ValueError("deployment counts must be positive")
         if self.deployment.mode not in {"scene", "random"}:
             raise ValueError("deployment.mode must be scene or random")
+        if self.deployment.inference_seed is not None and self.deployment.inference_seed < 0:
+            raise ValueError("deployment.inference_seed must be non-negative")
         if any(
             value is not None and value < 1
             for value in (

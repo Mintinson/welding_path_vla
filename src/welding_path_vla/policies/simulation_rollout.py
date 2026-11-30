@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import zlib
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -81,6 +82,7 @@ class SimulationRolloutReport:
         videos: 已保存的相机视频路径。
         diagnostics: 用于排查控制和跟踪问题的统计摘要。
         evaluation: 覆盖率、到达、方向率和 tracking 阶段 CTE 主结果。
+        inference_seed: 本次策略推理实际使用的种子；未设置推理种子时为 None。
     """
 
     task: str
@@ -94,6 +96,7 @@ class SimulationRolloutReport:
     videos: tuple[str, ...]
     diagnostics: dict[str, Any]
     evaluation: dict[str, Any] | None
+    inference_seed: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -137,7 +140,7 @@ def rollout_episode(
 
     Args:
         config: 全局应用配置。
-        runtime: 策略运行时对象，需实现 `reset()` 和 `select_action(observation)`。
+        runtime: 策略运行时；若提供 `seed_inference(seed)`，每场仿真开始时调用。
         episode: 当前 episode 编号（影响输出目录和默认种子）。
         output: 该 episode 的输出目录，必须不存在（避免覆盖）。
         scene: 可选预验证场景字典；提供时使用固定种子和预采样焊缝。
@@ -197,7 +200,18 @@ def rollout_episode(
         # 固定场景不携带部署控制参数，安全限制统一来自用户配置。
         safety = SafetyMonitor(config.safety, simulation.joint_ranges)
 
-        # 重置策略内部状态（如 VLA 的历史缓存）
+        inference_seed = None
+        seed_inference = getattr(runtime, "seed_inference", None)
+        if seed_inference is not None:
+            base_seed = config.deployment.inference_seed
+            if base_seed is None:
+                base_seed = config.deployment.seed
+            # 使用任务标识和场景编号派生种子，避免依赖场景执行顺序或 Python 哈希盐。
+            task_key = zlib.crc32(config.task.task_id.encode("utf-8"))
+            sequence = np.random.SeedSequence([base_seed, task_key, episode])
+            inference_seed = int(sequence.generate_state(1)[0])
+            seed_inference(inference_seed)
+        # 清空动作队列及历史缓存。
         runtime.reset()
 
         # 单步最大位移：优先用配置值，否则由速度限制/控制频率推导。
@@ -457,6 +471,7 @@ def rollout_episode(
             videos=videos,
             diagnostics=diagnostics,
             evaluation=evaluation,
+            inference_seed=inference_seed,
         )
         (output / "summary.json").write_text(
             json.dumps(report.as_dict(), ensure_ascii=False, indent=2),
