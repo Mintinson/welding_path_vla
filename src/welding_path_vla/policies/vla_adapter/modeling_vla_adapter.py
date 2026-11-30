@@ -228,6 +228,11 @@ class VLAAdapterModel(nn.Module):
                 nn.LayerNorm(hidden_size),
                 nn.Linear(hidden_size, self.action_dim),
             )
+            # 最后注册旁路，旧动作头和 PEFT 参数在优化器中的顺序保持一致。
+            self.flow_input_skip = None
+            if config.flow_input_skip:
+                self.flow_input_skip = nn.Linear(self.action_dim, self.action_dim, bias=False)
+                nn.init.zeros_(self.flow_input_skip.weight)
 
     def encode_context(
         self,
@@ -288,7 +293,10 @@ class VLAAdapterModel(nn.Module):
     def predict_velocity(self, context: BridgeContext, actions: Tensor, time: Tensor) -> Tensor:
         """预测 Flow Matching 速度场。"""
         hidden = self.bridge_forward(self.encode_flow_action(actions, time), context)
-        return self.flow_output(hidden.float())
+        velocity = self.flow_output(hidden.float())
+        if self.flow_input_skip is not None:
+            velocity = velocity + self.flow_input_skip(actions.float()).to(velocity.dtype)
+        return velocity
 
     def sample_noise(self, shape: tuple[int, ...], device: torch.device) -> Tensor:
         """采样训练和推理共用的标准高斯终点。"""
@@ -608,6 +616,8 @@ class VLAAdapterPolicy(PreTrainedPolicy):
         )
         if self.config.train_projector:
             modules_to_save.append("model.backbone.projector")
+        if self.config.flow_input_skip:
+            modules_to_save.append("model.flow_input_skip")
         return {
             "target_modules": target_modules,
             "modules_to_save": modules_to_save,

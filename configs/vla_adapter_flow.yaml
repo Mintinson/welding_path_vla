@@ -7,6 +7,7 @@ policy:
   parameters:
     action_head: flow_matching
     num_steps: 10
+    flow_input_skip: false
 
 training:
   output_dir: outputs/train/vla_adapter_flow_weldpath_relative_v1

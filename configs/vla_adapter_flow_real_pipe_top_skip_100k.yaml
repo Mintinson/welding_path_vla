@@ -1,0 +1,10 @@
+includes:
+  - vla_adapter_flow_real_pipe_top_resume_100k.yaml
+
+policy:
+  parameters:
+    # 速度场额外读取当前带噪动作，旁路初始化为零。
+    flow_input_skip: true
+
+training:
+  output_dir: outputs/train_v2/vla_adapter_flow_real_pipe_top_skip

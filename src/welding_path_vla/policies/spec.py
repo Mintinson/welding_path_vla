@@ -144,6 +144,7 @@ VLA_ADAPTER = LeRobotPolicySpec(
         ("action_head", "action_head"),
         ("action_queries", "num_action_queries"),
         ("bridge_layers", "num_bridge_layers"),
+        ("flow_input_skip", "flow_input_skip"),
         ("inference_steps", "num_steps"),
     ),
 )

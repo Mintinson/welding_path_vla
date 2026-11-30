@@ -175,6 +175,15 @@ def resumed_train_config(
     config = TrainPipelineConfig.from_pretrained(checkpoint.config)
     if config.policy is None or not isinstance(config.policy, config_class):
         raise ValueError(f"checkpoint policy is not {spec.display_name}: {checkpoint.config}")
+    if (
+        spec.family == "vla_adapter"
+        and "flow_input_skip" in policy.parameters
+        and policy.parameters["flow_input_skip"] != config.policy.flow_input_skip
+    ):
+        raise ValueError(
+            "resume requires matching flow_input_skip; use "
+            "scripts/initialize_vla_adapter_flow_skip.py to enable it on an existing PEFT run"
+        )
     if config.policy.use_peft and not config.policy.pretrained_path:
         policy_class = spec.policy_class()
         if callable(getattr(policy_class, "make_peft_base", None)):

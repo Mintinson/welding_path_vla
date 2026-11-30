@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from runpy import run_path
 from types import SimpleNamespace
 from typing import Any
 
@@ -400,6 +401,88 @@ def test_old_peft_checkpoint_gets_only_missing_base_reference(tmp_path: Path) ->
 
     restored = json.loads(adapter.read_text())
     assert restored == {"base_model_name_or_path": "prismatic/base", "r": 64}
+
+
+def test_flow_input_skip_resumes_peft_without_changing_initial_prediction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """旁路续训须保留旧输出和 AdamW 动量，并能更新及保存新增权重。"""
+    from lerobot.common.train_utils import load_training_state, save_training_state
+    from peft import PeftModel
+
+    from welding_path_vla.policies.vla_adapter import modeling_vla_adapter
+    from welding_path_vla.policies.vla_adapter.modeling_vla_adapter import VLAAdapterPolicy
+
+    monkeypatch.setattr(modeling_vla_adapter, "VLAAdapterBackbone", TinyBackbone)
+    config = make_tiny_config("flow_matching")
+    assert not config.flow_input_skip
+    config.load_prismatic_weights = True
+    torch.manual_seed(42)
+    old = VLAAdapterPolicy(config).wrap_with_peft(
+        peft_cli_overrides={"method_type": "LORA", "r": 2, "lora_alpha": 4}
+    )
+    optimizer = config.get_optimizer_preset().build(old.get_optim_params())
+    scheduler = config.get_scheduler_preset().build(optimizer, 100)
+    batch = {
+        "observation.images.global": torch.rand(2, 3, 32, 32),
+        "observation.images.wrist": torch.rand(2, 3, 32, 32),
+        OBS_STATE: torch.randn(2, 13),
+        OBS_LANGUAGE_TOKENS: torch.ones(2, 6, dtype=torch.long),
+        OBS_LANGUAGE_ATTENTION_MASK: torch.ones(2, 6, dtype=torch.bool),
+        ACTION: torch.randn(2, config.chunk_size, 9),
+    }
+    noise = torch.randn_like(batch[ACTION])
+    time = torch.tensor([0.25, 0.75])
+    old(batch, noise=noise, time=time)[0].backward()
+    optimizer.step()
+    scheduler.step()
+
+    source = tmp_path / "000001"
+    model = source / "pretrained_model"
+    old.save_pretrained(model)
+    config.use_peft = True
+    config.save_pretrained(model)
+    (model / "train_config.json").write_text(
+        json.dumps({"policy": {}, "wandb": {}, "output_dir": str(tmp_path)})
+    )
+    save_training_state(source, 1, optimizer, scheduler)
+    initialize = run_path("scripts/initialize_vla_adapter_flow_skip.py")["initialize"]
+    checkpoint = initialize(source, tmp_path / "skip")
+    migrated = checkpoint / "pretrained_model"
+    restored_config = PreTrainedConfig.from_pretrained(migrated)
+    assert isinstance(restored_config, VLAAdapterConfig) and restored_config.flow_input_skip
+    torch.manual_seed(42)
+    restored = PeftModel.from_pretrained(
+        VLAAdapterPolicy(restored_config), migrated, is_trainable=True
+    )
+    old_names = [name for name, param in old.named_parameters() if param.requires_grad]
+    new_names = [name for name, param in restored.named_parameters() if param.requires_grad]
+    assert new_names[:-1] == old_names
+    assert new_names[-1].endswith("flow_input_skip.modules_to_save.default.weight")
+    optimizer_new = config.get_optimizer_preset().build(restored.get_optim_params())
+    scheduler_new = config.get_scheduler_preset().build(optimizer_new, 100)
+    step, optimizer_new, scheduler_new = load_training_state(
+        checkpoint, optimizer_new, scheduler_new
+    )
+    assert step == 1 and scheduler_new.state_dict() == scheduler.state_dict()
+    assert optimizer_new.param_groups[0]["lr"] == optimizer.param_groups[0]["lr"]
+    for index, state in optimizer.state_dict()["state"].items():
+        torch.testing.assert_close(optimizer_new.state_dict()["state"][index], state)
+
+    torch.testing.assert_close(
+        old.predict_action_chunk(batch, noise=noise),
+        restored.predict_action_chunk(batch, noise=noise),
+        rtol=0,
+        atol=0,
+    )
+    skip = dict(restored.named_parameters())[new_names[-1]]
+    assert torch.count_nonzero(skip) == 0 and skip not in optimizer_new.state
+    restored(batch, noise=noise, time=time)[0].backward()
+    optimizer_new.step()
+    assert torch.count_nonzero(skip) > 0
+    restored.save_pretrained(tmp_path / "updated")
+    weights = load_file(tmp_path / "updated" / "adapter_model.safetensors")
+    torch.testing.assert_close(weights["base_model.model.model.flow_input_skip.weight"], skip)
 
 
 def test_tiny_policy_checkpoint_round_trip(

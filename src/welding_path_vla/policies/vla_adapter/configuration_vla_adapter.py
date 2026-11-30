@@ -57,6 +57,8 @@ class VLAAdapterConfig(PreTrainedConfig):
     use_amp: bool = True
 
     num_steps: int = 10
+    # 为速度场增加一条零初始化的带噪动作线性旁路。
+    flow_input_skip: bool = False
     flow_beta_alpha: float = 1.5
     flow_beta_beta: float = 1.0
     flow_time_scale: float = 0.999
@@ -78,6 +80,8 @@ class VLAAdapterConfig(PreTrainedConfig):
         super().__post_init__()
         if self.action_head not in {"l1", "flow_matching"}:
             raise ValueError("action_head must be l1 or flow_matching")
+        if self.flow_input_skip and self.action_head != "flow_matching":
+            raise ValueError("flow_input_skip requires action_head=flow_matching")
         if self.n_action_steps > self.chunk_size:
             raise ValueError("n_action_steps cannot exceed chunk_size")
         if min(self.num_action_queries, self.num_bridge_layers, self.bridge_num_heads) < 1:

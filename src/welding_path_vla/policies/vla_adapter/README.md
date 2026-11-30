@@ -27,6 +27,7 @@ policy:
     num_bridge_layers: 24
     bridge_num_heads: 8
     num_steps: 10            # 只影响 Flow 推理
+    flow_input_skip: false  # Flow 可开启零初始化的带噪动作旁路
 ```
 
 `configs/vla_adapter.yaml` 是默认 L1 入口，`configs/vla_adapter_flow.yaml` 提供 Flow 示例，
@@ -44,3 +45,18 @@ LoRA；ActionQuery、状态投影、完整 Bridge、动作头和 Prismatic proje
 训练配置默认启用 `training.image_aug: true`，复用 LeRobot 的亮度、对比度、饱和度、色调增强；
 验证集和部署输入不增强。上游还使用随机缩放裁剪，但焊缝位置和相机几何对裁剪敏感，
 这里不默认加入裁剪或仿射变换。
+
+### Flow 输入旁路对照
+
+Flow 配置可设置 `policy.parameters.flow_input_skip: true`。速度头会叠加无偏置线性层
+`W(x_t)`，其中 `W` 初始为零。用已有 LoRA checkpoint 做对照时，先派生独立训练目录，
+再将其用作启用旁路的 resume 配置的 `training.output_dir`。
+
+```bash
+python scripts/initialize_vla_adapter_flow_skip.py \
+  --source outputs/train_v2/vla_adapter_flow_real_pipe_top/checkpoints/025000 \
+  --output-dir outputs/train_v2/vla_adapter_flow_real_pipe_top_skip
+```
+
+真机 pipe_top 的启用配置为 `configs/vla_adapter_flow_real_pipe_top_skip_100k.yaml`。
+派生目录会沿用源 checkpoint 的步数、数据统计、优化器动量、调度器和随机数状态。
