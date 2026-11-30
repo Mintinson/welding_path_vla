@@ -24,12 +24,19 @@ class PaligemmaTokenizer:
         self,
         prompt: str,
         state: np.ndarray | None = None,
+        *,
+        use_discrete_state_format: bool | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         cleaned_text = prompt.strip().replace("_", " ").replace("\n", " ")
-        if state is not None:
-            discretized_state = np.digitize(state, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
-            state_text = " ".join(map(str, discretized_state))
-            full_prompt = f"Task: {cleaned_text}, State: {state_text};\nAction: "
+        use_discrete_state_format = (
+            state is not None if use_discrete_state_format is None else use_discrete_state_format
+        )
+        if use_discrete_state_format:
+            state_text = ""
+            if state is not None:
+                discretized_state = np.digitize(state, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
+                state_text = f", State: {' '.join(map(str, discretized_state))}"
+            full_prompt = f"Task: {cleaned_text}{state_text};\nAction: "
             tokens = self._tokenizer.encode(full_prompt, add_bos=True)
         else:
             # This is the Pi0 format, where the state is part of the continuous action expert input.

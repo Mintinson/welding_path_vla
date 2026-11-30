@@ -1,0 +1,10 @@
+includes:
+  - sla_a100_vision_aug.yaml
+
+policy:
+  parameters:
+    # 只省略训练提示词中的整段状态 token，保留图像、指令和动作锚点。
+    state_dropout_prob: 0.25
+
+training:
+  output_dir: /root/.cache/welding_path_vla/outputs/sla_curve_plate_a100_vision_aug_state_dropout

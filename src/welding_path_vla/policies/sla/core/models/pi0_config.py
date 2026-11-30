@@ -20,6 +20,9 @@ class Pi0Config(_model.BaseModelConfig):
     dtype: str = "bfloat16"
     paligemma_variant: _gemma.Variant = "gemma_2b"
     action_expert_variant: _gemma.Variant = "gemma_300m"
+    # 解冻 SigLIP 参数；默认冻结以保留现有实验的训练配方。
+    train_vision_encoder: bool = False
+
     # Set the model specific defaults.
     action_dim: int = 32
     action_horizon: int = 50
@@ -76,7 +79,7 @@ class Pi0Config(_model.BaseModelConfig):
         return observation_spec, action_spec
 
     def get_freeze_filter(self) -> nnx.filterlib.Filter:
-        """冻结视觉塔，并按 LoRA 设置冻结语言参数。
+        """根据视觉微调和 LoRA 设置生成参数冻结规则。
 
         Returns:
             选中需冻结的参数，LoRA 因子仍可训练。
@@ -107,5 +110,6 @@ class Pi0Config(_model.BaseModelConfig):
                 nnx.Not(nnx_utils.PathRegex(".*lora.*")),
             )
         frozen = [nnx.All(*filters)] if filters else []
-        frozen.append(nnx_utils.PathRegex("PaliGemma/img/.*"))
+        if not self.train_vision_encoder:
+            frozen.append(nnx_utils.PathRegex("PaliGemma/img/.*"))
         return nnx.Any(*frozen)

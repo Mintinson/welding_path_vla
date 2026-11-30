@@ -91,6 +91,7 @@ def train_model(policy, training):
     configure_jax()
     import jax
     import jax.numpy as jnp
+    import numpy as np
     import optax
     import orbax.checkpoint as ocp
     from flax import nnx
@@ -120,6 +121,10 @@ def train_model(policy, training):
     validate_checkpoint_storage(root)
     parameters = policy.parameters
     accumulation = int(parameters.get("gradient_accumulation_steps", 8))
+    state_dropout_prob = float(parameters.get("state_dropout_prob", 0.0))
+    if not 0.0 <= state_dropout_prob <= 1.0:
+        raise ValueError("SLA state_dropout_prob must be in [0, 1]")
+    logging.info("State dropout probability: %g", state_dropout_prob)
     config = model_config(asdict(policy))
     trainable = nnx.All(nnx.Param, nnx.Not(config.get_freeze_filter()))
     logging.info(
@@ -309,8 +314,17 @@ def train_model(policy, training):
                 else nullcontext()
             )
             with data_phase:
+                # 按样本独立采样，全局微批次索引保证断点恢复后掩码可复现。
+                drop_state = None
+                if state_dropout_prob:
+                    state_rng = np.random.default_rng([micro_step, training.seed])
+                    drop_state = state_rng.random(training.batch_size) < state_dropout_prob
                 obs, actions, mask = prepare_batch(
-                    next(iterator), stats, policy.welding_prompt_fields, tokenizer
+                    next(iterator),
+                    stats,
+                    policy.welding_prompt_fields,
+                    tokenizer,
+                    drop_state=drop_state,
                 )
             data_s += time.perf_counter() - data_started
             rng = jax.random.fold_in(jax.random.key(training.seed), micro_step)

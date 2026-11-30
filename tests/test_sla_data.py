@@ -48,9 +48,10 @@ def test_prepare_batch_real_dimensions_and_padding():
     pytest.importorskip("flax")
 
     class Tokenizer:
-        def tokenize(self, task, state):
-            assert task == "weld" and state.shape == (13,)
-            return np.arange(8), np.ones(8, dtype=bool)
+        def tokenize(self, task, state, *, use_discrete_state_format):
+            assert task == "weld" and use_discrete_state_format
+            assert state is None or state.shape == (13,)
+            return np.arange(8), np.arange(8) < (4 if state is None else 8)
 
     state = np.zeros((2, 13), np.float32)
     state[:, 9] = 1
@@ -74,6 +75,15 @@ def test_prepare_batch_real_dimensions_and_padding():
     np.testing.assert_allclose(
         data.unnormalize(result[..., :9], stats["action"]), actions, atol=1e-6
     )
+    dropped, dropped_actions, dropped_mask = data.prepare_batch(
+        batch, stats, (), Tokenizer(), drop_state=np.array([True, False])
+    )
+    assert dropped.tokenized_prompt_mask.sum(axis=-1).tolist() == [4, 8]
+    np.testing.assert_array_equal(dropped.state, obs.state)
+    for name in obs.images:
+        np.testing.assert_array_equal(dropped.images[name], obs.images[name])
+    np.testing.assert_array_equal(dropped_actions, result)
+    np.testing.assert_array_equal(dropped_mask, mask)
     batch.pop("action")
     inference, actions, mask = data.prepare_batch(batch, stats, (), Tokenizer())
     assert actions is None and mask is None

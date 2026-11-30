@@ -66,13 +66,15 @@ def test_lora_initial_output_matches_base(kind):
 
 
 @pytest.mark.parametrize("use_lora", [False, True])
-def test_freeze_filter_keeps_vision_frozen_and_trains_expert(use_lora):
-    """基础配方冻结视觉塔，并保留动作专家和语言 LoRA 参数。"""
+@pytest.mark.parametrize("train_vision", [False, True])
+def test_freeze_filter_controls_vision_and_trains_expert(use_lora, train_vision):
+    """解冻视觉塔不改变语言 LoRA 和动作专家的训练范围。"""
     config = pi0_config.Pi0Config(
         paligemma_variant="gemma_2b_lora" if use_lora else "gemma_2b",
+        train_vision_encoder=train_vision,
     )
     frozen = config.get_freeze_filter()
-    assert frozen(("PaliGemma", "img", "embedding", "kernel"), None)
+    assert bool(frozen(("PaliGemma", "img", "embedding", "kernel"), None)) != train_vision
     assert not frozen(("PaliGemma", "llm", "layers", "attn", "q_einsum_1", "w"), None)
     assert not frozen(("PaliGemma", "llm", "layers", "attn", "q_einsum", "lora_b"), None)
     assert bool(frozen(("PaliGemma", "llm", "layers", "attn", "q_einsum", "w"), None)) == use_lora

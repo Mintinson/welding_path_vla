@@ -1,0 +1,13 @@
+includes:
+  - sla_a100.yaml
+
+policy:
+  parameters:
+    train_vision_encoder: true
+    gradient_accumulation_steps: 4
+
+training:
+  # 视觉反传需要额外显存；两张卡各处理 4 个样本，有效 batch 仍为 32。
+  batch_size: 8
+  image_aug: true
+  output_dir: /root/.cache/welding_path_vla/outputs/sla_curve_plate_a100_vision_aug

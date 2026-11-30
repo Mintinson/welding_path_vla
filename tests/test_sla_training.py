@@ -55,7 +55,14 @@ def test_training_checkpoint_resume_matches_continuous(tmp_path, monkeypatch):
     monkeypatch.setattr(checkpoint, "initialize_model", lambda policy, seed: (TinyModel(), {}))
     monkeypatch.setattr(data, "make_datasets", lambda *args: (range(8), None, {}, {"train": [0]}))
     monkeypatch.setattr(data, "make_tokenizer", lambda path: None)
-    monkeypatch.setattr(data, "prepare_batch", lambda batch, *args: batch)
+    dropout_masks = []
+
+    def prepare_batch(batch, *args, drop_state=None):
+        """记录生产训练器实际传入的状态掩码。"""
+        dropout_masks.extend(drop_state.tolist())
+        return batch
+
+    monkeypatch.setattr(data, "prepare_batch", prepare_batch)
     starts = []
 
     def synthetic_batches(dataset, size, workers, seed, start=0):
@@ -79,6 +86,7 @@ def test_training_checkpoint_resume_matches_continuous(tmp_path, monkeypatch):
             "gradient_accumulation_steps": 2,
             "fsdp_devices": 1,
             "warmup_steps": 3,
+            "state_dropout_prob": 0.25,
         }
     )
     settings = TrainingConfig(
@@ -107,7 +115,10 @@ def test_training_checkpoint_resume_matches_continuous(tmp_path, monkeypatch):
     assert int(state["micro_batch"]) == 4
     resumed = training.train(policy, replace(settings, resume=True))
     assert starts == [0, 4]
+    resumed_masks = dropout_masks.copy()
+    dropout_masks.clear()
     continuous = training.train(policy, replace(settings, output_dir=str(tmp_path / "continuous")))
+    assert dropout_masks == resumed_masks and 0 < sum(dropout_masks) < len(dropout_masks)
     assert {path.name for path in resumed.parent.iterdir() if path.is_dir()} == {"2", "3"}
     earlier_model, earlier_assets = checkpoint.load_model(first)
     assert earlier_assets["step"] == 2

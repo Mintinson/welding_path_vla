@@ -34,6 +34,7 @@ def model_config(policy):
         pi05=True,
         paligemma_variant="gemma_2b_lora",
         action_expert_variant="gemma_300m",
+        train_vision_encoder=policy.get("parameters", {}).get("train_vision_encoder", False),
         action_dim=32,
         action_horizon=policy["action_horizon"],
         max_token_len=200,

@@ -109,6 +109,8 @@ def prepare_batch(
     stats: dict,
     prompt_fields: tuple,
     tokenizer: Any,
+    *,
+    drop_state: np.ndarray | None = None,
 ) -> tuple[Any, np.ndarray | None, np.ndarray | None]:
     """把 LeRobot batch 转为 SLA 观测和带有效维度掩码的动作。
 
@@ -117,6 +119,7 @@ def prepare_batch(
         stats: 训练集真实 13D 状态与 9D 相对动作的分位数。
         prompt_fields: 追加到原任务的焊接参数字段。
         tokenizer: 上游 PaliGemma tokenizer。
+        drop_state: 按样本标记是否省略整段状态文本。相对动作仍使用原始 TCP。
 
     Returns:
         Observation、32D 动作和布尔 mask；推理时后两项为 None。
@@ -129,8 +132,13 @@ def prepare_batch(
     normalized_state = normalize(state, stats["observation.state"])
     tasks = WeldingPromptBuilder(tuple(prompt_fields)).complementary_data(batch)["task"]
     tasks = [tasks] if isinstance(tasks, str) else tasks
+    if drop_state is None:
+        drop_state = np.zeros(len(state), dtype=bool)
     tokens, token_masks = zip(
-        *(tokenizer.tokenize(task, row) for task, row in zip(tasks, normalized_state, strict=True)),
+        *(
+            tokenizer.tokenize(task, None if dropped else row, use_discrete_state_format=True)
+            for task, row, dropped in zip(tasks, normalized_state, drop_state, strict=True)
+        ),
         strict=True,
     )
     images = {}
