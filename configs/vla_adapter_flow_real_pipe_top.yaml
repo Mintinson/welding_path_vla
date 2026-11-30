@@ -1,0 +1,22 @@
+includes:
+  - vla_adapter_flow.yaml
+
+policy:
+  action_source: executed
+  welding_prompt_fields: [direction]
+  parameters:
+    scheduler_warmup_steps: 440
+    scheduler_decay_steps: 25000
+
+training:
+  dataset_repo_id: huayan/elfin_welding_pipe_top
+  dataset_root: datasets/real/elfin_welding_pipe_top
+  output_dir: outputs/train_v2/vla_adapter_flow_real_pipe_top
+  batch_size: 8
+  # 87,602 帧，双卡全局 batch 为 16。每轮 5,476 步，22,000 步覆盖至少四轮。
+  steps: 25000
+  image_aug: true
+  # 数据按方向分段记录。按尾部留出会只取到反向，因此首轮使用全部样本。
+  eval_split: 0
+  eval_steps: 0
+  save_freq: 5000

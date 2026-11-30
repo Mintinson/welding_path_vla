@@ -1,0 +1,8 @@
+includes:
+  - vla_adapter_flow_real_pipe_top.yaml
+
+training:
+  # 从原训练目录的 checkpoints/last 恢复模型、优化器和调度器。
+  resume: true
+  # LeRobot 按累计优化步数停止，25K 恢复后还会执行 75K 步。
+  steps: 100000
