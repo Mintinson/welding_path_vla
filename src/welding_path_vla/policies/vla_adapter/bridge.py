@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
+from typing import cast
 
 import torch
 from torch import Tensor, nn
@@ -16,6 +18,8 @@ def rotate_pairs(value: Tensor) -> Tensor:
 
 class RotaryPositionEmbedding(nn.Module):
     """为三路 attention 独立生成标准 RoPE 正余弦表。"""
+
+    frequency: Tensor
 
     def __init__(self, dimension: int, base: float = 10_000) -> None:
         super().__init__()
@@ -33,10 +37,31 @@ class RotaryPositionEmbedding(nn.Module):
         return phase.cos().to(dtype)[None, None], phase.sin().to(dtype)[None, None]
 
 
-def apply_rope(value: Tensor, rope: RotaryPositionEmbedding) -> Tensor:
+def apply_rope(
+    value: Tensor,
+    rope: RotaryPositionEmbedding,
+    position: tuple[Tensor, Tensor] | None = None,
+) -> Tensor:
     """沿 token 维对 Q 或 K 应用 RoPE。"""
-    cosine, sine = rope(value.shape[2], value.device, value.dtype)
+    cosine, sine = position or rope(value.shape[2], value.device, value.dtype)
     return value * cosine + rotate_pairs(value) * sine
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeCondition:
+    """一个动作块内不变的条件投影，不保存为模型权重。
+
+    Attributes:
+        keys: 已施加 RoPE 的 adapter 和 raw key。
+        values: adapter 和 raw value。
+        action_position: 动作 query/self-key 共享的位置正余弦表。
+        valid: 三路 attention 的有效 token mask；None 表示全部有效。
+    """
+
+    keys: tuple[Tensor, Tensor]
+    values: tuple[Tensor, Tensor]
+    action_position: tuple[Tensor, Tensor]
+    valid: Tensor | None
 
 
 class ProBridgeBlock(nn.Module):
@@ -74,33 +99,37 @@ class ProBridgeBlock(nn.Module):
         batch, length, _ = value.shape
         return value.view(batch, length, self.num_heads, self.head_size).transpose(1, 2)
 
-    def forward(
+    def prepare_condition(
         self,
-        action: Tensor,
         action_query: Tensor,
         raw: Tensor,
         state: Tensor,
-        raw_mask: Tensor | None = None,
-    ) -> Tensor:
-        """执行一层三路联合 attention 与残差 FFN。"""
-        action_query = action_query.to(action.dtype)
+        raw_mask: Tensor | None,
+        action: Tensor,
+    ) -> BridgeCondition:
+        """投影不随 Flow 时间变化的条件，保留梯度和 autocast 语义。
+
+        Args:
+            action_query: 当前 VLM 层的 ActionQuery 条件。
+            raw: 当前 VLM 层的视觉 patch 条件。
+            state: 已投影的机器人状态 token。
+            raw_mask: 视觉 token 的有效位。
+            action: 只读取长度、设备和 dtype，不使用随积分变化的动作数值。
+
+        Returns:
+            仅可在同一次观测、相同动作长度与精度下复用的条件投影。
+        """
+        adapter = torch.cat((action_query.to(action.dtype), state.to(action.dtype)), dim=1)
         raw = raw.to(action.dtype)
-        state = state.to(action.dtype)
-        adapter = torch.cat((action_query, state), dim=1)
-        query = apply_rope(self.split_heads(self.query(action)), self.rope)
-        keys = [
-            apply_rope(self.split_heads(self.self_key(action)), self.rope),
+        keys = (
             apply_rope(self.split_heads(self.adapter_key(adapter)), self.rope),
             apply_rope(self.split_heads(self.raw_key(raw)), self.rope),
-        ]
-        values = [
-            self.split_heads(self.self_value(action)),
+        )
+        values = (
             self.split_heads(self.adapter_value(adapter)),
             self.split_heads(self.raw_value(raw)),
-        ]
-        scores = [torch.matmul(query.float(), key.float().transpose(-2, -1)) for key in keys]
-        scores[-1] = scores[-1] * torch.tanh(self.raw_gate.float())
-        attention_scores = torch.cat(scores, dim=-1) / math.sqrt(self.head_size)
+        )
+        valid = None
         if raw_mask is not None:
             always = torch.ones(
                 raw.shape[0],
@@ -109,8 +138,39 @@ class ProBridgeBlock(nn.Module):
                 device=raw.device,
             )
             valid = torch.cat((always, raw_mask), dim=1)
+        position = self.rope(action.shape[1], action.device, keys[0].dtype)
+        return BridgeCondition(keys, values, position, valid)
+
+    def forward(
+        self,
+        action: Tensor,
+        action_query: Tensor,
+        raw: Tensor,
+        state: Tensor,
+        raw_mask: Tensor | None = None,
+        condition: BridgeCondition | None = None,
+    ) -> Tensor:
+        """执行一层三路联合 attention 与残差 FFN。"""
+        condition = condition or self.prepare_condition(action_query, raw, state, raw_mask, action)
+        query = apply_rope(
+            self.split_heads(self.query(action)), self.rope, condition.action_position
+        )
+        keys = [
+            apply_rope(
+                self.split_heads(self.self_key(action)), self.rope, condition.action_position
+            ),
+            *condition.keys,
+        ]
+        values = [
+            self.split_heads(self.self_value(action)),
+            *condition.values,
+        ]
+        scores = [torch.matmul(query.float(), key.float().transpose(-2, -1)) for key in keys]
+        scores[-1] = scores[-1] * torch.tanh(self.raw_gate.float())
+        attention_scores = torch.cat(scores, dim=-1) / math.sqrt(self.head_size)
+        if condition.valid is not None:
             attention_scores = attention_scores.masked_fill(
-                ~valid[:, None, None],
+                ~condition.valid[:, None, None],
                 torch.finfo(attention_scores.dtype).min,
             )
         probabilities = torch.softmax(attention_scores, dim=-1).to(values[0].dtype)
@@ -135,18 +195,47 @@ class ProBridgePolicy(nn.Module):
         query_layers: tuple[Tensor, ...],
         state: Tensor,
         raw_mask: Tensor,
+        conditions: list[BridgeCondition] | None = None,
     ) -> Tensor:
-        """逐层注入对应深度的 raw 与 ActionQuery hidden states。"""
+        """逐层注入对应深度的条件。
+
+        Args:
+            action: 当前动作 latent。
+            raw_layers: 每层视觉条件。
+            query_layers: 每层 ActionQuery 条件。
+            state: 已投影的状态 token。
+            raw_mask: 视觉有效位。
+            conditions: 当前 Flow 调用的局部缓存，首次填充；None 表示不缓存。
+
+        Returns:
+            完成全部 Bridge 层计算的动作 latent。
+        """
         if len(raw_layers) != len(self.layers) or len(query_layers) != len(self.layers):
             raise ValueError("VLM and Bridge layer counts must match")
-        for layer, raw, action_query in zip(
-            self.layers,
-            raw_layers,
-            query_layers,
-            strict=True,
+        for index, (layer, raw, action_query) in enumerate(
+            zip(
+                self.layers,
+                raw_layers,
+                query_layers,
+                strict=True,
+            )
         ):
-            action = layer(action, action_query, raw, state, raw_mask)
+            bridge_layer = cast(ProBridgeBlock, layer)
+            condition = None
+            if conditions is not None:
+                if index == len(conditions):
+                    conditions.append(
+                        bridge_layer.prepare_condition(action_query, raw, state, raw_mask, action)
+                    )
+                condition = conditions[index]
+            action = bridge_layer(action, action_query, raw, state, raw_mask, condition)
         return action
 
 
-__all__ = ["ProBridgeBlock", "ProBridgePolicy", "RotaryPositionEmbedding", "apply_rope"]
+__all__ = [
+    "BridgeCondition",
+    "ProBridgeBlock",
+    "ProBridgePolicy",
+    "RotaryPositionEmbedding",
+    "apply_rope",
+]

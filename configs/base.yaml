@@ -35,6 +35,8 @@ robot:
   model_asset: elfin5/elfin5pro_robot.xml
   initial_joint_deg: [90.9411, -72.1133, 22.0613, 45.5546, 128.4704, -51.3849]
   joint_velocity_limit: 1.57
+  # 仿真 IK 姿态参考的角速度上限（rad/s，约 90°/s），不代表实际 TCP 速度保证。
+  tcp_angular_speed_limit_rad_s: 1.57
   ik_damping: 0.01
   ik_max_step: 0.08
   ik_tolerance: 0.0005
@@ -172,6 +174,11 @@ training:
   # checkpoint 已由 LeRobot 单独保存，避免 W&B 再复制一份大型模型。
   wandb_disable_artifact: true
   amp_dtype: bfloat16
+  # 保留原有 CPU 增强为默认；gpu 在训练设备上按样本批量执行四种颜色增强。
+  image_aug: false
+  image_aug_backend: dataloader
+  image_aug_gpu_compile: false
+  image_aug_gpu_chunk_size: 32
   resume: false
   peft: null
   # 默认关闭；开启前先用 scripts/build_phase_index.py 生成 phase sidecar。
@@ -229,4 +236,7 @@ deployment:
   # null 保留 checkpoint 的推理参数；部署时可用 CLI 单独覆盖，不影响训练配置。
   action_steps: null
   inference_steps: null
+  # 诊断时先限制为一个固定场景；正式评估保持 scene_limit: null。
+  profile: false
+  scene_limit: null
   max_target_increment_m: 0.025

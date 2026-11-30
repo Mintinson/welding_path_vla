@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,7 @@ from welding_path_vla.policies.trajectory_vla.flow_matching import (
     FlowMatchingOutput,
     sinusoidal_time_embedding,
 )
-from welding_path_vla.policies.vla_adapter.bridge import ProBridgePolicy
+from welding_path_vla.policies.vla_adapter.bridge import BridgeCondition, ProBridgePolicy
 from welding_path_vla.policies.vla_adapter.configuration_vla_adapter import (
     VLAAdapterConfig,
 )
@@ -42,6 +42,8 @@ class BridgeContext:
     query_layers: tuple[Tensor, ...]
     raw_mask: Tensor
     state: Tensor
+    # 仅 sample_flow 的局部 context 使用；新观测/新动作块重新创建，训练不缓存。
+    conditions: list[BridgeCondition] | None = None
 
 
 class VLAAdapterBackbone(nn.Module):
@@ -262,6 +264,7 @@ class VLAAdapterModel(nn.Module):
             context.query_layers,
             context.state,
             context.raw_mask,
+            context.conditions,
         )
 
     def predict_l1(self, context: BridgeContext) -> Tensor:
@@ -343,8 +346,17 @@ class VLAAdapterModel(nn.Module):
         context: BridgeContext,
         noise: Tensor | None = None,
         on_step: Callable[[DenoisingState], None] | None = None,
+        cache_conditions: bool = True,
     ) -> Tensor:
-        """用 Euler 法从高斯噪声反向积分至动作轨迹。"""
+        """用 Euler 法积分；只缓存当前动作块的静态条件，不改变积分步数。
+
+        Args:
+            context: 当前观测的条件。
+            noise: 可选固定噪声。
+            on_step: 每个积分步后的回调。
+            cache_conditions: 复用静态 K/V 和位置表；关闭可作性能与数值对照。
+        """
+        context = replace(context, conditions=[] if cache_conditions else None)
         batch = context.state.shape[0]
         actions = (
             noise

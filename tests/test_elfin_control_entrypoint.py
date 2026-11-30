@@ -18,7 +18,7 @@ from lerobot_robot_welding import (
 )
 from scipy.spatial.transform import Rotation
 
-from welding_path_vla.core.geometry import rotation_to_6d_rows
+from welding_path_vla.core.geometry import quaternion_to_matrix, rotation_to_6d_rows
 from welding_path_vla.dataset.actions import ABSOLUTE_ACTION_NAMES
 
 
@@ -79,6 +79,17 @@ def devices(monkeypatch):
     monkeypatch.setattr(adapter, "CPSClient", lambda: cps)
     monkeypatch.setattr(adapter, "make_cameras_from_configs", lambda configs: dict(cameras))
     return cps, cameras
+
+
+@pytest.fixture
+def reverse_pipe_top_config(tmp_path):
+    """只为 RTC 测试设置圆管顶部的反向提示条件。"""
+    config = tmp_path / "reverse_pipe_top.yaml"
+    config.write_text(
+        f"includes: [{Path('configs/deploy/smolvla_pipe_top.yaml').resolve()}]\n"
+        "task: {direction: reverse}\n"
+    )
+    return config
 
 
 @pytest.mark.parametrize("execute", [False, True])
@@ -163,6 +174,41 @@ def test_checkpoint_cli_uses_same_servo_and_interpolates_orientation(
         assert any(0.1 < target[5] < 29.9 for target in cps.targets)
         assert cps.targets[-1][5] == pytest.approx(30)
     assert cps.calls[-2:] == ["stop", "disconnect"]
+
+
+def test_checkpoint_chunks_observe_after_previous_prefix_finishes(monkeypatch, devices):
+    """恒定向前的相对动作不能因过早采集下一块锚点而在交接时回退。"""
+    monkeypatch.syspath_prepend("scripts")
+    command = import_module("test_elfin_control")
+    runtime_module = import_module("welding_path_vla.policies.runtime")
+    cps, _ = devices
+    anchors = []
+
+    def predict(observation):
+        anchors.append(observation.state[6])
+        rotation = rotation_to_6d_rows(quaternion_to_matrix(observation.state[9:13]))
+        targets = np.tile(np.r_[observation.state[6:9], rotation], (8, 1))
+        targets[:, 0] += np.arange(1, 9) * 0.001
+        return targets
+
+    monkeypatch.setattr(
+        runtime_module.LeRobotRuntime,
+        "from_pretrained",
+        lambda *args, **kwargs: SimpleNamespace(
+            reset=lambda: None,
+            policy=SimpleNamespace(config=SimpleNamespace(chunk_size=30)),
+            predict_absolute_chunk=predict,
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["test_elfin_control.py", "--checkpoint=fake", "--duration_s=0.8", "--execute=true"],
+    )
+    command.main()
+    # 当前 world 的 X 正向对应 Base 的 Y 正向；假控制器立即跟随所有下发目标。
+    assert np.diff(np.array(cps.targets)[:, 1]).min() >= -0.01
+    assert np.diff(anchors) == pytest.approx([0.008, 0.008], abs=0.00001)
 
 
 @pytest.mark.parametrize("outside", [False, True])
@@ -286,3 +332,473 @@ def test_active_robot_rejects_only_out_of_bounds_send(devices, outside):
         np.testing.assert_allclose(cps.targets[0][:3], [-250, 320, 200])
         assert cps.targets[1][:3] == [-400, 200, -15]
     assert cps.calls == ["start", "push", "push", "stop", "disconnect"]
+
+
+def test_reanchor_rtc_prefix_transforms_se3_and_normalizes():
+    """RTC 重锚定把旧块世界系目标转换到新 TCP 局部系并应用归一化。"""
+    import torch
+    from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
+    from lerobot.processor import NormalizerProcessorStep
+    from lerobot_robot_welding.rollout import reanchor_rtc_prefix
+
+    from welding_path_vla.core.geometry import absolute_ee_actions_from_relative
+    from welding_path_vla.policies.action_processors import RelativeEEActionsProcessorStep
+
+    relative_step = RelativeEEActionsProcessorStep()
+    # 新 TCP 相对世界系平移 (+0.1, +0.2, +0.3) 并绕 Z 轴旋转 90°。
+    quat_z90 = torch.tensor([[np.cos(np.pi / 4), 0.0, 0.0, np.sin(np.pi / 4)]], dtype=torch.float32)
+    anchor_pos = torch.tensor([[0.1, 0.2, 0.3]], dtype=torch.float32)
+    relative_step.anchor_positions = anchor_pos
+    relative_step.anchor_quaternions = quat_z90
+
+    expected_rel = torch.tensor(
+        [
+            [0.01, -0.02, 0.03, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.02, -0.04, 0.06, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.03, -0.06, 0.09, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    prev_abs = absolute_ee_actions_from_relative(expected_rel.unsqueeze(0), anchor_pos, quat_z90)[0]
+
+    mean = torch.full((9,), 0.5, dtype=torch.float32)
+    std = torch.full((9,), 2.0, dtype=torch.float32)
+    normalizer = NormalizerProcessorStep(
+        features={"action": PolicyFeature(type=FeatureType.ACTION, shape=(9,))},
+        norm_map={FeatureType.ACTION: NormalizationMode.MEAN_STD},
+        stats={"action": {"mean": mean, "std": std}},
+    )
+
+    reanchored = reanchor_rtc_prefix(
+        prev_abs,
+        relative_step,
+        normalizer,
+        torch.device("cpu"),
+        execution_horizon=2,
+        pad_to_horizon=False,
+    )
+    assert reanchored.shape == (2, 9)
+    torch.testing.assert_close(reanchored, (expected_rel[:2] - 0.5) / 2.0, atol=1e-5, rtol=1e-5)
+
+    padded = reanchor_rtc_prefix(
+        prev_abs[:2],
+        relative_step,
+        None,
+        torch.device("cpu"),
+        execution_horizon=4,
+        pad_to_horizon=True,
+    )
+    assert padded.shape == (4, 9)
+    torch.testing.assert_close(padded[:2], expected_rel[:2], atol=1e-5, rtol=1e-5)
+    assert torch.all(padded[2:] == 0)
+
+
+def test_native_rollout_rtc_reanchors_prefix_and_injects_welding_prompt(
+    monkeypatch, devices, tmp_path, reverse_pipe_top_config
+):
+    """官方 lerobot-rollout 开启 RTC 时，后台线程重锚定 SE(3) 前缀并携带方向提示。"""
+    import torch
+    from lerobot.processor import (
+        AddBatchDimensionProcessorStep,
+        DeviceProcessorStep,
+        PolicyProcessorPipeline,
+        RenameObservationsProcessorStep,
+    )
+    from lerobot.rollout import context
+    from lerobot.scripts import lerobot_rollout
+
+    from welding_path_vla.policies.action_processors import (
+        AbsoluteEEActionsProcessorStep,
+        RelativeEEActionsProcessorStep,
+    )
+    from welding_path_vla.policies.trajectory_vla.configuration_trajectory_vla import (
+        TrajectoryVLAConfig,
+    )
+    from welding_path_vla.policies.welding_prompt import WeldingPromptBuilder
+
+    cps, _ = devices
+    TrajectoryVLAConfig(device="cpu", chunk_size=10, n_action_steps=8).save_pretrained(tmp_path)
+    PolicyProcessorPipeline(
+        steps=[
+            RenameObservationsProcessorStep(),
+            AddBatchDimensionProcessorStep(),
+            WeldingPromptBuilder(fields=("direction",)),
+            DeviceProcessorStep(device="cpu"),
+            RelativeEEActionsProcessorStep(),
+        ]
+    ).save_pretrained(tmp_path, config_filename="policy_preprocessor.json")
+    PolicyProcessorPipeline(steps=[AbsoluteEEActionsProcessorStep()]).save_pretrained(
+        tmp_path, config_filename="policy_postprocessor.json"
+    )
+
+    calls = []
+
+    def load(checkpoint, config):
+        def predict(observation, inference_delay=None, prev_chunk_left_over=None):
+            calls.append(
+                {
+                    "task": observation["task"],
+                    "delay": inference_delay,
+                    "prefix": (
+                        None if prev_chunk_left_over is None else prev_chunk_left_over.clone()
+                    ),
+                }
+            )
+            actions = torch.tensor([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).repeat(1, 10, 1)
+            actions[0, :, 0] = torch.arange(1, 11, dtype=torch.float32) * 0.001
+            return actions
+
+        policy = SimpleNamespace(
+            config=config,
+            rtc_processor=None,
+            predict_action_chunk=predict,
+            reset=lambda: None,
+        )
+        policy.init_rtc_processor = lambda: setattr(policy, "rtc_processor", object())
+        policy.to = lambda device: policy
+        policy.eval = lambda: policy
+        return policy
+
+    monkeypatch.setattr(
+        context, "get_policy_class", lambda name: SimpleNamespace(from_pretrained=load)
+    )
+    monkeypatch.setattr(
+        lerobot_rollout,
+        "ProcessSignalHandler",
+        lambda **_: SimpleNamespace(shutdown_event=Event()),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "lerobot-rollout",
+            "--strategy.type=base",
+            "--inference.type=rtc",
+            "--inference.rtc.execution_horizon=5",
+            "--inference.queue_threshold=10",
+            "--robot.type=elfin_welding",
+            "--robot.active=true",
+            f"--robot.scene_config={reverse_pipe_top_config}",
+            f"--policy.path={tmp_path}",
+            "--device=cpu",
+            "--fps=30",
+            "--duration=0.35",
+            "--play_sounds=false",
+            "--return_to_initial_position=false",
+            "--task=Weld along the seam.",
+        ],
+    )
+
+    lerobot_rollout.main()
+
+    assert len(calls) >= 2
+    assert calls[0]["prefix"] is None and calls[0]["delay"] == 0
+    assert "Move in the reverse direction." in calls[0]["task"][0]
+    guided = [item for item in calls[1:] if item["prefix"] is not None]
+    assert guided and guided[0]["prefix"].shape[-1] == 9
+    assert guided[0]["prefix"].shape[0] <= 5
+    assert cps.calls[:2] == ["start", "push"] and cps.calls[-2:] == ["stop", "disconnect"]
+
+
+def test_native_rollout_rtc_rejects_policy_without_rtc_processor(monkeypatch, devices, tmp_path):
+    """不支持 RTC 的策略在 context 构建阶段即失败并断开机器人连接。"""
+    from lerobot.processor import (
+        AddBatchDimensionProcessorStep,
+        DeviceProcessorStep,
+        PolicyProcessorPipeline,
+        RenameObservationsProcessorStep,
+    )
+    from lerobot.rollout import context
+    from lerobot.scripts import lerobot_rollout
+
+    from welding_path_vla.policies.action_processors import (
+        AbsoluteEEActionsProcessorStep,
+        RelativeEEActionsProcessorStep,
+    )
+    from welding_path_vla.policies.trajectory_vla.configuration_trajectory_vla import (
+        TrajectoryVLAConfig,
+    )
+
+    cps, _ = devices
+    TrajectoryVLAConfig(device="cpu", chunk_size=10, n_action_steps=8).save_pretrained(tmp_path)
+    PolicyProcessorPipeline(
+        steps=[
+            RenameObservationsProcessorStep(),
+            AddBatchDimensionProcessorStep(),
+            DeviceProcessorStep(device="cpu"),
+            RelativeEEActionsProcessorStep(),
+        ]
+    ).save_pretrained(tmp_path, config_filename="policy_preprocessor.json")
+    PolicyProcessorPipeline(steps=[AbsoluteEEActionsProcessorStep()]).save_pretrained(
+        tmp_path, config_filename="policy_postprocessor.json"
+    )
+
+    def load(checkpoint, config):
+        policy = SimpleNamespace(config=config, reset=lambda: None)
+        policy.to = lambda device: policy
+        policy.eval = lambda: policy
+        return policy
+
+    monkeypatch.setattr(
+        context, "get_policy_class", lambda name: SimpleNamespace(from_pretrained=load)
+    )
+    monkeypatch.setattr(
+        lerobot_rollout,
+        "ProcessSignalHandler",
+        lambda **_: SimpleNamespace(shutdown_event=Event()),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "lerobot-rollout",
+            "--strategy.type=base",
+            "--inference.type=rtc",
+            "--robot.type=elfin_welding",
+            "--robot.active=true",
+            f"--policy.path={tmp_path}",
+            "--device=cpu",
+            "--duration=0.2",
+            "--play_sounds=false",
+            "--return_to_initial_position=false",
+            "--task=Weld along the seam.",
+        ],
+    )
+
+    with pytest.raises(ValueError, match="不支持 RTC 推理"):
+        lerobot_rollout.main()
+    assert cps.calls == ["disconnect"]
+
+
+def test_native_rollout_rtc_warmup_compile_runs_before_servo_and_refreshes_cameras(
+    monkeypatch, devices, tmp_path
+):
+    """开启 torch.compile 时，先在启动 ServoP 前同步完成无前缀与带前缀编译预热并刷新相机。"""
+    import torch
+    from lerobot.processor import (
+        AddBatchDimensionProcessorStep,
+        DeviceProcessorStep,
+        PolicyProcessorPipeline,
+        RenameObservationsProcessorStep,
+    )
+    from lerobot.rollout import context
+    from lerobot.scripts import lerobot_rollout
+
+    from welding_path_vla.policies.action_processors import (
+        AbsoluteEEActionsProcessorStep,
+        RelativeEEActionsProcessorStep,
+    )
+    from welding_path_vla.policies.trajectory_vla.configuration_trajectory_vla import (
+        TrajectoryVLAConfig,
+    )
+
+    cps, cameras = devices
+    TrajectoryVLAConfig(device="cpu", chunk_size=10, n_action_steps=8).save_pretrained(tmp_path)
+    PolicyProcessorPipeline(
+        steps=[
+            RenameObservationsProcessorStep(),
+            AddBatchDimensionProcessorStep(),
+            DeviceProcessorStep(device="cpu"),
+            RelativeEEActionsProcessorStep(),
+        ]
+    ).save_pretrained(tmp_path, config_filename="policy_preprocessor.json")
+    PolicyProcessorPipeline(steps=[AbsoluteEEActionsProcessorStep()]).save_pretrained(
+        tmp_path, config_filename="policy_postprocessor.json"
+    )
+
+    events = []
+    orig_start_servo = cps.HRIF_StartServo
+
+    def track_start_servo(box, robot, period, lookahead):
+        events.append("servo_start")
+        return orig_start_servo(box, robot, period, lookahead)
+
+    monkeypatch.setattr(cps, "HRIF_StartServo", track_start_servo)
+
+    orig_async_read = cameras["global"].async_read
+
+    def track_async_read(timeout_ms=200):
+        events.append("camera_refresh")
+        return orig_async_read(timeout_ms=timeout_ms)
+
+    monkeypatch.setattr(cameras["global"], "async_read", track_async_read)
+
+    def load(checkpoint, config):
+        def predict(observation, inference_delay=None, prev_chunk_left_over=None):
+            tag = "predict_no_prefix" if prev_chunk_left_over is None else "predict_with_prefix"
+            events.append(tag)
+            actions = torch.tensor([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).repeat(1, 10, 1)
+            actions[0, :, 0] = torch.arange(1, 11, dtype=torch.float32) * 0.001
+            return actions
+
+        policy = SimpleNamespace(
+            config=config,
+            type="trajectory_vla",
+            rtc_processor=None,
+            predict_action_chunk=predict,
+            reset=lambda: None,
+        )
+        policy.init_rtc_processor = lambda: setattr(policy, "rtc_processor", object())
+        policy.to = lambda device: policy
+        policy.eval = lambda: policy
+        return policy
+
+    monkeypatch.setattr(
+        context, "get_policy_class", lambda name: SimpleNamespace(from_pretrained=load)
+    )
+    monkeypatch.setattr(
+        lerobot_rollout,
+        "ProcessSignalHandler",
+        lambda **_: SimpleNamespace(shutdown_event=Event()),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "lerobot-rollout",
+            "--strategy.type=base",
+            "--inference.type=rtc",
+            "--inference.rtc.execution_horizon=5",
+            "--inference.queue_threshold=10",
+            "--use_torch_compile=true",
+            "--compile_warmup_inferences=2",
+            "--robot.type=elfin_welding",
+            "--robot.active=true",
+            f"--policy.path={tmp_path}",
+            "--device=cpu",
+            "--fps=30",
+            "--duration=0.25",
+            "--play_sounds=false",
+            "--return_to_initial_position=false",
+            "--task=Weld along the seam.",
+        ],
+    )
+
+    lerobot_rollout.main()
+
+    servo_idx = events.index("servo_start")
+    refresh_idx = events.index("camera_refresh")
+    no_prefix_idx = events.index("predict_no_prefix")
+    with_prefix_idx = events.index("predict_with_prefix")
+    # 两条编译路径必须在相机刷新和启动 ServoP 之前完成。
+    assert no_prefix_idx < with_prefix_idx < refresh_idx < servo_idx
+    assert cps.calls[:2] == ["start", "push"] and cps.calls[-2:] == ["stop", "disconnect"]
+
+
+@pytest.mark.parametrize("execute", [False, True])
+def test_checkpoint_cli_rtc_mode(monkeypatch, capsys, devices, reverse_pipe_top_config, execute):
+    """test_elfin_control.py 支持 --rtc=true，复用焊接 RTC 引擎并保留只读演练能力。"""
+    import torch
+    from lerobot.processor import (
+        AddBatchDimensionProcessorStep,
+        DeviceProcessorStep,
+        PolicyProcessorPipeline,
+        RenameObservationsProcessorStep,
+    )
+    from lerobot.processor.converters import (
+        policy_action_to_transition,
+        transition_to_policy_action,
+    )
+
+    from welding_path_vla.policies.action_processors import (
+        AbsoluteEEActionsProcessorStep,
+        RelativeEEActionsProcessorStep,
+        connect_relative_processors,
+    )
+    from welding_path_vla.policies.runtime import LeRobotRuntime
+    from welding_path_vla.policies.spec import SMOLVLA
+    from welding_path_vla.policies.welding_prompt import (
+        WeldingPromptBuilder,
+        configure_welding_prompt_builder,
+    )
+
+    monkeypatch.syspath_prepend("scripts")
+    command = import_module("test_elfin_control")
+    runtime_module = import_module("welding_path_vla.policies.runtime")
+    cps, _ = devices
+
+    preprocessor = PolicyProcessorPipeline(
+        steps=[
+            RenameObservationsProcessorStep(),
+            AddBatchDimensionProcessorStep(),
+            WeldingPromptBuilder(fields=("direction",)),
+            DeviceProcessorStep(device="cpu"),
+            RelativeEEActionsProcessorStep(),
+        ]
+    )
+    postprocessor = PolicyProcessorPipeline(
+        steps=[AbsoluteEEActionsProcessorStep()],
+        to_transition=policy_action_to_transition,
+        to_output=transition_to_policy_action,
+    )
+    connect_relative_processors(preprocessor, postprocessor, require_saved=True)
+    configure_welding_prompt_builder(preprocessor)
+
+    calls = []
+
+    def predict(observation, inference_delay=None, prev_chunk_left_over=None):
+        calls.append(
+            {
+                "task": observation["task"],
+                "prefix": None if prev_chunk_left_over is None else prev_chunk_left_over.clone(),
+            }
+        )
+        actions = torch.tensor([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).repeat(1, 10, 1)
+        actions[0, :, 0] = torch.arange(1, 11, dtype=torch.float32) * 0.001
+        return actions
+
+    policy = SimpleNamespace(
+        config=SimpleNamespace(type="smolvla", chunk_size=10, n_action_steps=8, rtc_config=None),
+        rtc_processor=None,
+        predict_action_chunk=predict,
+        reset=lambda: None,
+    )
+    policy.init_rtc_processor = lambda: setattr(policy, "rtc_processor", object())
+    fake_runtime = LeRobotRuntime(policy, preprocessor, postprocessor, "cpu", SMOLVLA)
+
+    monkeypatch.setattr(
+        runtime_module.LeRobotRuntime,
+        "from_pretrained",
+        lambda *args, **kwargs: fake_runtime,
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test_elfin_control.py",
+            "--record_config=configs/real_record.yaml",
+            f"--app_config={reverse_pipe_top_config}",
+            "--checkpoint=fake",
+            "--rtc=true",
+            "--execution_horizon=5",
+            "--queue_threshold=10",
+            "--duration_s=0.3",
+            f"--execute={str(execute).lower()}",
+        ],
+    )
+
+    command.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["rtc"] is True
+    assert report["execution_horizon"] == 5
+    assert report["chunks"] >= 2
+    assert calls[0]["prefix"] is None
+    assert "Move in the reverse direction." in calls[0]["task"][0]
+    assert any(item["prefix"] is not None and item["prefix"].shape[-1] == 9 for item in calls[1:])
+    if execute:
+        assert cps.calls[:2] == ["start", "push"] and cps.calls[-2:] == ["stop", "disconnect"]
+    else:
+        assert cps.calls == ["disconnect"]
+
+
+def test_checkpoint_cli_rtc_requires_checkpoint(monkeypatch, devices):
+    """八字模式未配置 checkpoint 时，开启 --rtc=true 应立即报错。"""
+    monkeypatch.syspath_prepend("scripts")
+    command = import_module("test_elfin_control")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["test_elfin_control.py", "--rtc=true", "--duration_s=0.2"],
+    )
+    with pytest.raises(ValueError, match="RTC 模式需要提供"):
+        command.main()

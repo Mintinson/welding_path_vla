@@ -6,6 +6,7 @@ import json
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -106,6 +107,11 @@ class LeRobotRuntime:
     spec: LeRobotPolicySpec
     action_queue: deque[np.ndarray] = field(default_factory=deque, init=False)
     state_history: RobotStateHistory | None = field(default=None, init=False)
+    # 每条 episode 的真实预测次数和限幅清队列次数，用于解释动作块复用率。
+    prediction_count: int = field(default=0, init=False)
+    queue_clear_count: int = field(default=0, init=False)
+    # 整次部署只加载一次模型；不在 episode reset 时清零。
+    model_load_s: float = field(default=0.0, init=False)
 
     @classmethod
     def from_pretrained(
@@ -117,6 +123,7 @@ class LeRobotRuntime:
         inference_steps: int | None = None,
     ) -> LeRobotRuntime:
         """加载模型、processor 和可选 PEFT adapter，并应用部署推理覆盖。"""
+        load_started = perf_counter()
         path = resolve_checkpoint(checkpoint)
         selected = device if is_torch_device_available(device) else str(auto_select_torch_device())
         config_class = spec.config_class()
@@ -153,7 +160,9 @@ class LeRobotRuntime:
             require_saved=True,
             preprocessor_overrides={"device_processor": {"device": selected}},
         )
-        return cls(policy, preprocessor, postprocessor, selected, spec)
+        runtime = cls(policy, preprocessor, postprocessor, selected, spec)
+        runtime.model_load_s = perf_counter() - load_started
+        return runtime
 
     def seed_inference(self, seed: int) -> None:
         """设置仿真 episode 内 PyTorch 动作头使用的默认随机序列。"""
@@ -167,6 +176,8 @@ class LeRobotRuntime:
         self.preprocessor.reset()
         self.postprocessor.reset()
         self.action_queue.clear()
+        self.prediction_count = 0
+        self.queue_clear_count = 0
         if self.state_history is not None:
             self.state_history.samples.clear()
 
@@ -182,6 +193,7 @@ class LeRobotRuntime:
     def discard_pending_actions(self) -> None:
         """限幅后丢弃旧锚点的余下动作，下一步依据真实 TCP 重新预测。"""
         self.action_queue.clear()
+        self.queue_clear_count += 1
 
     def observation_sample(self, observation: Observation) -> dict[str, Any]:
         """构造 processor 需要的状态、双相机和可选语言输入。"""
@@ -224,6 +236,7 @@ class LeRobotRuntime:
         """预测相对动作块，用本次观测 TCP 一次解码为世界系目标。"""
         import torch
 
+        self.prediction_count += 1
         processed = self.preprocessor(self.observation_sample(observation))
         with torch.inference_mode():
             relative_chunk = self.policy.predict_action_chunk(processed)

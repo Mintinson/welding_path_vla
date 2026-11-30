@@ -272,8 +272,93 @@ def test_flow_target_and_euler_steps_are_deterministic() -> None:
     assert torch.allclose(output.noisy_actions, torch.full_like(actions, 0.5))
     assert torch.allclose(output.target_velocity, torch.full_like(actions, 2))
     assert torch.allclose(output.losses, torch.ones_like(actions))
-    sampled = model.sample_flow(context, noise=torch.zeros_like(actions))
+    sampled = model.sample_flow(context, noise=torch.zeros_like(actions), cache_conditions=False)
     assert torch.allclose(sampled, -torch.ones_like(actions))
+
+
+def test_flow_reuses_static_bridge_projections_within_one_chunk(monkeypatch) -> None:
+    """十步 Flow 中不变的视觉/状态条件应只投影一次，新动作块必须重新计算。"""
+    from unittest.mock import patch
+
+    from welding_path_vla.policies.vla_adapter import modeling_vla_adapter
+
+    monkeypatch.setattr(modeling_vla_adapter, "VLAAdapterBackbone", TinyBackbone)
+    config = make_tiny_config("flow_matching")
+    config.num_steps = 10
+    model = VLAAdapterModel(config).eval()
+    images = [torch.rand(1, 3, 32, 32), torch.rand(1, 3, 32, 32)]
+    masks = [torch.ones(1, dtype=torch.bool) for _ in images]
+    language = torch.ones(1, 6, dtype=torch.long)
+    state = torch.zeros(1, 13)
+    with torch.no_grad():
+        context = model.encode_context(images, masks, language, language.bool(), state)
+        projection = model.bridge.layers[0].raw_key
+        with patch.object(projection, "forward", wraps=projection.forward) as measured:
+            model.sample_flow(context, noise=torch.zeros(1, 5, 9))
+            assert measured.call_count == 1
+            new_context = model.encode_context(images, masks, language, language.bool(), state)
+            model.sample_flow(new_context, noise=torch.zeros(1, 5, 9))
+            assert measured.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 CUDA")
+        ),
+    ],
+)
+@pytest.mark.parametrize("autocast", [False, True])
+def test_cached_flow_preserves_outputs_and_context(monkeypatch, device, autocast) -> None:
+    """固定噪声与遮罩时缓存不改变动作，且不会污染原观测或后续动作块。"""
+    from welding_path_vla.policies.vla_adapter import modeling_vla_adapter
+
+    monkeypatch.setattr(modeling_vla_adapter, "VLAAdapterBackbone", TinyBackbone)
+    config = make_tiny_config("flow_matching")
+    config.num_steps = 10
+    model = VLAAdapterModel(config).to(device).eval()
+    for layer in model.bridge.layers:
+        layer.raw_gate.data.fill_(0.3)
+    context = BridgeContext(
+        tuple(torch.randn(2, 8, 32, device=device) for _ in model.bridge.layers),
+        tuple(torch.randn(2, 4, 32, device=device) for _ in model.bridge.layers),
+        torch.tensor([[True] * 8, [True] * 5 + [False] * 3], device=device),
+        torch.randn(2, 1, 32, device=device),
+    )
+    noise = torch.randn(2, 5, 9, device=device)
+    with torch.inference_mode(), torch.autocast(device, dtype=torch.bfloat16, enabled=autocast):
+        expected = model.sample_flow(context, noise=noise, cache_conditions=False)
+        actual = model.sample_flow(context, noise=noise)
+        repeated = model.sample_flow(context, noise=noise)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(repeated, actual)
+    assert context.conditions is None
+
+
+def test_flow_training_does_not_cache_condition_graphs(monkeypatch) -> None:
+    """训练速度场仍按调用重新投影条件，梯度不会来自推理缓存。"""
+    from unittest.mock import patch
+
+    from welding_path_vla.policies.vla_adapter import modeling_vla_adapter
+
+    monkeypatch.setattr(modeling_vla_adapter, "VLAAdapterBackbone", TinyBackbone)
+    model = VLAAdapterModel(make_tiny_config("flow_matching")).train()
+    context = BridgeContext(
+        tuple(torch.randn(1, 8, 32) for _ in model.bridge.layers),
+        tuple(torch.randn(1, 4, 32) for _ in model.bridge.layers),
+        torch.ones(1, 8, dtype=torch.bool),
+        torch.randn(1, 1, 32),
+    )
+    projection = model.bridge.layers[0].raw_value
+    with patch.object(projection, "forward", wraps=projection.forward) as measured:
+        first = model.predict_velocity(context, torch.randn(1, 5, 9), torch.tensor([0.8]))
+        second = model.predict_velocity(context, torch.randn(1, 5, 9), torch.tensor([0.2]))
+        (first.square().mean() + second.square().mean()).backward()
+    assert measured.call_count == 2
+    assert projection.weight.grad is not None
+    assert torch.isfinite(projection.weight.grad).all()
 
 
 def test_processor_reuses_qwen_prompt_and_standard_normalization(tmp_path: Path) -> None:

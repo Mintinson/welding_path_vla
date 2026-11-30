@@ -48,6 +48,7 @@ from welding_path_vla.policies.rollout_diagnostics import (
     build_rollout_diagnostics,
     new_rollout_arrays,
 )
+from welding_path_vla.policies.rollout_performance import RolloutPerformance
 from welding_path_vla.robot import SafetyMonitor, SafetyViolation
 from welding_path_vla.simulation import ExpertTrajectory, WeldingEnv
 from welding_path_vla.simulation.evaluation_scenes import (
@@ -163,7 +164,9 @@ def rollout_episode(
 
     # 初始化随机数生成器、仿真环境和输出目录。
     rng = np.random.default_rng(seed)
-    simulation = WeldingEnv(config, seed)
+    performance = RolloutPerformance(config.deployment.profile)
+    with performance.measure("environment_init"):
+        simulation = WeldingEnv(config, seed)
     output.mkdir(parents=True, exist_ok=False)
     (output / "config.json").write_text(
         json.dumps(config.as_dict(), ensure_ascii=False, indent=2),
@@ -183,6 +186,7 @@ def rollout_episode(
     termination_reason = "timeout"
     try:
         # ---------- 任务准备 ----------
+        setup_started = performance.start()
         if scene is not None:
             sampled = replay_scene(simulation, scene)  # 回放预验证场景
             seam, expert = sampled.seam, sampled.expert
@@ -223,14 +227,17 @@ def rollout_episode(
         previous_velocity: np.ndarray | None = None
         previous_progress = 0.0
         suite_observation = simulation.observe()
+        performance.record("scene_setup", setup_started)
 
         # ---------- 主控制循环 ----------
+        loop_started = performance.start()
         for step in range(config.deployment.max_steps):
             # 每步开始时获取当前状态和图像，构造策略输入。
             state = simulation.state()
             images = simulation.images_from_observation(suite_observation)
             if recorder:
-                recorder.append(images)
+                with performance.measure("video_append"):
+                    recorder.append(images)
 
             # 构造统一的 Observation：包含时间、图像、状态向量、任务指令和工艺参数。
             observation = Observation.from_state(
@@ -242,7 +249,8 @@ def rollout_episode(
                 config.task,
             )
             # 策略推理：返回绝对末端执行器动作（位置 + rotation-6D）。
-            action = runtime.select_action(observation)
+            with performance.measure("policy"):
+                action = runtime.select_action(observation)
 
             # 初始化本步诊断变量；若执行失败，这些字段保持默认值（NaN/False/空）。
             command_position = np.full(3, np.nan)
@@ -254,6 +262,7 @@ def rollout_episode(
             joint_limit = False
             action_increment = False
             step_error = ""
+            action_started = performance.start()
             try:
                 # 将策略输出转换为目标位姿，并检查位移是否超过单步上限。
                 command_pose = absolute_ee_action_to_pose(action)
@@ -289,7 +298,8 @@ def rollout_episode(
                 safety.validate_state(state)
                 safety.validate_joint_command(joint_command)
                 pose_action = np.concatenate([command_pose.position, command_pose.quaternion_wxyz])
-                suite_observation = simulation.step(pose_action)[0]
+                with performance.measure("simulation"):
+                    suite_observation = simulation.step(pose_action)[0]
                 collision_pairs = simulation.last_collision_pairs
                 collision = bool(collision_pairs)
                 if collision:
@@ -307,6 +317,8 @@ def rollout_episode(
                 joint_limit = "joint command" in str(error)
                 termination_reason = f"safety_violation: {error}"
                 step_error = str(error)
+            finally:
+                performance.record("action", action_started)
 
             # ---------- 记录本步轨迹数据 ----------
             next_state = simulation.state()
@@ -378,6 +390,8 @@ def rollout_episode(
                 termination_reason = "completed"
                 break
 
+        performance.record("loop", loop_started)
+        finalization_started = performance.start()
         terminal_frames = 0
         if recorder:
             terminal_images = simulation.images_from_observation(suite_observation)
@@ -459,6 +473,14 @@ def rollout_episode(
         if detailed is not None:
             diagnostics["detailed_evaluation"] = detailed
         videos = recorder.finish() if recorder else ()
+        performance.record("finalization", finalization_started)
+        if config.deployment.profile:
+            from OpenGL.GL import GL_RENDERER, glGetString
+
+            renderer = glGetString(GL_RENDERER)
+            diagnostics["performance"] = performance.summary(
+                runtime, len(trajectory["timestamp"]), renderer.decode() if renderer else None
+            )
         report = SimulationRolloutReport(
             task=config.task.task_id,
             episode=episode,
@@ -560,6 +582,7 @@ def rollout_metric_summary(
     return {
         "checkpoint": config.policy.checkpoint,
         "config_path": config.source_config_path,
+        **({"scene_limit": config.deployment.scene_limit} if config.deployment.scene_limit else {}),
         "metrics": {
             "episodes": count,
             "complete_rate": len(complete) / count if count else 0.0,
@@ -687,7 +710,9 @@ def deploy_episodes(config: AppConfig, runtime: Policy) -> list[SimulationRollou
             for report in deploy_task_episodes(
                 config,
                 runtime,
-                [scene for scene in bank["scenes"] if scene["task"]["task_id"] == task],
+                [scene for scene in bank["scenes"] if scene["task"]["task_id"] == task][
+                    : config.deployment.scene_limit
+                ],
                 root,
             )
         ]

@@ -65,12 +65,20 @@ class SceneConfig:
 
 @dataclass(slots=True)
 class RobotConfig:
+    """机器人模型、IK 及仿真执行参数。
+
+    Attributes:
+        tcp_angular_speed_limit_rad_s: 仿真每次 IK 参考姿态相对实测姿态的角速度上限，
+            单位 rad/s；约束参考增量，不替代实际 TCP 速度监测或关节限幅。
+    """
+
     model_id: str = "elfin5pro_photo_layout_v6"
     model_asset: str = "elfin5/elfin5pro_robot.xml"
     initial_joint_deg: list[float] = field(
         default_factory=lambda: [90.9411, -72.1133, 22.0613, 45.5546, 128.4704, -51.3849]
     )
     joint_velocity_limit: float = 1.57
+    tcp_angular_speed_limit_rad_s: float = 1.57
     ik_damping: float = 0.01
     ik_max_step: float = 0.08
     ik_tolerance: float = 0.0005
@@ -407,6 +415,10 @@ class TrainingConfig:
         wandb_mode: W&B 运行模式；默认离线，之后可使用 ``wandb sync`` 上传。
         wandb_project: W&B 项目名称。
         wandb_disable_artifact: 是否禁止 W&B 复制大型 checkpoint，只保留指标。
+        image_aug: 是否启用四种颜色增强，不改变图像几何关系。
+        image_aug_backend: dataloader 在 CPU worker 增强；gpu 在训练设备批量增强。
+        image_aug_gpu_compile: 是否编译 GPU 增强计算；首次调用会触发编译。
+        image_aug_gpu_chunk_size: GPU 增强每块的样本数；None 表示整批计算。
     """
 
     dataset_repo_id: str | None = None
@@ -431,6 +443,9 @@ class TrainingConfig:
     wandb_disable_artifact: bool = True
     amp_dtype: str = "bfloat16"
     image_aug: bool = False
+    image_aug_backend: str = "dataloader"
+    image_aug_gpu_compile: bool = False
+    image_aug_gpu_chunk_size: int | None = 32
     resume: bool = False
     peft: dict[str, Any] | None = None
     phase_sampling: PhaseSamplingConfig = field(default_factory=PhaseSamplingConfig)
@@ -500,6 +515,8 @@ class DeploymentConfig:
         record_video: 是否记录全局与腕部相机视频。
         action_steps: 每次动作块预测后连续执行的动作数；``None`` 保留 checkpoint 配置。
         inference_steps: Flow Matching 去噪步数；``None`` 保留 checkpoint 配置。
+        profile: 记录每条 rollout 的阶段耗时和实际动作块复用率。
+        scene_limit: scene 模式每任务最多运行前 N 个固定场景；None 保留完整场景库。
     """
 
     mode: str = "scene"
@@ -515,6 +532,8 @@ class DeploymentConfig:
     record_video: bool = True
     action_steps: int | None = None
     inference_steps: int | None = None
+    profile: bool = False
+    scene_limit: int | None = None
     # PAIR 部署消融：保留已训练的 Bridge，只将注入动作流的残差置零。
     zero_pair_residual: bool = False
     max_ik_residual: float | None = None
@@ -564,6 +583,9 @@ class AppConfig:
         self.timing.validate()
         if len(self.robot.initial_joint_deg) != 6:
             raise ValueError("robot.initial_joint_deg must contain six values")
+        angular_speed = self.robot.tcp_angular_speed_limit_rad_s
+        if not math.isfinite(angular_speed) or angular_speed <= 0:
+            raise ValueError("robot.tcp_angular_speed_limit_rad_s must be finite and positive")
         if self.workpiece.kind not in {
             "l_joint",
             "pipe_on_plate",
@@ -752,6 +774,13 @@ class AppConfig:
             raise ValueError("policy horizon and training steps must be positive")
         if self.training.amp_dtype not in {"float16", "bfloat16"}:
             raise ValueError("training.amp_dtype must be float16 or bfloat16")
+        if self.training.image_aug_backend not in {"dataloader", "gpu"}:
+            raise ValueError("training.image_aug_backend must be dataloader or gpu")
+        if (
+            self.training.image_aug_gpu_chunk_size is not None
+            and self.training.image_aug_gpu_chunk_size < 1
+        ):
+            raise ValueError("training.image_aug_gpu_chunk_size must be positive or null")
         if self.training.wandb_mode not in {"online", "offline", "disabled"}:
             raise ValueError("training.wandb_mode must be online, offline, or disabled")
         phase_ratios = (
@@ -781,6 +810,8 @@ class AppConfig:
             raise ValueError("deployment counts must be positive")
         if self.deployment.mode not in {"scene", "random"}:
             raise ValueError("deployment.mode must be scene or random")
+        if self.deployment.scene_limit is not None and self.deployment.scene_limit < 1:
+            raise ValueError("deployment.scene_limit must be positive or null")
         if self.deployment.inference_seed is not None and self.deployment.inference_seed < 0:
             raise ValueError("deployment.inference_seed must be non-negative")
         if any(

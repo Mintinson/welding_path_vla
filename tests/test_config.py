@@ -35,6 +35,15 @@ def test_deployment_inference_overrides_must_be_positive() -> None:
         config.validate()
 
 
+@pytest.mark.parametrize("limit", [0.0, -1.0, float("nan"), float("inf"), -float("inf")])
+def test_tcp_angular_speed_limit_must_be_finite_and_positive(limit: float) -> None:
+    """拒绝不能形成有效控制周期角度上限的配置值。"""
+    config = AppConfig.load("configs/default.yaml")
+    config.robot.tcp_angular_speed_limit_rad_s = limit
+    with pytest.raises(ValueError, match="tcp_angular_speed_limit_rad_s"):
+        config.validate()
+
+
 @pytest.mark.parametrize(
     ("path", "seam_id"),
     [

@@ -304,7 +304,8 @@ class WeldingEnv(MujocoEnv):
 
         robosuite 在一个 30 Hz ``step`` 内调用本方法 20 次。每隔 5 个
         物理步重新求解一次 IK，从而保持 600 Hz 物理、120 Hz 控制
-        和 30 Hz 策略时序。
+        和 30 Hz 策略时序。姿态从实测值沿最短旋转路径限速逼近目标，
+        误差在单次角速度预算内时直接到达，不额外延迟到策略周期末尾。
 
         Args:
             action: 世界系绝对 TCP 位姿 ``[x, y, z, qw, qx, qy, qz]``。
@@ -325,9 +326,20 @@ class WeldingEnv(MujocoEnv):
             fraction = 1.0 / controls_left
             target = self.target_pose
             assert target is not None
+            # 世界系旋转误差左乘当前姿态，等价于沿最短路径做 SLERP。
+            rotation_step = rotation_error(target.quaternion_wxyz, current.quaternion_wxyz)
+            max_angle = (
+                self.config.robot.tcp_angular_speed_limit_rad_s / self.config.timing.control_hz
+            )
+            angle = float(np.linalg.norm(rotation_step))
+            if angle > max_angle:
+                rotation_step *= max_angle / angle
+            rotation = Rotation.from_rotvec(rotation_step).as_matrix() @ quaternion_to_matrix(
+                current.quaternion_wxyz
+            )
             intermediate = Pose(
                 current.position + fraction * (target.position - current.position),
-                target.quaternion_wxyz,
+                matrix_to_quaternion(rotation),
             )
             current_joint = self.mj_data.qpos[self.qpos_ids]
             # 上一控制目标比带有执行器滞后的实际状态更适合作为连续 IK 初值，

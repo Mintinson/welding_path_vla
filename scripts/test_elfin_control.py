@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""运行一圈八字或 LeRobot checkpoint，复用同一 ServoP 链路。"""
+"""运行一圈八字或 LeRobot checkpoint（支持同步与 RTC），复用同一 ServoP 链路。"""
 
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import Event
 from time import perf_counter, sleep
+from typing import Any
 
 import numpy as np
-import yaml
 from common import cli, output_json
 from draccus.parsers.decoding import decode
+from lerobot.configs import RTCAttentionSchedule
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.robots.config import RobotConfig
+from lerobot.utils.feature_utils import hw_to_dataset_features
 from lerobot_robot_welding import BlackCamera, ElfinWelding
+from lerobot_robot_welding.rollout import WeldingRTCInferenceEngine, refresh_cameras_after_warmup
 
 from welding_path_vla.core.config import AppConfig, PolicyConfig
+from welding_path_vla.core.config_files import compose_config
 from welding_path_vla.core.geometry import (
     quaternion_to_matrix,
     rotation_to_6d_rows,
@@ -26,7 +31,25 @@ from welding_path_vla.robot.cps_servo import SERVO_LOOKAHEAD_S
 
 @dataclass
 class ElfinControlConfig:
-    """连接地址默认取录制配置，execute 显式开启运动。"""
+    """连接地址默认取录制配置，execute 显式开启运动。
+
+    Attributes:
+        record_config: 真机录制配置文件，提供控制器地址、相机配置与默认任务文本。
+        app_config: 部署配置文件，提供策略类型、checkpoint 路径及结构化任务条件。
+        checkpoint: 可选模型目录，显式传入时覆盖 ``app_config`` 中的配置。
+        host: 可选控制器 IP，显式传入时覆盖 ``record_config`` 中的地址。
+        execute: 是否真正启动 ServoP 下发运动；``False`` 仅做只读与推理演练。
+        duration_s: 计划执行的总动作时长（秒）。
+        task: 可选任务指令文本，覆盖 ``record_config`` 中的 ``dataset.single_task``。
+        rtc: 是否启用 Real-Time Chunking 后台异步推理与 SE(3) 前缀引导。
+        execution_horizon: RTC 前缀引导窗口长度（步数），需满足延迟步数小于该值。
+        max_guidance_weight: RTC 引导梯度权重上限。
+        prefix_attention_schedule: RTC 前缀衰减策略（``EXP``/``LINEAR``/``ZEROS``/``ONES``）。
+        queue_threshold: 队列剩余动作数不大于该阈值时触发下一次 RTC 异步预测。
+        use_torch_compile: 是否启用 ``torch.compile`` 加速推理并在运动前同步预热。
+        compile_mode: ``torch.compile`` 编译模式，RTX 4060 Laptop 推荐使用 ``default``。
+        compile_warmup_inferences: RTC 编译预热推理次数（至少执行 2 次覆盖无前缀与带前缀图）。
+    """
 
     record_config: Path = Path("configs/real_record.yaml")
     app_config: Path | None = None
@@ -35,6 +58,14 @@ class ElfinControlConfig:
     execute: bool = False
     duration_s: float = 26.0
     task: str | None = None
+    rtc: bool = False
+    execution_horizon: int = 12
+    max_guidance_weight: float = 10.0
+    prefix_attention_schedule: str = "EXP"
+    queue_threshold: int = 30
+    use_torch_compile: bool = False
+    compile_mode: str = "default"
+    compile_warmup_inferences: int = 3
 
 
 def figure_eight_offsets(steps: int) -> np.ndarray:
@@ -72,10 +103,174 @@ def figure_eight_policy(
     return predict
 
 
+def configure_policy_compile(policy: Any, compile_mode: str) -> None:
+    """为策略采样入口应用 ``torch.compile``，与 SmolVLA 内置编译路径一致。
+
+    Args:
+        policy: 已加载到推理设备的 LeRobot 策略实例。
+        compile_mode: ``torch.compile`` 模式（如 ``default``）。
+    """
+    import torch
+
+    model = getattr(policy, "model", None)
+    if model is not None and callable(getattr(model, "sample_actions", None)):
+        model.sample_actions = torch.compile(model.sample_actions, mode=compile_mode)
+    else:
+        policy.predict_action_chunk = torch.compile(policy.predict_action_chunk, mode=compile_mode)
+
+
+def build_rtc_engine(
+    runtime: Any,
+    robot: ElfinWelding,
+    task: str,
+    action_hz: float,
+    config: ElfinControlConfig,
+    shutdown_event: Event,
+) -> WeldingRTCInferenceEngine:
+    """初始化策略的 RTC 处理器并构造共享的焊接异步 RTC 推理引擎。
+
+    Args:
+        runtime: 已加载好的项目 ``LeRobotRuntime``。
+        robot: 已连接的 ``ElfinWelding`` 实例。
+        task: 任务自然语言指令。
+        action_hz: 目标动作下发频率（Hz）。
+        config: 命令行控制配置。
+        shutdown_event: 后台线程发生致命异常时用于中止主循环的事件。
+
+    Returns:
+        就绪的 ``WeldingRTCInferenceEngine`` 实例。
+
+    Raises:
+        ValueError: 当前策略不支持 RTC 推理或衰减策略名称非法。
+    """
+    schedule_name = config.prefix_attention_schedule.upper()
+    if schedule_name not in RTCAttentionSchedule.__members__:
+        raise ValueError(f"不支持的 RTC 衰减策略: {config.prefix_attention_schedule}")
+    rtc_config = RTCConfig(
+        enabled=True,
+        prefix_attention_schedule=RTCAttentionSchedule[schedule_name],
+        max_guidance_weight=config.max_guidance_weight,
+        execution_horizon=config.execution_horizon,
+    )
+    runtime.policy.config.rtc_config = rtc_config
+    init_rtc = getattr(runtime.policy, "init_rtc_processor", None)
+    if callable(init_rtc):
+        init_rtc()
+    if getattr(runtime.policy, "rtc_processor", None) is None:
+        raise ValueError(f"当前策略 {runtime.policy.config.type} 不支持 RTC 推理")
+
+    hw_features = hw_to_dataset_features(robot.observation_features, "observation")
+    action_keys = list(robot.action_features.keys())
+    return WeldingRTCInferenceEngine(
+        runtime=runtime,
+        task=task,
+        robot=robot,
+        hw_features=hw_features,
+        keys=action_keys,
+        rtc_config=rtc_config,
+        fps=action_hz,
+        queue_threshold=config.queue_threshold,
+        use_torch_compile=config.use_torch_compile,
+        compile_warmup_inferences=config.compile_warmup_inferences,
+        shutdown_event=shutdown_event,
+    )
+
+
+def run_rtc_rollout(
+    robot: ElfinWelding,
+    engine: WeldingRTCInferenceEngine,
+    config: ElfinControlConfig,
+    action_hz: float,
+    steps: int,
+    shutdown_event: Event,
+) -> int:
+    """按固定节拍执行异步 RTC 推理与伺服下发，返回总推理块数。
+
+    Args:
+        robot: 已连接的 Elfin 机器人实例。
+        engine: 焊接异步 RTC 推理引擎。
+        config: 命令行控制配置。
+        action_hz: 动作点下发频率（Hz）。
+        steps: 计划下发的总动作点数。
+        shutdown_event: 用于感知后台推理致命错误的事件。
+
+    Returns:
+        本次执行实际完成的 RTC 预测次数。
+
+    Raises:
+        RuntimeError: 后台 RTC 推理线程发生不可恢复错误。
+    """
+    if config.use_torch_compile:
+        engine.warmup_compile(robot.get_observation())
+        refresh_cameras_after_warmup(robot)
+    if config.execute:
+        robot.start_servo(action_hz)
+
+    period_s = 1.0 / action_hz
+    played = 0
+    engine.reset()
+    engine.start()
+    engine.resume()
+    try:
+        while played < steps and not shutdown_event.is_set():
+            loop_start = perf_counter()
+            engine.notify_observation(robot.get_observation())
+            action = engine.get_action(None)
+            if action is not None:
+                if config.execute:
+                    robot.send_action(
+                        dict(zip(ABSOLUTE_ACTION_NAMES, action.tolist(), strict=True))
+                    )
+                played += 1
+            sleep(max(0.0, period_s - (perf_counter() - loop_start)))
+        if config.execute and not shutdown_event.is_set():
+            robot.wait_for_actions()
+            sleep(SERVO_LOOKAHEAD_S)
+    finally:
+        engine.stop()
+    if engine.failed:
+        raise RuntimeError("Welding RTC 后台推理线程异常中止")
+    return engine.inference_count
+
+
+def run_sync_rollout(
+    robot: ElfinWelding,
+    predict: Callable[[Observation], np.ndarray],
+    task: str,
+    config: ElfinControlConfig,
+    action_hz: float,
+    steps: int,
+) -> int:
+    """串行预测并执行动作块，当前前缀完成后再采样下一块 TCP 锚点。"""
+    if config.execute:
+        robot.start_servo(action_hz)
+    played = chunks = 0
+    while played < steps:
+        # 当前前缀完成后才读取新锚点；提前预测却不做时间对齐会造成换块回退。
+        targets = predict(robot.policy_observation(task))[: steps - played]
+        if not len(targets):
+            raise ValueError("策略返回了空动作块")
+        played += len(targets)
+        tick = perf_counter()
+        for target in targets:
+            sleep(max(0.0, tick - perf_counter()))
+            if config.execute:
+                robot.send_action(dict(zip(ABSOLUTE_ACTION_NAMES, target, strict=True)))
+            tick = max(tick + 1 / action_hz, perf_counter())
+        if config.execute:
+            robot.wait_for_actions()
+        else:
+            sleep(max(0.0, tick - perf_counter()))
+        chunks += 1
+    if config.execute:
+        sleep(SERVO_LOOKAHEAD_S)
+    return chunks
+
+
 @cli
 def main(config: ElfinControlConfig) -> None:
     """从录制配置连接设备，从项目配置选择动作块节拍和策略。"""
-    settings = yaml.safe_load(config.record_config.read_text(encoding="utf-8"))
+    settings = compose_config(config.record_config)
     recorded = decode(RobotConfig, settings["robot"])
     app = AppConfig.load(config.app_config or recorded.scene_config)
     robot = ElfinWelding(replace(recorded, host=config.host or recorded.host, active=True))
@@ -84,7 +279,11 @@ def main(config: ElfinControlConfig) -> None:
     action_hz = recorded.fps / app.policy.action_stride
     steps = round(config.duration_s * action_hz)
     checkpoint = config.checkpoint or app.policy.checkpoint
+    if config.rtc and not checkpoint:
+        raise ValueError("RTC 模式需要提供 --checkpoint 或在 app_config 中设置 policy.checkpoint")
+
     horizon = app.policy.action_horizon
+    runtime = None
     if checkpoint:
         from welding_path_vla.policies.factory import get_policy_pipeline
         from welding_path_vla.policies.runtime import LeRobotRuntime
@@ -98,60 +297,50 @@ def main(config: ElfinControlConfig) -> None:
         )
         runtime.reset()
         horizon = runtime.policy.config.chunk_size
+        if config.use_torch_compile:
+            configure_policy_compile(runtime.policy, config.compile_mode)
 
-    with ThreadPoolExecutor(max_workers=1) as pool, robot:
+    with robot:
         initial = robot.policy_observation(task)
-        position, quaternion = initial.state[6:9], initial.state[9:13]
-        start = np.r_[position, rotation_to_6d_rows(quaternion_to_matrix(quaternion))]
-        predict = (
-            runtime.predict_absolute_chunk
-            if checkpoint
-            else figure_eight_policy(start, steps, app.policy)
-        )
-        if config.execute:
-            robot.start_servo(action_hz)
-
-        def predict_next() -> np.ndarray:
-            return predict(robot.policy_observation(task))
-
-        pending = pool.submit(predict_next)
-        tick = perf_counter()
-        played = chunks = 0
-        while played < steps:
-            targets = pending.result()[: steps - played]
-            if not len(targets):
-                raise ValueError("策略返回了空动作块")
-            played += len(targets)
-            if played < steps:
-                pending = pool.submit(predict_next)
-            for target in targets:
-                sleep(max(0.0, tick - perf_counter()))
-                if config.execute:
-                    robot.send_action(dict(zip(ABSOLUTE_ACTION_NAMES, target, strict=True)))
-                tick = max(tick + 1 / action_hz, perf_counter())
-            chunks += 1
-        if config.execute:
-            robot.wait_for_actions()
-            sleep(SERVO_LOOKAHEAD_S)
+        if config.rtc:
+            assert runtime is not None
+            shutdown_event = Event()
+            engine = build_rtc_engine(runtime, robot, task, action_hz, config, shutdown_event)
+            chunks = run_rtc_rollout(robot, engine, config, action_hz, steps, shutdown_event)
         else:
-            sleep(max(0.0, tick - perf_counter()))
-        output_json(
-            {
-                "host": robot.config.host,
-                "execute": config.execute,
-                "cameras": {
-                    name: "black" if isinstance(camera, BlackCamera) else "device"
-                    for name, camera in robot.cameras.items()
-                },
-                "task": initial.instruction,
-                "state_size": initial.state.size,
-                "checkpoint": checkpoint,
-                "chunks": chunks,
-                "action_hz": action_hz,
-                "action_horizon": horizon,
-                "action_steps": app.policy.action_steps,
-            }
-        )
+            if runtime is not None and config.use_torch_compile:
+                runtime.predict_absolute_chunk(initial)
+                runtime.reset()
+                refresh_cameras_after_warmup(robot)
+            position, quaternion = initial.state[6:9], initial.state[9:13]
+            start = np.r_[position, rotation_to_6d_rows(quaternion_to_matrix(quaternion))]
+            predict = (
+                runtime.predict_absolute_chunk
+                if runtime is not None
+                else figure_eight_policy(start, steps, app.policy)
+            )
+            chunks = run_sync_rollout(robot, predict, task, config, action_hz, steps)
+
+        report: dict[str, Any] = {
+            "host": robot.config.host,
+            "execute": config.execute,
+            "rtc": config.rtc,
+            "cameras": {
+                name: "black" if isinstance(camera, BlackCamera) else "device"
+                for name, camera in robot.cameras.items()
+            },
+            "task": initial.instruction,
+            "state_size": initial.state.size,
+            "checkpoint": checkpoint,
+            "chunks": chunks,
+            "action_hz": action_hz,
+            "action_horizon": horizon,
+            "action_steps": app.policy.action_steps,
+        }
+        if config.rtc:
+            report["execution_horizon"] = config.execution_horizon
+            report["queue_threshold"] = config.queue_threshold
+        output_json(report)
 
 
 if __name__ == "__main__":
