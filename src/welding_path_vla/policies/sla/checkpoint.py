@@ -30,11 +30,16 @@ def model_config(policy):
     """从项目配置构造保留 32D 参数布局的原生模型。"""
     from .core.models.pi0_config import Pi0Config
 
+    parameters = policy.get("parameters", {})
+    mode = parameters.get("finetune_mode", "lora")
+    if mode not in ("lora", "full"):
+        raise ValueError("SLA finetune_mode must be lora or full")
+
     return Pi0Config(
         pi05=True,
-        paligemma_variant="gemma_2b_lora",
+        paligemma_variant="gemma_2b" if mode == "full" else "gemma_2b_lora",
         action_expert_variant="gemma_300m",
-        train_vision_encoder=policy.get("parameters", {}).get("train_vision_encoder", False),
+        train_vision_encoder=mode == "full" or parameters.get("train_vision_encoder", False),
         action_dim=32,
         action_horizon=policy["action_horizon"],
         max_token_len=200,

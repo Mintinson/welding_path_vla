@@ -1,0 +1,18 @@
+includes:
+  - sla_a100_vision_aug.yaml
+
+policy:
+  parameters:
+    # 全量更新语言主干、SigLIP 和动作专家。
+    finetune_mode: full
+    fsdp_devices: 2
+    gradient_accumulation_steps: 16
+    # 双卡分片下预留连续显存，供反向传播的临时缓冲使用。
+    xla_preallocate_fraction: 0.95
+
+training:
+  # 全局 micro-batch 为 2，累积 16 次得到有效 batch 32。
+  batch_size: 2
+  output_dir: /root/.cache/welding_path_vla/outputs/sla_curve_plate_a100_full
+  eval_split: 0
+  eval_steps: 0

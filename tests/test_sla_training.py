@@ -2,6 +2,7 @@
 """使用微型 NNX 网络验证真实训练入口与 Orbax 恢复契约。"""
 
 import json
+import os
 from dataclasses import replace
 
 import numpy as np
@@ -12,7 +13,7 @@ jnp = pytest.importorskip("jax.numpy")
 nnx = pytest.importorskip("flax.nnx")
 ocp = pytest.importorskip("orbax.checkpoint")
 
-from welding_path_vla.core.config import PolicyConfig, TrainingConfig
+from welding_path_vla.core.config import AppConfig, PolicyConfig, TrainingConfig
 from welding_path_vla.policies.sla import checkpoint, data, training
 
 
@@ -33,9 +34,12 @@ class TinyModel(nnx.Module):
 class TinyConfig:
     """模拟模型配置，仅替换大模型构建，保留 NNX 状态恢复。"""
 
+    def __init__(self, mode):
+        self.mode = mode
+
     def get_freeze_filter(self):
-        """冻结模拟视觉参数。"""
-        return lambda path, value: path[0] == "vision"
+        """默认冻结模拟视觉参数，全量模式更新两个参数。"""
+        return lambda path, value: self.mode == "lora" and path[0] == "vision"
 
     def load(self, params):
         """按生产路径将 Orbax 纯字典替换回 NNX 状态。"""
@@ -48,10 +52,12 @@ class TinyConfig:
         return TinyModel()
 
 
-def test_training_checkpoint_resume_matches_continuous(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["lora", "full"])
+def test_training_checkpoint_resume_matches_continuous(mode, tmp_path, monkeypatch):
     """间隔和末步 checkpoint 都可加载，恢复后与连续训练一致。"""
-    config = TinyConfig()
-    monkeypatch.setattr(checkpoint, "model_config", lambda policy: config)
+    monkeypatch.setattr(
+        checkpoint, "model_config", lambda policy: TinyConfig(policy["parameters"]["finetune_mode"])
+    )
     monkeypatch.setattr(checkpoint, "initialize_model", lambda policy, seed: (TinyModel(), {}))
     monkeypatch.setattr(data, "make_datasets", lambda *args: (range(8), None, {}, {"train": [0]}))
     monkeypatch.setattr(data, "make_tokenizer", lambda path: None)
@@ -82,6 +88,7 @@ def test_training_checkpoint_resume_matches_continuous(tmp_path, monkeypatch):
     vocab.write_bytes(b"local tokenizer fixture")
     policy = PolicyConfig(
         parameters={
+            "finetune_mode": mode,
             "tokenizer_path": str(vocab),
             "gradient_accumulation_steps": 2,
             "fsdp_devices": 1,
@@ -125,10 +132,12 @@ def test_training_checkpoint_resume_matches_continuous(tmp_path, monkeypatch):
     restored_model, assets = checkpoint.load_model(resumed)
     continuous_model, _ = checkpoint.load_model(continuous)
     np.testing.assert_array_equal(restored_model.action.value, continuous_model.action.value)
-    np.testing.assert_array_equal(restored_model.vision.value, 2.0)
+    np.testing.assert_array_equal(restored_model.vision.value, continuous_model.vision.value)
+    assert bool(restored_model.vision.value == 2.0) == (mode == "lora")
     assert float(restored_model.action.value) != 0.5
     assert float(earlier_model.action.value) != float(restored_model.action.value)
     assert assets["step"] == 3
+    assert assets["policy"]["parameters"]["finetune_mode"] == mode
     assert checkpoint.resolve_checkpoint(tmp_path / "resumed") == resumed
     assert (resumed / assets["tokenizer_path"]).read_bytes() == vocab.read_bytes()
     log = (tmp_path / "resumed/train.log").read_text()
@@ -136,7 +145,25 @@ def test_training_checkpoint_resume_matches_continuous(tmp_path, monkeypatch):
     assert "step:3 smpl:" in log and "ETA:0:00:00" in log
     assert "Restoring optimizer" in log and "First backward pass" in log
     first_record = json.loads((tmp_path / "continuous/metrics.jsonl").read_text().splitlines()[0])
-    assert first_record["grad_norm"] == pytest.approx(9.0)
+    if mode == "lora":
+        assert first_record["grad_norm"] == pytest.approx(9.0)
+
+
+def test_full_preset_sets_training_allocator(monkeypatch):
+    """全量预设在 JAX 初始化前覆盖启动脚本的按需分配默认值。"""
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.75")
+    monkeypatch.delenv("XLA_CLIENT_MEM_FRACTION", raising=False)
+    config = AppConfig.load("configs/sla_a100_full.yaml")
+    parameters = config.policy.parameters
+    assert parameters["finetune_mode"] == "full"
+    assert parameters["fsdp_devices"] == 2
+    assert config.training.batch_size * parameters["gradient_accumulation_steps"] == 32
+
+    training.configure_jax(parameters["xla_preallocate_fraction"])
+    assert os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] == "true"
+    assert os.environ["XLA_CLIENT_MEM_FRACTION"] == "0.95"
+    assert "XLA_PYTHON_CLIENT_MEM_FRACTION" not in os.environ
 
 
 @pytest.mark.parametrize("workers", [0, 1])

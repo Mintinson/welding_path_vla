@@ -15,9 +15,16 @@ from pprint import pformat
 from .logging import TrainingProgress, phase, training_log
 
 
-def configure_jax():
-    """在导入 JAX 前关闭整卡预分配，给数据与渲染保留显存。"""
+def configure_jax(preallocate_fraction: float | None = None):
+    """在导入 JAX 前设置显存池；未指定比例时默认按需申请。"""
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    if preallocate_fraction is not None:
+        if not 0 < preallocate_fraction <= 1:
+            raise ValueError("SLA xla_preallocate_fraction must be in (0, 1]")
+        # 避免 JAX 同时读取新旧上限变量时拒绝启动。
+        os.environ.pop("XLA_PYTHON_CLIENT_MEM_FRACTION", None)
+        os.environ["XLA_CLIENT_MEM_FRACTION"] = str(preallocate_fraction)
+        os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "true"
 
 
 def initialize_optimizer_state(tx, params, mesh):
@@ -78,7 +85,7 @@ def train(policy, training):
 
 
 def train_model(policy, training):
-    """训练 LoRA 和动作专家，记录验证指标并保存完整恢复状态。
+    """训练 SLA 策略，记录验证指标并保存完整恢复状态。
 
     Args:
         policy: SLA 策略及原生模型参数配置。
@@ -88,7 +95,8 @@ def train_model(policy, training):
         最后一个完整 checkpoint 的路径。
     """
     started_at = time.perf_counter()
-    configure_jax()
+    parameters = policy.parameters
+    configure_jax(parameters.get("xla_preallocate_fraction"))
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -109,8 +117,8 @@ def train_model(policy, training):
     from .data import make_datasets, make_tokenizer, prepare_batch
 
     if training.phase_sampling.enabled or training.peft:
-        raise ValueError("SLA uses native LoRA; PEFT and phase sampling are not supported")
-    devices = int(policy.parameters.get("fsdp_devices", jax.device_count()))
+        raise ValueError("SLA does not support PEFT or phase sampling")
+    devices = int(parameters.get("fsdp_devices", jax.device_count()))
     logging.info("JAX:%s devices:%s FSDP:%d", jax.__version__, jax.devices(), devices)
     if training.batch_size % jax.device_count():
         raise ValueError("Global batch_size must be divisible by the total device count")
@@ -119,7 +127,6 @@ def train_model(policy, training):
     root = Path(training.output_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     validate_checkpoint_storage(root)
-    parameters = policy.parameters
     accumulation = int(parameters.get("gradient_accumulation_steps", 8))
     state_dropout_prob = float(parameters.get("state_dropout_prob", 0.0))
     if not 0.0 <= state_dropout_prob <= 1.0:
@@ -168,7 +175,7 @@ def train_model(policy, training):
     else:
         if any(p.name.isdigit() for p in root.iterdir()):
             raise FileExistsError("Checkpoints already exist; use resume or a new output_dir")
-        with phase("Loading SLA pretrained weights and initializing LoRA"):
+        with phase("Loading SLA pretrained weights"):
             model, report = initialize_model(asdict(policy), training.seed)
         logging.info("Pretrained weight import: %s", report)
         (root / "weight_import.json").write_text(json.dumps(report, indent=2))
@@ -349,6 +356,8 @@ def train_model(policy, training):
             raise FloatingPointError(f"Non-finite SLA gradient: step={step}")
         params, optimizer = update(params, optimizer, grads)
         jax.block_until_ready((params, optimizer))
+        # 梯度已用完，释放显存后再为下一步分配累积缓冲。
+        del grads
         step_s = time.perf_counter() - step_started
         record = {
             "step": step + 1,

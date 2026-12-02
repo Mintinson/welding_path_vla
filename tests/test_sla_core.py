@@ -105,7 +105,8 @@ def test_local_tokenizer_uses_thirteen_state_values(tmp_path):
     assert not np.any(tokens[~valid])
 
 
-def test_real_checkpoint_shapes_match_vendored_model():
+@pytest.mark.parametrize("mode", ["lora", "full"])
+def test_real_checkpoint_shapes_match_vendored_model(mode):
     """仅 trace 完整 Pi0.5，用 Orbax 元数据核对真实权重，不分配大参数。"""
     from pathlib import Path
 
@@ -117,8 +118,10 @@ def test_real_checkpoint_shapes_match_vendored_model():
     source = Path(__file__).resolve().parents[1] / "checkpoints/SLA_base/params"
     if not (source / "_METADATA").is_file():
         pytest.skip("未下载 SLA_base Orbax 元数据")
-    shape_model = nnx.eval_shape(model_config({"action_horizon": 30}).create, jax.random.key(0))
-    expected = traverse_util.flatten_dict(nnx.state(shape_model).to_pure_dict(), sep="/")
+    config = model_config({"action_horizon": 30, "parameters": {"finetune_mode": mode}})
+    shape_model = nnx.eval_shape(config.create, jax.random.key(0))
+    state = nnx.state(shape_model)
+    expected = traverse_util.flatten_dict(state.to_pure_dict(), sep="/")
     with ocp.PyTreeCheckpointer() as checkpointer:
         metadata = checkpointer.metadata(source)["params"]
     loaded = {
@@ -128,7 +131,12 @@ def test_real_checkpoint_shapes_match_vendored_model():
     assert len(loaded) == 57
     missing = set(expected) - set(loaded)
     extra = set(loaded) - set(expected)
-    assert missing and all("lora" in key for key in missing)
+    if mode == "full":
+        assert not missing
+        assert not jax.tree.leaves(state.filter(config.get_freeze_filter()))
+        assert sum(value.size for value in expected.values()) == 3_353_433_872
+    else:
+        assert missing and all("lora" in key for key in missing)
     assert extra and all(key.startswith("align_projector/") for key in extra)
     for key in set(expected) & set(loaded):
         assert isinstance(expected[key], jax.ShapeDtypeStruct)
