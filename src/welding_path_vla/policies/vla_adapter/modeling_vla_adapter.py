@@ -86,10 +86,19 @@ class VLAAdapterBackbone(nn.Module):
         self.qwen.model.layers = self.qwen.model.layers[: config.num_bridge_layers]
         self.qwen.config.num_hidden_layers = config.num_bridge_layers
         self.qwen.model.config.num_hidden_layers = config.num_bridge_layers
-        self.qwen.to(torch.bfloat16)
+        # 全量微调让 AdamW 更新 FP32 权重，避免小学习率的更新被 BF16 舍入。
+        self.qwen.to(torch.float32 if config.train_language_model else torch.bfloat16)
         if config.gradient_checkpointing_qwen:
-            self.qwen.gradient_checkpointing_enable()
+            if config.train_language_model:
+                self.qwen.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
+            else:
+                self.qwen.gradient_checkpointing_enable()
             self.qwen.config.use_cache = False
+        if config.gradient_checkpointing_vision:
+            self.vision_encoder.dino_featurizer.set_grad_checkpointing()
+            self.vision_encoder.siglip_featurizer.set_grad_checkpointing()
         if not config.train_vision_encoder:
             dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16}[
                 config.frozen_vision_dtype

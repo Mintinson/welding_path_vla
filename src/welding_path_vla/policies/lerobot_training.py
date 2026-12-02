@@ -337,6 +337,11 @@ def train(policy: PolicyConfig, training: TrainingConfig, spec: LeRobotPolicySpe
 
         enabled = policy.parameters.get("use_amp", True)
         precision = policy.parameters.get("dtype", training.amp_dtype) if enabled else "float32"
+        # VLA-Adapter 只读取视觉倒数第二层，尾部参数不会收到动作损失梯度。
+        vla_full_backbone = spec.family == "vla_adapter" and (
+            getattr(config.policy, "train_vision_encoder", False)
+            or getattr(config.policy, "train_language_model", False)
+        )
         accelerator = FiniteGradientAccelerator(
             step_scheduler_with_optimizer=False,
             mixed_precision={"bfloat16": "bf16", "float16": "fp16"}.get(precision, "no"),
@@ -344,7 +349,10 @@ def train(policy: PolicyConfig, training: TrainingConfig, spec: LeRobotPolicySpe
                 non_blocking=True,
             ),
             kwargs_handlers=[
-                DistributedDataParallelKwargs(find_unused_parameters=training.peft is not None)
+                DistributedDataParallelKwargs(
+                    find_unused_parameters=training.peft is not None or vla_full_backbone,
+                    gradient_as_bucket_view=vla_full_backbone,
+                )
             ],
         )
     resume_config = (
