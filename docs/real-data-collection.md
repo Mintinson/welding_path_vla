@@ -126,6 +126,7 @@ pixi run record-real --resume=true --task_conditions.direction=reverse
 
 - 最终训练特征沿用仿真：双相机、13D 状态、9D 世界系绝对 TCP 动作；仅任务文本时不生成虚构参数或阶段标签。
 - `meta/real_capture_contract.json` 标记实测后继动作来源；恢复录制会使旧训练清单失效，必须重新整理。
+- 项目 `train_policy.py` 在启动 LeRobot 训练前校验训练清单、动作预测长度、采样步幅及真机相对动作统计的样本计数。整理后的数据目录应完整传输，包含 `meta/stats.json` 和 `meta/welding_path_vla_export.json`。
 - `meta/real_sessions/*.jsonl` 记录每次连接时的有效 TCP/UCS、world 外参和采集时序。sample 记录包含 source 状态查询起止、主线程取图完成和 target 状态查询起止时间，以及相应状态/动作。
 - 会话日志同时包含重置和作废周期，不能直接按行与最终 Parquet 对齐；后续同步研究还需完善与已保存样本索引的关联。所有这些时间都是主机时序，不是曝光时间。
 - 整理只扫描数值数据并更新动作统计与清单，不修改 Parquet、视频或图像，也不触碰机械臂。

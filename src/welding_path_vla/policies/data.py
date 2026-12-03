@@ -165,12 +165,17 @@ def validate_dataset(training: TrainingConfig, policy: PolicyConfig) -> PolicyDa
     action_names = meta.features["action"].get("names")
     if action_names != list(ABSOLUTE_ACTION_NAMES):
         raise ValueError("数据集必须保存 absolute EE targets, 请用新版 export-lerobot 重新导出")
-    manifest_path = Path(training.dataset_root or "") / MANIFEST_PATH
-    if not manifest_path.exists():
-        raise ValueError("数据集缺少 relative_action manifest, 请重新导出")
-    representation = json.loads(manifest_path.read_text(encoding="utf-8")).get(
-        "action_representation", {}
+    root = Path(training.dataset_root or "")
+    manifest_path = root / MANIFEST_PATH
+    prepare = (
+        "请运行 scripts/prepare_real_dataset.py"
+        if (root / "meta/real_capture_contract.json").is_file()
+        else "请重新导出"
     )
+    if not manifest_path.exists():
+        raise ValueError(f"数据集缺少 relative_action manifest: {root}; {prepare}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    representation = manifest.get("action_representation", {})
     expected = (policy.action_representation, policy.action_horizon, policy.action_stride)
     actual = (
         representation.get("type"),
@@ -178,7 +183,25 @@ def validate_dataset(training: TrainingConfig, policy: PolicyConfig) -> PolicyDa
         representation.get("stride"),
     )
     if actual != expected:
-        raise ValueError(f"动作契约不匹配: policy={expected}, dataset={actual}")
+        raise ValueError(f"动作契约不匹配: policy={expected}, dataset={actual}; {prepare}")
+    if manifest.get("source_kind") == "real_passive":
+        # 整理脚本按完整 chunk 内的动作向量计数；原生录制统计则按帧计数。
+        horizon, stride = policy.action_horizon, policy.action_stride
+        count = horizon * sum(
+            max(0, int(episode["length"]) - (horizon - 1) * stride) for episode in meta.episodes
+        )
+        action_stats = (meta.stats or {}).get("action", {})
+        moments = [np.asarray(action_stats.get(name, [])) for name in ("mean", "std")]
+        if (
+            count < 2
+            or np.asarray(action_stats.get("count", [])).tolist() != [count]
+            or any(
+                value.shape != (action_dimension,) or not np.isfinite(value).all()
+                for value in moments
+            )
+            or (moments[1] < 0).any()
+        ):
+            raise ValueError(f"真机数据的 relative action 统计与训练契约不符: {root}; {prepare}")
     if training.phase_sampling.enabled:
         index_path = (
             Path(training.phase_sampling.index_path)

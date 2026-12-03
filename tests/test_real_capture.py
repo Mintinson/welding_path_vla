@@ -20,7 +20,9 @@ from welding_path_vla.dataset.record_conditions import (
     ConditionedRecordConfig,
     record_with_conditions,
 )
+from welding_path_vla.policies import lerobot_training
 from welding_path_vla.policies.data import validate_dataset
+from welding_path_vla.policies.spec import ACT
 from welding_path_vla.robot.cps_reader import CPSStateReader
 
 
@@ -383,6 +385,19 @@ def test_native_record_discard_reset_resume_and_prepare(monkeypatch, tmp_path):
         for path in root.rglob("*")
         if path.suffix in {".parquet", ".mp4"}
     }
+    training = TrainingConfig(dataset_repo_id="test/real", dataset_root=str(root))
+    policy = PolicyConfig(action_horizon=2)
+    stats_path = root / "meta/stats.json"
+    native_stats = stats_path.read_text()
+
+    def reached_training_setup(*args):
+        raise RuntimeError("reached training setup")
+
+    # 保留真实的训练入口与数据检查，不初始化模型或启动优化。
+    monkeypatch.setattr(lerobot_training, "make_train_config", reached_training_setup)
+    with pytest.raises(ValueError, match="缺少 relative_action manifest"):
+        lerobot_training.train(policy, training, ACT)
+
     report = prepare_real_dataset(root, action_horizon=2, require_task_labels=False)
     assert report["episodes"] == 3 and report["frames"] == 12
     assert all(sha256(path.read_bytes()).hexdigest() == digest for path, digest in media.items())
@@ -390,11 +405,16 @@ def test_native_record_discard_reset_resume_and_prepare(monkeypatch, tmp_path):
     assert manifest["action_source"] == "next_measured_tcp"
     statistics = json.loads((root / "meta/stats.json").read_text())["action"]
     np.testing.assert_allclose(statistics["mean"][:3], [0.0015, 0, 0], atol=1e-6)
-    checked = validate_dataset(
-        TrainingConfig(dataset_repo_id="test/real", dataset_root=str(root)),
-        PolicyConfig(action_horizon=2),
-    )
+    checked = validate_dataset(training, policy)
     assert checked.frames == 12 and checked.episodes == 3
+    with pytest.raises(RuntimeError, match="reached training setup"):
+        lerobot_training.train(policy, training, ACT)
+
+    relative_stats = stats_path.read_text()
+    stats_path.write_text(native_stats)
+    with pytest.raises(ValueError, match="relative action 统计"):
+        lerobot_training.train(policy, training, ACT)
+    stats_path.write_text(relative_stats)
     reopened = LeRobotDataset("test/real", root=root, video_backend="pyav")
     sample = reopened[0]
     assert sample["observation.state"].shape == (13,)

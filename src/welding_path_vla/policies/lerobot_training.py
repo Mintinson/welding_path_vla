@@ -327,6 +327,8 @@ def training_plan(
 
 def train(policy: PolicyConfig, training: TrainingConfig, spec: LeRobotPolicySpec) -> Path:
     """运行官方训练循环，并固定保存本地日志。"""
+    validate_dataset(training, policy)
+
     from lerobot.scripts.lerobot_train import train as lerobot_train
 
     config = make_train_config(policy, training, spec)
