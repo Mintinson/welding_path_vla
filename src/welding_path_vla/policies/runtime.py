@@ -28,7 +28,8 @@ from welding_path_vla.policies.action_processors import (
 )
 from welding_path_vla.policies.base import Observation
 from welding_path_vla.policies.checkpoint import resolve_checkpoint
-from welding_path_vla.policies.spec import LeRobotPolicySpec
+from welding_path_vla.policies.rtc import make_trained_rtc_prefix, validate_trained_rtc
+from welding_path_vla.policies.spec import POLICY_SPECS, RTC_POLICY_SPECS, LeRobotPolicySpec
 from welding_path_vla.policies.state_history import RobotStateHistory
 
 
@@ -48,6 +49,9 @@ def load_policy_config(
     config_path = checkpoint / "config.json"
     config_data = json.loads(config_path.read_text(encoding="utf-8"))
     if "type" in config_data:
+        spec = POLICY_SPECS.get(config_data["type"])
+        if spec is not None:
+            spec.config_class()
         return PreTrainedConfig.from_pretrained(checkpoint)
     with config_type("json"):
         return parse(config_class, config_path, args=[])
@@ -126,6 +130,8 @@ class LeRobotRuntime:
     inference_dtype: str | None = None
     action_queue: deque[np.ndarray] = field(default_factory=deque, init=False)
     state_history: RobotStateHistory | None = field(default=None, init=False)
+    # 由部署选择硬前缀推理，训练覆盖范围始终从 checkpoint 读取。
+    trained_rtc: bool = field(default=False, init=False)
     # 每条 episode 的真实预测次数和限幅清队列次数，用于解释动作块复用率。
     prediction_count: int = field(default=0, init=False)
     queue_clear_count: int = field(default=0, init=False)
@@ -155,10 +161,13 @@ class LeRobotRuntime:
         path = resolve_checkpoint(checkpoint)
         selected = device if is_torch_device_available(device) else str(auto_select_torch_device())
         config_class = spec.config_class()
-        policy_class = spec.policy_class()
         config = load_policy_config(path, config_class)
         if not isinstance(config, config_class):
             raise ValueError(f"checkpoint policy is not {spec.display_name}: {path}")
+        rtc_spec = RTC_POLICY_SPECS.get(spec.family)
+        if rtc_spec is not None and config.type == rtc_spec.policy_type:
+            spec = rtc_spec
+        policy_class = spec.policy_class()
         config.device = selected
         apply_inference_overrides(
             config,
@@ -261,6 +270,7 @@ class LeRobotRuntime:
             "n_action_steps": int(getattr(config, "n_action_steps", 8)),
             "rtc_supported": callable(getattr(self.policy, "init_rtc_processor", None))
             and getattr(config, "action_head", "flow_matching") != "l1",
+            "rtc_training_max_delay": getattr(config, "rtc_training_max_delay", 0),
             "image_max_side": image_max_side,
             "camera_names": camera_names or ["global", "wrist"],
             "state_dim": state_dim,
@@ -337,16 +347,22 @@ class LeRobotRuntime:
         Raises:
             ValueError: 启用 RTC 但当前策略不支持 ``rtc_processor``。
         """
-        self.policy.config.rtc_config = rtc_config
+        enabled = rtc_config is not None and rtc_config.enabled
+        trained = enabled and getattr(rtc_config, "mode", "guided") == "trained"
+        config = self.policy.config
+        if trained:
+            validate_trained_rtc(
+                rtc_config.execution_horizon,
+                config.chunk_size,
+                getattr(config, "rtc_training_max_delay", 0),
+            )
         init_rtc = getattr(self.policy, "init_rtc_processor", None)
         if callable(init_rtc):
+            config.rtc_config = None if trained else rtc_config
             init_rtc()
-        if (
-            rtc_config is not None
-            and getattr(rtc_config, "enabled", False)
-            and getattr(self.policy, "rtc_processor", None) is None
-        ):
-            raise ValueError(f"当前策略 {self.policy.config.type} 不支持 RTC 推理")
+        if enabled and not trained and getattr(self.policy, "rtc_processor", None) is None:
+            raise ValueError(f"当前策略 {config.type} 不支持 RTC 推理")
+        self.trained_rtc = trained
 
     def predict_rtc_chunk(
         self,
@@ -401,19 +417,28 @@ class LeRobotRuntime:
                 normalizer_step,
                 device,
                 execution_horizon,
-                pad_to_horizon=pad_to_horizon,
+                pad_to_horizon=pad_to_horizon and not self.trained_rtc,
             )
         elif prev_orig is not None and prev_orig.numel() > 0:
             prev_left_over = prev_orig[:execution_horizon].to(device)
 
-        # RTC 内部在 enable_grad 下计算前缀引导梯度，不能使用 inference_mode。
+        if self.trained_rtc:
+            prefix = make_trained_rtc_prefix(
+                prev_left_over,
+                inference_delay,
+                self.policy.config.rtc_training_max_delay,
+                self.policy.config.chunk_size,
+            )
+            rtc_kwargs = {"rtc_prefix": prefix}
+        else:
+            rtc_kwargs = {
+                "inference_delay": inference_delay,
+                "prev_chunk_left_over": prev_left_over,
+            }
+        # 引导模式在 enable_grad 下计算梯度，外层使用 no_grad 保留其能力。
         with torch.no_grad():
             with self.autocast_context():
-                actions = self.policy.predict_action_chunk(
-                    processed,
-                    inference_delay=inference_delay,
-                    prev_chunk_left_over=prev_left_over,
-                )
+                actions = self.policy.predict_action_chunk(processed, **rtc_kwargs)
             original = actions[0].detach().to(torch.float32).cpu()
             absolute = self.postprocessor(actions)[0].detach().to(torch.float64).cpu()
         return original, absolute

@@ -161,7 +161,7 @@ class PolicyInferenceServer:
         self.port = port
         # GPU 前向串行锁，防止并发请求打乱 processor 锚点或显存状态。
         self.inference_lock = Lock()
-        self.active_rtc_key: tuple[int, float, str] | None = None
+        self.active_rtc_key: tuple[str, int, float, str] | None = None
         self.http_server = self.build_http_server()
         self.server_thread: Thread | None = None
 
@@ -177,26 +177,24 @@ class PolicyInferenceServer:
     def ensure_server_rtc(self, rtc_header: dict[str, Any]) -> None:
         """按客户端请求参数同步服务端 RTC 处理器配置。"""
         configure_rtc = getattr(self.runtime, "configure_rtc", None)
-        if not callable(configure_rtc) or not self.runtime.runtime_info().get("rtc_supported"):
-            policy_type = self.runtime.runtime_info().get("policy_type", "unknown")
+        mode = str(rtc_header.get("mode", "guided"))
+        info = self.runtime.runtime_info()
+        supported = (
+            info.get("rtc_training_max_delay", 0) if mode == "trained" else info.get("rtc_supported")
+        )
+        if not callable(configure_rtc) or not supported:
+            policy_type = info.get("policy_type", "unknown")
             raise ValueError(f"远端策略 {policy_type} 不支持 RTC 推理")
 
-        from lerobot.configs import RTCAttentionSchedule
-        from lerobot.policies.rtc.configuration_rtc import RTCConfig
+        from welding_path_vla.policies.rtc import make_rtc_config
 
         horizon = int(rtc_header["execution_horizon"])
         weight = float(rtc_header["max_guidance_weight"])
         schedule = str(rtc_header["prefix_attention_schedule"]).upper()
-        rtc_key = (horizon, weight, schedule)
+        rtc_key = (mode, horizon, weight, schedule)
         if self.active_rtc_key == rtc_key:
             return
-        rtc_config = RTCConfig(
-            enabled=True,
-            prefix_attention_schedule=RTCAttentionSchedule[schedule],
-            max_guidance_weight=weight,
-            execution_horizon=horizon,
-        )
-        configure_rtc(rtc_config)
+        configure_rtc(make_rtc_config(mode, horizon, weight, schedule))
         self.active_rtc_key = rtc_key
 
     def handle_predict(self, payload: bytes) -> bytes:
@@ -373,6 +371,7 @@ class RemoteLeRobotRuntime:
     chunk_size: int = field(default=30, init=False)
     n_action_steps: int = field(default=8, init=False)
     rtc_supported: bool = field(default=False, init=False)
+    rtc_training_max_delay: int = field(default=0, init=False)
     effective_image_size: int | None = field(default=None, init=False)
     camera_names: list[str] = field(default_factory=lambda: ["global", "wrist"], init=False)
     state_dim: int = field(default=13, init=False)
@@ -453,6 +452,7 @@ class RemoteLeRobotRuntime:
         self.chunk_size = int(info.get("chunk_size", 30))
         self.n_action_steps = int(self.action_steps or info.get("n_action_steps", 8))
         self.rtc_supported = bool(info.get("rtc_supported", False))
+        self.rtc_training_max_delay = int(info.get("rtc_training_max_delay", 0))
         self.effective_image_size = (
             self.image_size if self.image_size is not None else info.get("image_max_side")
         )
@@ -471,6 +471,7 @@ class RemoteLeRobotRuntime:
             "chunk_size": self.chunk_size,
             "n_action_steps": self.n_action_steps,
             "rtc_supported": self.rtc_supported,
+            "rtc_training_max_delay": self.rtc_training_max_delay,
             "image_max_side": self.effective_image_size,
             "camera_names": list(self.camera_names),
             "state_dim": self.state_dim,
@@ -482,13 +483,16 @@ class RemoteLeRobotRuntime:
         }
 
     def configure_rtc(self, rtc_config: Any | None) -> None:
-        """记录客户端 RTC 引导参数，并校验远端策略是否支持 RTC。"""
-        if (
-            rtc_config is not None
-            and getattr(rtc_config, "enabled", False)
-            and not self.rtc_supported
-        ):
-            raise ValueError(f"远端策略 {self.policy_type} 不支持 RTC 推理")
+        """记录客户端 RTC 参数，并根据服务端 checkpoint 校验模式。"""
+        if rtc_config is not None and rtc_config.enabled:
+            if getattr(rtc_config, "mode", "guided") == "trained":
+                from welding_path_vla.policies.rtc import validate_trained_rtc
+
+                validate_trained_rtc(
+                    rtc_config.execution_horizon, self.chunk_size, self.rtc_training_max_delay
+                )
+            elif not self.rtc_supported:
+                raise ValueError(f"远端策略 {self.policy_type} 不支持 RTC 推理")
         self.rtc_config = rtc_config
 
     def record_state(self, observation: Observation) -> None:
@@ -612,6 +616,7 @@ class RemoteLeRobotRuntime:
             extra_blobs.append(prev_orig_bytes)
 
         rtc_header = {
+            "mode": getattr(self.rtc_config, "mode", "guided"),
             "inference_delay": int(inference_delay),
             "execution_horizon": int(execution_horizon),
             "max_guidance_weight": max_guidance_weight,

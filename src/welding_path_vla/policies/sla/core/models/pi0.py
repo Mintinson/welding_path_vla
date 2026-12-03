@@ -7,10 +7,10 @@ import jax
 import jax.numpy as jnp
 from typing_extensions import override
 
-from welding_path_vla.policies.sla.core.models import model as _model
-from welding_path_vla.policies.sla.core.models import pi0_config
 import welding_path_vla.policies.sla.core.models.gemma as _gemma
 import welding_path_vla.policies.sla.core.models.siglip as _siglip
+from welding_path_vla.policies.sla.core.models import model as _model
+from welding_path_vla.policies.sla.core.models import pi0_config
 from welding_path_vla.policies.sla.core.shared import array_typing as at
 
 logger = logging.getLogger("openpi")
@@ -46,16 +46,19 @@ def make_attn_mask(input_mask, mask_ar):
 
 @at.typecheck
 def posemb_sincos(
-    pos: at.Real[at.Array, " b"], embedding_dim: int, min_period: float, max_period: float
-) -> at.Float[at.Array, "b {embedding_dim}"]:
-    """Computes sine-cosine positional embedding vectors for scalar positions."""
+    pos: at.Real[at.Array, " b"] | at.Real[at.Array, "b t"],
+    embedding_dim: int,
+    min_period: float,
+    max_period: float,
+) -> at.Float[at.Array, "b {embedding_dim}"] | at.Float[at.Array, "b t {embedding_dim}"]:
+    """对整块时间或逐动作步时间计算正弦余弦编码。"""
     if embedding_dim % 2 != 0:
         raise ValueError(f"embedding_dim ({embedding_dim}) must be divisible by 2")
 
     fraction = jnp.linspace(0.0, 1.0, embedding_dim // 2)
     period = min_period * (max_period / min_period) ** fraction
     sinusoid_input = jnp.einsum(
-        "i,j->ij",
+        "...i,j->...ij",
         pos,
         1.0 / period * 2 * jnp.pi,
         precision=jax.lax.Precision.HIGHEST,
@@ -67,6 +70,7 @@ class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self.rtc_training_max_delay = config.rtc_training_max_delay
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
         # TODO: rewrite gemma in NNX. For now, use bridge.
@@ -138,12 +142,15 @@ class Pi0(_model.BaseModel):
 
     @at.typecheck
     def embed_suffix(
-        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, " b"]
+        self,
+        obs: _model.Observation,
+        noisy_actions: _model.Actions,
+        timestep: at.Float[at.Array, " b"] | at.Float[at.Array, "b ah"],
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
         at.Bool[at.Array, " s"],
-        at.Float[at.Array, "b emb"] | None,
+        at.Float[at.Array, "b emb"] | at.Float[at.Array, "b ah emb"] | None,
     ]:
         input_mask = []
         ar_mask = []
@@ -169,7 +176,10 @@ class Pi0(_model.BaseModel):
             adarms_cond = time_emb
         else:
             # mix timestep + action information using an MLP (no adaRMS)
-            time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
+            time_tokens = (
+                einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
+                if time_emb.ndim == 2 else time_emb
+            )
             action_time_tokens = jnp.concatenate([action_tokens, time_tokens], axis=-1)
             action_time_tokens = self.action_time_mlp_in(action_time_tokens)
             action_time_tokens = nnx.swish(action_time_tokens)
@@ -213,7 +223,20 @@ class Pi0(_model.BaseModel):
         batch_shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
         time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
+        conditioned = None
+        if self.rtc_training_max_delay:
+            delays = jax.random.randint(
+                jax.random.fold_in(time_rng, 1), batch_shape, 0, self.rtc_training_max_delay + 1
+            )
+            if action_mask is not None:
+                # 保留至少一个有效后缀动作供监督，补齐维度仍由原掩码屏蔽。
+                valid_steps = jnp.any(jnp.broadcast_to(action_mask, actions.shape), axis=-1)
+                delays = jnp.minimum(delays, jnp.maximum(valid_steps.sum(axis=-1) - 1, 0))
+            conditioned = jnp.arange(self.action_horizon) < delays[..., None]
+            time = jnp.where(conditioned, 0, time[..., None])
         time_expanded = time[..., None, None]
+        if conditioned is not None:
+            time_expanded = time[..., None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
@@ -231,8 +254,11 @@ class Pi0(_model.BaseModel):
 
         squared_error = jnp.square(v_t - u_t)
         if action_mask is None:
-            return jnp.mean(squared_error, axis=-1)
+            per_step = jnp.mean(squared_error, axis=-1)
+            return per_step if conditioned is None else jnp.where(conditioned, 0, per_step)
         valid = jnp.broadcast_to(action_mask, squared_error.shape)
+        if conditioned is not None:
+            valid = valid & ~conditioned[..., None]
         return jnp.sum(jnp.where(valid, squared_error, 0.0)) / jnp.maximum(valid.sum(), 1)
 
     @override
@@ -243,6 +269,8 @@ class Pi0(_model.BaseModel):
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
+        action_prefix: at.Float[at.Array, "b ah ad"] | None = None,
+        action_prefix_mask: at.Bool[at.Array, "b ah"] | None = None,
     ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
@@ -251,6 +279,8 @@ class Pi0(_model.BaseModel):
         batch_size = observation.state.shape[0]
         if noise is None:
             noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+        if action_prefix is not None:
+            noise = jnp.where(action_prefix_mask[..., None], action_prefix, noise)
 
         # first fill KV cache with a forward pass of the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
@@ -260,8 +290,11 @@ class Pi0(_model.BaseModel):
 
         def step(carry):
             x_t, time = carry
+            timestep = jnp.broadcast_to(time, batch_size)
+            if action_prefix is not None:
+                timestep = jnp.where(action_prefix_mask, 0, timestep[:, None])
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
+                observation, x_t, timestep
             )
             # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
             # other
@@ -290,7 +323,10 @@ class Pi0(_model.BaseModel):
             assert prefix_out is None
             v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
-            return x_t + dt * v_t, time + dt
+            updated = x_t + dt * v_t
+            if action_prefix is not None:
+                updated = jnp.where(action_prefix_mask[..., None], action_prefix, updated)
+            return updated, time + dt
 
         def cond(carry):
             x_t, time = carry

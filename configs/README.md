@@ -101,3 +101,31 @@ pixi run policy-sim-deploy \
 ```
 
 两个字段默认为 `null`，此时严格保留 checkpoint 内的 `n_action_steps` 和 `num_steps`。
+
+## 训练期 RTC 与 Elfin 真机部署
+
+VLA-Adapter 的 `flow_matching` 动作头、Trajectory-VLA、Traj-VLA-Qwen、SmolVLA、xVLA 和 SLA 的动作训练阶段使用同一个开关。训练配置示例
+
+```yaml
+policy:
+  parameters:
+    rtc_training_max_delay: 6
+```
+
+单位为动作步数，默认 `0`。基础 checkpoint 可用于微调，训练上限随新 checkpoint 保存。恢复训练时沿用 checkpoint 的值。
+
+SmolVLA 和 xVLA 保持原有 `policy.family`。训练启用 TT-RTC 后，项目入口会将官方配置和权重载入 `smolvla_rtc` 或 `xvla_rtc` 策略类型，部署从 checkpoint 自动识别。SLA 使用 JAX 训练，也可在微调配置中用 `policy.checkpoint` 指定已有项目 checkpoint。
+
+把以下字段加入 `--robot.scene_config` 指定的部署 YAML，并通过 `--policy.path` 加载完成 TT-RTC 微调的 checkpoint。使用远端推理时，控制端按相同配置发起请求，服务器从其实际加载的 checkpoint 校验训练上限。
+
+```yaml
+deployment:
+  rtc:
+    mode: trained
+    execution_horizon: 10
+    queue_threshold: 12
+```
+
+`execution_horizon` 是可提供的前缀容量，需在 `[训练最大延迟, chunk_size - 训练最大延迟]` 内。`queue_threshold` 是启动后台推理的队列余量，至少等于训练最大延迟。设 `mode: off` 使用同步推理，设 `mode: guided` 选择支持 IT-RTC 的策略。省略 `deployment.rtc` 时沿用原有 rollout CLI 配置。仿真部署使用同步动作复用。
+
+SLA 真机 TT-RTC 通过 `scripts/serve_policy.py` 提供。服务端使用 SLA 部署 YAML 加载模型，Elfin 控制端在场景 YAML 中设置 `deployment.remote_url` 和 `deployment.rtc.mode: trained`。

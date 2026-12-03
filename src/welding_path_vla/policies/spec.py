@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from typing import Any, Literal
 
@@ -199,10 +199,22 @@ XVLA = LeRobotPolicySpec(
     ),
 )
 
+RTC_POLICY_SPECS = {
+    spec.family: replace(
+        spec,
+        policy_type=f"{spec.family}_rtc",
+        config_class_path=f"welding_path_vla.policies.{spec.family}.configuration_{spec.family}_rtc.{class_name}Config",
+        policy_class_path=f"welding_path_vla.policies.{spec.family}.modeling_{spec.family}_rtc.{class_name}Policy",
+        implementation="local",
+    )
+    for spec, class_name in ((SMOLVLA, "SmolVLARTC"), (XVLA, "XVLARTC"))
+}
+
 POLICY_SPECS = {
     spec.family: spec
     for spec in (ACT, SMOLVLA, TRAJECTORY_VLA, TRAJ_VLA_QWEN, VLA_ADAPTER, PI0, PI05, XVLA)
 }
+POLICY_SPECS.update({spec.policy_type: spec for spec in RTC_POLICY_SPECS.values()})
 
 
 def get_policy_spec(family: str) -> LeRobotPolicySpec:
@@ -218,6 +230,7 @@ __all__ = [
     "PI0",
     "PI05",
     "POLICY_SPECS",
+    "RTC_POLICY_SPECS",
     "SMOLVLA",
     "TRAJECTORY_VLA",
     "TRAJ_VLA_QWEN",

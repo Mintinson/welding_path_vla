@@ -393,8 +393,9 @@ def test_reanchor_rtc_prefix_transforms_se3_and_normalizes():
     assert torch.all(padded[2:] == 0)
 
 
+@pytest.mark.parametrize("trained", [False, True])
 def test_native_rollout_rtc_reanchors_prefix_and_injects_welding_prompt(
-    monkeypatch, devices, tmp_path, reverse_pipe_top_config
+    monkeypatch, devices, tmp_path, reverse_pipe_top_config, trained
 ):
     """官方 lerobot-rollout 开启 RTC 时，后台线程重锚定 SE(3) 前缀并携带方向提示。"""
     import torch
@@ -417,7 +418,14 @@ def test_native_rollout_rtc_reanchors_prefix_and_injects_welding_prompt(
     from welding_path_vla.policies.welding_prompt import WeldingPromptBuilder
 
     cps, _ = devices
-    TrajectoryVLAConfig(device="cpu", chunk_size=10, n_action_steps=8).save_pretrained(tmp_path)
+    TrajectoryVLAConfig(
+        device="cpu", chunk_size=10, n_action_steps=8, rtc_training_max_delay=3 if trained else 0
+    ).save_pretrained(tmp_path)
+    if trained:
+        with reverse_pipe_top_config.open("a") as profile:
+            profile.write(
+                "deployment: {rtc: {mode: trained, execution_horizon: 5, queue_threshold: 6}}\n"
+            )
     PolicyProcessorPipeline(
         steps=[
             RenameObservationsProcessorStep(),
@@ -434,7 +442,10 @@ def test_native_rollout_rtc_reanchors_prefix_and_injects_welding_prompt(
     calls = []
 
     def load(checkpoint, config):
-        def predict(observation, inference_delay=None, prev_chunk_left_over=None):
+        def predict(observation, inference_delay=0, prev_chunk_left_over=None, rtc_prefix=None):
+            if rtc_prefix is not None:
+                inference_delay = int(rtc_prefix.mask.sum())
+                prev_chunk_left_over = rtc_prefix.actions[rtc_prefix.mask]
             calls.append(
                 {
                     "task": observation["task"],
@@ -446,7 +457,7 @@ def test_native_rollout_rtc_reanchors_prefix_and_injects_welding_prompt(
             )
             actions = torch.tensor([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).repeat(1, 10, 1)
             actions[0, :, 0] = torch.arange(1, 11, dtype=torch.float32) * 0.001
-            return actions
+            return actions if rtc_prefix is None else rtc_prefix.freeze(actions)
 
         policy = SimpleNamespace(
             config=config,
@@ -498,6 +509,36 @@ def test_native_rollout_rtc_reanchors_prefix_and_injects_welding_prompt(
     assert guided and guided[0]["prefix"].shape[-1] == 9
     assert guided[0]["prefix"].shape[0] <= 5
     assert cps.calls[:2] == ["start", "push"] and cps.calls[-2:] == ["stop", "disconnect"]
+
+
+def test_trained_rtc_discards_chunk_if_consumption_exceeds_conditioned_delay(monkeypatch):
+    """超过硬前缀的实际消费后保留旧队列，避免拼接未经条件化的后续动作。"""
+    import torch
+    from lerobot.policies.rtc import ActionQueue, LatencyTracker
+    from lerobot_robot_welding.rollout import WeldingRTCInferenceEngine
+
+    from welding_path_vla.policies.rtc import TrainedRTCConfig
+
+    rtc = TrainedRTCConfig(execution_horizon=3)
+    queue = ActionQueue(rtc)
+    old_chunk = torch.arange(6.0)[:, None]
+    queue.merge(old_chunk, old_chunk, 0)
+    tracker = LatencyTracker()
+    tracker.add(0.02)
+
+    def predict(observation, *, inference_delay, **kwargs):
+        assert inference_delay == 1
+        queue.get()
+        queue.get()
+        return old_chunk + 100, old_chunk + 100
+
+    engine = WeldingRTCInferenceEngine(
+        SimpleNamespace(predict_rtc_chunk=predict), "", None, {}, [], rtc, fps=30
+    )
+    monkeypatch.setattr(engine, "build_observation", lambda raw_obs: None)
+    engine.infer_once({}, queue, tracker, 1 / 30)
+    assert engine.inference_count == 0
+    assert torch.equal(queue.get_processed_left_over(), old_chunk[2:])
 
 
 def test_native_rollout_rtc_rejects_policy_without_rtc_processor(monkeypatch, devices, tmp_path):

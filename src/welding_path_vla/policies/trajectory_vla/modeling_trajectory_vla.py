@@ -18,6 +18,7 @@ from lerobot.utils.constants import (
 )
 from torch import Tensor
 
+from welding_path_vla.policies.rtc import TrainedRTCPrefix
 from welding_path_vla.policies.trajectory_vla.configuration_trajectory_vla import (
     TrajectoryVLAConfig,
 )
@@ -147,6 +148,7 @@ class TrajectoryVLAPolicy(PreTrainedPolicy):
         batch: dict[str, Tensor],
         noise: Tensor | None = None,
         on_step: Callable[[DenoisingState], None] | None = None,
+        rtc_prefix: TrainedRTCPrefix | None = None,
         **kwargs: Any,
     ) -> Tensor:
         """预测完整短时轨迹，并裁掉内部 padding 维。"""
@@ -160,6 +162,7 @@ class TrajectoryVLAPolicy(PreTrainedPolicy):
             state,
             noise=noise,
             on_step=on_step,
+            rtc_prefix=rtc_prefix,
         )
         action_feature = self.config.action_feature
         if action_feature is None:
@@ -213,7 +216,7 @@ class TrajectoryVLAPolicy(PreTrainedPolicy):
     ) -> tuple[Tensor, dict[str, Any]]:
         """执行训练前向，并返回 LeRobot 约定的 loss 与日志字典。"""
         output = self.forward_intermediates(batch, noise, time)
-        loss = self.reduce_losses(output.losses, batch.get("action_is_pad"), reduction)
+        loss = self.reduce_losses(output.losses, output.action_loss_mask, reduction)
         logged_loss = loss.mean() if loss.ndim else loss
         return loss, {
             "loss": float(logged_loss.detach()),
