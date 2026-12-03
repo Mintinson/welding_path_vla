@@ -1,0 +1,18 @@
+includes:
+  - deploy/vla_adapter_pipe_top.yaml
+
+policy:
+  checkpoint: outputs/train/vla_adapter_flow_real_pipe_top_full/025000/pretrained_model
+  action_steps: 8
+
+deployment:
+  # 在 8 GB 显卡（如 RTX 4060 Laptop）上可开启 bfloat16 推理，峰值显存约 2.9 GB。
+  inference_dtype: bfloat16
+  # 抑制 25k 步 Flow 速度场残余白噪声导致的机械臂高频抖动（0.0=零噪声确定性采样，
+  # 也可设为 flow_noise_scale: 0.3 + flow_num_samples: 4 做多样本平均）。
+  # flow_noise_scale: 0.0
+  # flow_num_samples: 1
+
+task:
+  # 与圆管顶部采集配置的当前方向一致，作为模型的结构化方向条件。
+  direction: reverse
