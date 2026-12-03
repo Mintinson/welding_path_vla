@@ -29,6 +29,7 @@ from welding_path_vla.policies.action_processors import (
     reanchor_rtc_prefix,  # noqa: F401
 )
 from welding_path_vla.policies.base import Observation
+from welding_path_vla.policies.remote import RemoteLeRobotRuntime
 from welding_path_vla.policies.runtime import LeRobotRuntime, apply_inference_overrides
 from welding_path_vla.policies.spec import POLICY_SPECS, LeRobotPolicySpec
 from welding_path_vla.policies.traj_vla_qwen import (  # noqa: F401
@@ -112,7 +113,10 @@ class WeldingInferenceEngine(InferenceEngine):
         """推理在官方调用线程内运行。"""
 
     def stop(self) -> None:
-        """ServoP 由机器人的断开流程停止。"""
+        """ServoP 由机器人的断开流程停止；远端运行时在此关闭持久连接。"""
+        close = getattr(self.runtime, "close", None)
+        if callable(close):
+            close()
 
     def reset(self) -> None:
         self.runtime.reset()
@@ -219,7 +223,7 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         self.worker_thread.start()
 
     def stop(self) -> None:
-        """通知后台 RTC 线程退出并等待收尾。"""
+        """通知后台 RTC 线程退出并等待收尾，同时释放远端连接。"""
         self.shutdown_event.set()
         self.policy_active.clear()
         if self.worker_thread is not None and self.worker_thread.is_alive():
@@ -227,6 +231,9 @@ class WeldingRTCInferenceEngine(InferenceEngine):
             if self.worker_thread.is_alive():
                 logger.warning("Welding RTC 线程在 %.1fs 内未退出", RTC_JOIN_TIMEOUT_S)
             self.worker_thread = None
+        close = getattr(self.runtime, "close", None)
+        if callable(close):
+            close()
 
     def pause(self) -> None:
         """暂停后台推理。"""
@@ -410,16 +417,42 @@ class WeldingRTCInferenceEngine(InferenceEngine):
                 self.global_shutdown_event.set()
 
 
+class RemoteStubPolicy(torch.nn.Module):
+    """远端推理模式下跳过本地权重加载的轻量占位策略。"""
+
+    def __init__(self, config: Any) -> None:
+        super().__init__()
+        self.config = config
+        self.type = getattr(config, "type", "remote")
+        self.rtc_processor = None
+
+    @classmethod
+    def from_pretrained(cls, *args: Any, config: Any | None = None, **kwargs: Any) -> Any:
+        del args, kwargs
+        return cls(config)
+
+    def init_rtc_processor(self) -> None:
+        """远端模式由服务端执行真实 RTC 初始化，此处保持无操作。"""
+
+    def reset(self) -> None:
+        """远端模式由 ``RemoteLeRobotRuntime`` 负责重置。"""
+
+
 @contextmanager
-def elfin_policy_loading(inference_dtype: str | None) -> Iterator[None]:
+def elfin_policy_loading(
+    inference_dtype: str | None,
+    remote_mode: bool = False,
+) -> Iterator[None]:
     """在官方 context 加载策略期间注入本地策略查找、CPU PEFT 合并和推理精度。
 
     LeRobot 原生 ``build_rollout_context`` 仅内置官方策略表，且加载 PEFT 模型后会
     直接把未合并的双份权重搬运到 GPU。此上下文在不修改 LeRobot 源码的前提下，
     回退到项目策略表、在 CPU 上完成 ``merge_and_unload()`` 并在上卡前转换目标精度；
+    启用远端推理时直接返回轻量占位策略，避免控制端加载任何本地模型权重。
 
     Args:
         inference_dtype: 部署配置中的推理精度（``None``、``float32`` 或 ``bfloat16``）。
+        remote_mode: 是否为远端推理模式（跳过本地权重与 PEFT 加载）。
     """
     import lerobot.rollout.context as rollout_context
     import peft
@@ -434,6 +467,8 @@ def elfin_policy_loading(inference_dtype: str | None) -> Iterator[None]:
         return policy
 
     def resolve_policy_class(name: str) -> Any:
+        if remote_mode:
+            return RemoteStubPolicy
         try:
             policy_class = original_get_policy_class(name)
         except ValueError:
@@ -465,6 +500,8 @@ def elfin_policy_loading(inference_dtype: str | None) -> Iterator[None]:
         return PrecisionPolicyLoader
 
     def load_and_merge_peft(*args: Any, **kwargs: Any) -> Any:
+        if remote_mode:
+            return args[0]
         merged = original_peft_loader(*args, **kwargs).merge_and_unload()
         return cast_for_inference(merged)
 
@@ -478,7 +515,7 @@ def elfin_policy_loading(inference_dtype: str | None) -> Iterator[None]:
 
 
 def build_elfin_rollout_context(config, shutdown_event):
-    """沿用官方 context，为 Elfin 接好整块解码、RTC 与高频伺服。"""
+    """沿用官方 context，为 Elfin 接好整块解码、RTC、远端推理与高频伺服。"""
     if not isinstance(config.robot, ElfinWeldingConfig):
         return native_context_builder(config, shutdown_event)
     if not config.robot.active:
@@ -493,47 +530,25 @@ def build_elfin_rollout_context(config, shutdown_event):
     app_config = AppConfig.load(config.robot.scene_config)
     deployment = app_config.deployment
     inference_dtype = deployment.inference_dtype
-    with elfin_policy_loading(inference_dtype):
+    remote_mode = bool(deployment.remote_url)
+    with elfin_policy_loading(inference_dtype, remote_mode=remote_mode):
         ctx = native_context_builder(config, shutdown_event)
     robot = ctx.hardware.robot_wrapper.inner
+    remote_runtime: RemoteLeRobotRuntime | None = None
     try:
-        policy = ctx.policy.policy
-        apply_inference_overrides(
-            policy.config,
-            action_steps=None,
-            inference_steps=deployment.inference_steps,
-            flow_noise_scale=deployment.flow_noise_scale,
-            flow_num_samples=deployment.flow_num_samples,
-        )
-        preprocessor, postprocessor = ctx.policy.preprocessor, ctx.policy.postprocessor
-        uses_welding_pipeline = isinstance(
-            policy.config, (TrajectoryVLAConfig, TrajVLAQwenConfig, VLAAdapterConfig)
-        ) or any(
-            isinstance(step, RelativeEEActionsProcessorStep) for step in preprocessor.steps
-        )
-        if uses_welding_pipeline:
-            connect_relative_processors(preprocessor, postprocessor, require_saved=True)
-            configure_welding_prompt_builder(preprocessor)
-            prepare = getattr(policy, "prepare_for_inference", None)
-            if callable(prepare):
-                prepare()
-            spec = policy_spec_for_type(policy.config.type)
-            runtime = LeRobotRuntime(
-                policy,
-                preprocessor,
-                postprocessor,
-                config.device,
-                spec,
-                inference_dtype=inference_dtype,
+        if remote_mode:
+            assert deployment.remote_url is not None
+            remote_runtime = RemoteLeRobotRuntime(
+                base_url=deployment.remote_url,
+                timeout_s=deployment.remote_timeout_s,
+                jpeg_quality=deployment.remote_jpeg_quality,
+                image_size=deployment.remote_image_size,
+                action_steps=deployment.action_steps or app_config.policy.action_steps,
             )
             if isinstance(config.inference, RTCInferenceConfig):
-                if (
-                    config.inference.rtc.enabled
-                    and getattr(policy, "rtc_processor", None) is None
-                ):
-                    raise ValueError(f"当前策略 {policy.config.type} 不支持 RTC 推理")
+                remote_runtime.configure_rtc(config.inference.rtc)
                 ctx.policy.inference = WeldingRTCInferenceEngine(
-                    runtime=runtime,
+                    runtime=remote_runtime,
                     task=config.task,
                     robot=robot,
                     hw_features=ctx.data.hw_features,
@@ -541,26 +556,85 @@ def build_elfin_rollout_context(config, shutdown_event):
                     rtc_config=config.inference.rtc,
                     fps=config.fps,
                     queue_threshold=config.inference.queue_threshold,
-                    use_torch_compile=config.use_torch_compile,
-                    compile_warmup_inferences=config.compile_warmup_inferences,
+                    use_torch_compile=False,
+                    compile_warmup_inferences=0,
                     shutdown_event=shutdown_event,
                 )
             else:
                 ctx.policy.inference = WeldingInferenceEngine(
-                    runtime,
+                    remote_runtime,
                     config.task,
                     robot,
                     ctx.data.hw_features,
                     ctx.data.ordered_action_keys,
                 )
-            if config.use_torch_compile:
-                ctx.policy.inference.warmup_compile(robot.get_observation())
-                refresh_cameras_after_warmup(robot)
+        else:
+            policy = ctx.policy.policy
+            apply_inference_overrides(
+                policy.config,
+                action_steps=None,
+                inference_steps=deployment.inference_steps,
+                flow_noise_scale=deployment.flow_noise_scale,
+                flow_num_samples=deployment.flow_num_samples,
+            )
+            preprocessor, postprocessor = ctx.policy.preprocessor, ctx.policy.postprocessor
+            uses_welding_pipeline = isinstance(
+                policy.config, (TrajectoryVLAConfig, TrajVLAQwenConfig, VLAAdapterConfig)
+            ) or any(
+                isinstance(step, RelativeEEActionsProcessorStep) for step in preprocessor.steps
+            )
+            if uses_welding_pipeline:
+                connect_relative_processors(preprocessor, postprocessor, require_saved=True)
+                configure_welding_prompt_builder(preprocessor)
+                prepare = getattr(policy, "prepare_for_inference", None)
+                if callable(prepare):
+                    prepare()
+                spec = policy_spec_for_type(policy.config.type)
+                runtime = LeRobotRuntime(
+                    policy,
+                    preprocessor,
+                    postprocessor,
+                    config.device,
+                    spec,
+                    inference_dtype=inference_dtype,
+                )
+                if isinstance(config.inference, RTCInferenceConfig):
+                    if (
+                        config.inference.rtc.enabled
+                        and getattr(policy, "rtc_processor", None) is None
+                    ):
+                        raise ValueError(f"当前策略 {policy.config.type} 不支持 RTC 推理")
+                    ctx.policy.inference = WeldingRTCInferenceEngine(
+                        runtime=runtime,
+                        task=config.task,
+                        robot=robot,
+                        hw_features=ctx.data.hw_features,
+                        keys=ctx.data.ordered_action_keys,
+                        rtc_config=config.inference.rtc,
+                        fps=config.fps,
+                        queue_threshold=config.inference.queue_threshold,
+                        use_torch_compile=config.use_torch_compile,
+                        compile_warmup_inferences=config.compile_warmup_inferences,
+                        shutdown_event=shutdown_event,
+                    )
+                else:
+                    ctx.policy.inference = WeldingInferenceEngine(
+                        runtime,
+                        config.task,
+                        robot,
+                        ctx.data.hw_features,
+                        ctx.data.ordered_action_keys,
+                    )
+                if config.use_torch_compile:
+                    ctx.policy.inference.warmup_compile(robot.get_observation())
+                    refresh_cameras_after_warmup(robot)
         # 官方回初始位按同名关节键构造动作，Elfin 的观测和 TCP 动作键不同。
         ctx.hardware.initial_position = None
         robot.start_servo(config.fps)
         return ctx
     except BaseException:
+        if remote_runtime is not None:
+            remote_runtime.close()
         robot.disconnect()
         raise
 

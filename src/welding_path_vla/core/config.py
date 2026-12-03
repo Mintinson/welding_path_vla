@@ -518,6 +518,10 @@ class DeploymentConfig:
         inference_dtype: 推理精度；``None`` 保留模型默认精度，``bfloat16`` 启用低显存混合精度。
         flow_noise_scale: Flow 推理初始噪声缩放系数（``1.0`` 为标准高斯，``0.0`` 为零噪声）。
         flow_num_samples: Flow Matching 复用同一次 VLM 条件并行去噪并求平均的样本数。
+        remote_url: 可选远端推理服务地址（如 ``http://127.0.0.1:8765``）；设置后跳过本地加载模型。
+        remote_timeout_s: 远端单次推理 HTTP 请求超时时间（秒）。
+        remote_jpeg_quality: 远端传输相机图像使用的 JPEG 压缩质量（1-100）。
+        remote_image_size: 远端传输前按长边等比缩放的目标像素；``None`` 时自动沿用服务端模型尺寸。
         profile: 记录每条 rollout 的阶段耗时和实际动作块复用率。
         scene_limit: scene 模式每任务最多运行前 N 个固定场景；None 保留完整场景库。
     """
@@ -538,6 +542,10 @@ class DeploymentConfig:
     inference_dtype: str | None = None
     flow_noise_scale: float = 1.0
     flow_num_samples: int = 1
+    remote_url: str | None = None
+    remote_timeout_s: float = 5.0
+    remote_jpeg_quality: int = 92
+    remote_image_size: int | None = None
     profile: bool = False
     scene_limit: int | None = None
     # PAIR 部署消融：保留已训练的 Bridge，只将注入动作流的残差置零。
@@ -834,6 +842,12 @@ class AppConfig:
             raise ValueError("deployment.flow_noise_scale must be non-negative")
         if self.deployment.flow_num_samples < 1:
             raise ValueError("deployment.flow_num_samples must be positive")
+        if self.deployment.remote_timeout_s <= 0:
+            raise ValueError("deployment.remote_timeout_s must be positive")
+        if not 1 <= self.deployment.remote_jpeg_quality <= 100:
+            raise ValueError("deployment.remote_jpeg_quality must be in [1, 100]")
+        if self.deployment.remote_image_size is not None and self.deployment.remote_image_size < 16:
+            raise ValueError("deployment.remote_image_size must be at least 16 or null")
         if any(
             value is not None and value <= 0
             for value in (

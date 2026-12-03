@@ -1,0 +1,584 @@
+"""基于 HTTP/1.1 长连接与 JPEG 二进制帧的远端策略推理服务端和客户端。
+
+服务端运行在独立 GPU 主机上，复用 :class:`LeRobotRuntime` 执行预处理、RTC
+SE(3) 前缀重锚定、模型推理与后处理；客户端运行在机器人控制机上，零本地显存
+占用，实现与本地运行时一致的同步与 RTC 调用接口。
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import logging
+import socket
+import struct
+from collections import deque
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock, Thread
+from time import perf_counter
+from typing import Any
+from urllib.parse import urlparse
+
+import cv2
+import numpy as np
+
+from welding_path_vla.policies.base import Observation
+from welding_path_vla.policies.runtime import LeRobotRuntime
+
+logger = logging.getLogger(__name__)
+
+# 二进制消息头长度字段采用 4 字节大端无符号整数编码。
+HEADER_LENGTH_STRUCT = struct.Struct(">I")
+# 默认 JPEG 编码质量，在 224 长边下两路相机合计约 20-35 KB。
+DEFAULT_JPEG_QUALITY = 92
+
+
+def pack_binary_message(header: dict[str, Any], blobs: list[bytes]) -> bytes:
+    """将 JSON 元数据与多个原始二进制块打包为单段零拷贝传输帧。
+
+    Args:
+        header: 可 JSON 序列化的控制元数据字典。
+        blobs: 依次拼接在消息头之后的原始字节块列表（如 JPEG 图像或张量缓冲）。
+
+    Returns:
+        结构为 ``[4B header_len][UTF-8 JSON][blob_0][blob_1]...`` 的字节串。
+    """
+    payload_header = {**header, "blob_lengths": [len(blob) for blob in blobs]}
+    header_bytes = json.dumps(payload_header, separators=(",", ":")).encode("utf-8")
+    return b"".join([HEADER_LENGTH_STRUCT.pack(len(header_bytes)), header_bytes, *blobs])
+
+
+def unpack_binary_message(payload: bytes) -> tuple[dict[str, Any], list[bytes]]:
+    """解包由 :func:`pack_binary_message` 生成的二进制消息帧。
+
+    Args:
+        payload: 完整的二进制消息体。
+
+    Returns:
+        ``(header, blobs)`` 元组，其中 ``blobs`` 顺序与发送端完全一致。
+    """
+    header_len = HEADER_LENGTH_STRUCT.unpack_from(payload, 0)[0]
+    offset = HEADER_LENGTH_STRUCT.size
+    header = json.loads(payload[offset : offset + header_len].decode("utf-8"))
+    offset += header_len
+    blobs: list[bytes] = []
+    for blob_len in header.get("blob_lengths", ()):
+        blobs.append(payload[offset : offset + blob_len])
+        offset += blob_len
+    return header, blobs
+
+
+def encode_rgb_jpeg(
+    image: np.ndarray,
+    max_side: int | None = None,
+    quality: int = DEFAULT_JPEG_QUALITY,
+) -> bytes:
+    """按长边等比缩小 RGB 图像并编码为 JPEG 字节串。
+
+    保持原始长宽比缩小可避免破坏策略的 ``resize_with_pad`` 几何比例，同时把单帧
+    双目传输体积从约 1.84 MB 压低至 20-35 KB。
+
+    Args:
+        image: 形状为 ``(H, W, 3)`` 的 RGB ``uint8`` 图像。
+        max_side: 可选目标长边像素；仅在原图长边更大时缩小。
+        quality: JPEG 压缩质量（1-100）。
+
+    Returns:
+        编码后的 JPEG 字节串。
+    """
+    rgb = np.ascontiguousarray(image, dtype=np.uint8)
+    height, width = rgb.shape[:2]
+    if max_side is not None and max(height, width) > max_side:
+        scale = max_side / float(max(height, width))
+        resized_w = max(1, round(width * scale))
+        resized_h = max(1, round(height * scale))
+        rgb = cv2.resize(rgb, (resized_w, resized_h), interpolation=cv2.INTER_AREA)
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    if not ok:
+        raise RuntimeError("JPEG 编码失败")
+    return encoded.tobytes()
+
+
+def decode_rgb_jpeg(raw: bytes) -> np.ndarray:
+    """将 JPEG 字节串解码为 RGB ``uint8`` 图像数组。"""
+    buffer = np.frombuffer(raw, dtype=np.uint8)
+    bgr = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise ValueError("JPEG 解码失败")
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def detect_image_max_side(policy_config: Any) -> int | None:
+    """从策略配置推断建议的客户端缩放长边尺寸，避免多传冗余像素。"""
+    resize_shape = getattr(policy_config, "resize_imgs_with_padding", None)
+    if resize_shape and len(resize_shape) == 2:
+        return int(max(resize_shape))
+    return None
+
+
+def tensor_to_bytes(tensor: Any, dtype: np.dtype) -> tuple[list[int], bytes]:
+    """将张量或数组转换为连续字节串及其形状列表。"""
+    array = (
+        tensor.detach().cpu().numpy()
+        if hasattr(tensor, "detach")
+        else np.asarray(tensor)
+    )
+    contiguous = np.ascontiguousarray(array, dtype=dtype)
+    return list(contiguous.shape), contiguous.tobytes()
+
+
+def bytes_to_array(raw: bytes, shape: list[int], dtype: np.dtype) -> np.ndarray:
+    """按给定形状与数据类型从字节串恢复可写 NumPy 数组。"""
+    return np.frombuffer(raw, dtype=dtype).reshape(shape).copy()
+
+
+class KeepAliveHTTPServer(ThreadingHTTPServer):
+    """开启端口复用与 ``TCP_NODELAY`` 的多线程 HTTP/1.1 推理服务器。"""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """禁用 Nagle 算法，避免小包确认等待叠加高 RTT 网络延迟。"""
+        request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        super().process_request(request, client_address)
+
+
+class PolicyInferenceServer:
+    """将 :class:`LeRobotRuntime` 封装为支持同步与 RTC 的 HTTP/1.1 远端服务。"""
+
+    def __init__(
+        self,
+        runtime: LeRobotRuntime,
+        host: str = "0.0.0.0",
+        port: int = 8765,
+    ) -> None:
+        self.runtime = runtime
+        self.host = host
+        self.port = port
+        # GPU 前向串行锁，防止并发请求打乱 processor 锚点或显存状态。
+        self.inference_lock = Lock()
+        self.active_rtc_key: tuple[int, float, str] | None = None
+        self.http_server = self.build_http_server()
+        self.server_thread: Thread | None = None
+
+    @property
+    def bound_port(self) -> int:
+        """返回实际监听端口（支持 ``port=0`` 动态分配供测试使用）。"""
+        return int(self.http_server.server_address[1])
+
+    def health_payload(self) -> dict[str, Any]:
+        """返回服务端模型规格、能力与建议传输尺寸。"""
+        config = self.runtime.policy.config
+        return {
+            "status": "ok",
+            "policy_type": str(getattr(config, "type", "unknown")),
+            "device": self.runtime.device,
+            "inference_dtype": self.runtime.inference_dtype,
+            "chunk_size": int(getattr(config, "chunk_size", 30)),
+            "n_action_steps": int(getattr(config, "n_action_steps", 8)),
+            "rtc_supported": callable(getattr(self.runtime.policy, "init_rtc_processor", None))
+            and getattr(config, "action_head", "flow_matching") != "l1",
+            "image_max_side": detect_image_max_side(config),
+        }
+
+    def ensure_server_rtc(self, rtc_header: dict[str, Any]) -> None:
+        """按客户端请求参数同步服务端 RTC 处理器配置。"""
+        from lerobot.configs import RTCAttentionSchedule
+        from lerobot.policies.rtc.configuration_rtc import RTCConfig
+
+        horizon = int(rtc_header["execution_horizon"])
+        weight = float(rtc_header["max_guidance_weight"])
+        schedule = str(rtc_header["prefix_attention_schedule"]).upper()
+        rtc_key = (horizon, weight, schedule)
+        if self.active_rtc_key == rtc_key and getattr(self.runtime.policy, "rtc_processor", None):
+            return
+        rtc_config = RTCConfig(
+            enabled=True,
+            prefix_attention_schedule=RTCAttentionSchedule[schedule],
+            max_guidance_weight=weight,
+            execution_horizon=horizon,
+        )
+        self.runtime.configure_rtc(rtc_config)
+        self.active_rtc_key = rtc_key
+
+    def handle_predict(self, payload: bytes) -> bytes:
+        """解包远端观测请求并执行同步或 RTC 动作块推理。"""
+        import torch
+
+        header, blobs = unpack_binary_message(payload)
+        camera_names: list[str] = header["camera_names"]
+        images = {
+            name: decode_rgb_jpeg(blobs[index])
+            for index, name in enumerate(camera_names)
+        }
+        blob_cursor = len(camera_names)
+        observation = Observation(
+            timestamp=float(header["timestamp"]),
+            images=images,
+            state=np.asarray(header["state"], dtype=np.float64),
+            instruction=str(header["instruction"]),
+            direction=header.get("direction"),
+            welding_speed_mps=header.get("welding_speed_mps"),
+            work_angle_deg=header.get("work_angle_deg"),
+            travel_angle_deg=header.get("travel_angle_deg"),
+            tool_roll_deg=header.get("tool_roll_deg"),
+        )
+        rtc_header = header.get("rtc")
+        prev_abs = None
+        prev_orig = None
+        if rtc_header is not None:
+            if rtc_header.get("prev_abs_shape") is not None:
+                prev_abs = torch.from_numpy(
+                    bytes_to_array(blobs[blob_cursor], rtc_header["prev_abs_shape"], np.float64)
+                )
+                blob_cursor += 1
+            if rtc_header.get("prev_orig_shape") is not None:
+                prev_orig = torch.from_numpy(
+                    bytes_to_array(blobs[blob_cursor], rtc_header["prev_orig_shape"], np.float32)
+                )
+
+        started = perf_counter()
+        with self.inference_lock:
+            if rtc_header is not None:
+                self.ensure_server_rtc(rtc_header)
+                original, absolute = self.runtime.predict_rtc_chunk(
+                    observation,
+                    prev_abs=prev_abs,
+                    prev_orig=prev_orig,
+                    inference_delay=int(rtc_header["inference_delay"]),
+                    execution_horizon=int(rtc_header["execution_horizon"]),
+                    pad_to_horizon=bool(rtc_header.get("pad_to_horizon", False)),
+                )
+                orig_shape, orig_bytes = tensor_to_bytes(original, np.float32)
+                abs_shape, abs_bytes = tensor_to_bytes(absolute, np.float64)
+                response_blobs = [orig_bytes, abs_bytes]
+            else:
+                absolute = self.runtime.predict_absolute_chunk(observation)
+                orig_shape = None
+                abs_shape, abs_bytes = tensor_to_bytes(absolute, np.float64)
+                response_blobs = [abs_bytes]
+        server_infer_ms = (perf_counter() - started) * 1000.0
+        response_header = {
+            "original_shape": orig_shape,
+            "absolute_shape": abs_shape,
+            "server_infer_ms": round(server_infer_ms, 2),
+        }
+        return pack_binary_message(response_header, response_blobs)
+
+    def build_http_server(self) -> KeepAliveHTTPServer:
+        """构造绑定当前推理实例的 HTTP/1.1 请求处理器。"""
+        owner = self
+
+        class RequestHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                logger.debug("PolicyServer HTTP: " + format, *args)
+
+            def write_response(self, status: int, content_type: str, body: bytes) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def read_body(self) -> bytes:
+                length = int(self.headers.get("Content-Length", "0"))
+                return self.rfile.read(length) if length > 0 else b""
+
+            def do_GET(self) -> None:
+                if self.path == "/health":
+                    body = json.dumps(owner.health_payload()).encode("utf-8")
+                    self.write_response(200, "application/json", body)
+                    return
+                self.write_response(404, "text/plain", b"not found")
+
+            def do_POST(self) -> None:
+                try:
+                    if self.path == "/reset":
+                        _ = self.read_body()
+                        with owner.inference_lock:
+                            owner.runtime.reset()
+                        self.write_response(200, "application/json", b'{"status":"ok"}')
+                        return
+                    if self.path == "/predict":
+                        body = self.read_body()
+                        response = owner.handle_predict(body)
+                        self.write_response(200, "application/octet-stream", response)
+                        return
+                    self.write_response(404, "text/plain", b"not found")
+                except Exception as error:
+                    logger.exception("远端推理请求处理失败: %s", error)
+                    payload = json.dumps({"error": str(error)}).encode("utf-8")
+                    self.write_response(500, "application/json", payload)
+
+        return KeepAliveHTTPServer((self.host, self.port), RequestHandler)
+
+    def start_in_thread(self) -> None:
+        """在后台守护线程中启动监听服务，供测试或嵌入式场景使用。"""
+        self.server_thread = Thread(
+            target=self.http_server.serve_forever,
+            kwargs={"poll_interval": 0.1},
+            daemon=True,
+            name="PolicyInferenceServer",
+        )
+        self.server_thread.start()
+
+    def serve_forever(self) -> None:
+        """阻塞运行直到收到中断信号。"""
+        logger.info("远端策略推理服务启动于 http://%s:%d", self.host, self.bound_port)
+        try:
+            self.http_server.serve_forever(poll_interval=0.2)
+        finally:
+            self.shutdown()
+
+    def shutdown(self) -> None:
+        """优雅关闭 HTTP 服务器并释放监听端口。"""
+        self.http_server.shutdown()
+        self.http_server.server_close()
+        if self.server_thread is not None and self.server_thread.is_alive():
+            self.server_thread.join(timeout=2.0)
+            self.server_thread = None
+
+
+@dataclass(slots=True)
+class RemoteLeRobotRuntime:
+    """运行在机器人控制端的零显存远端代理运行时，完整兼容同步与 RTC 引擎。
+
+    Attributes:
+        base_url: 远端推理服务地址（如 ``http://127.0.0.1:8765``）。
+        timeout_s: 单次 HTTP 推理请求超时时间（秒）。
+        jpeg_quality: 相机图像 JPEG 压缩质量（1-100）。
+        image_size: 显式指定的长边缩放像素；``None`` 时自动采用服务端返回的模型尺寸。
+        action_steps: 可选客户端动作复用步数覆盖；``None`` 时沿用服务端配置。
+    """
+
+    base_url: str
+    timeout_s: float = 5.0
+    jpeg_quality: int = DEFAULT_JPEG_QUALITY
+    image_size: int | None = None
+    action_steps: int | None = None
+    device: str = "remote"
+    # 连接后由 GET /health 自动填充的服务端模型元数据。
+    policy_type: str = field(default="unknown", init=False)
+    chunk_size: int = field(default=30, init=False)
+    n_action_steps: int = field(default=8, init=False)
+    rtc_supported: bool = field(default=False, init=False)
+    effective_image_size: int | None = field(default=None, init=False)
+    rtc_config: Any | None = field(default=None, init=False)
+    # 同步模式本地复用队列及最近一次远程请求的性能统计。
+    action_queue: deque[np.ndarray] = field(default_factory=deque, init=False)
+    prediction_count: int = field(default=0, init=False)
+    last_server_ms: float = field(default=0.0, init=False)
+    last_rtt_ms: float = field(default=0.0, init=False)
+    last_payload_bytes: int = field(default=0, init=False)
+    # 持久 HTTP/1.1 连接与线程锁。
+    parsed_host: str = field(default="", init=False)
+    parsed_port: int = field(default=80, init=False)
+    connection: http.client.HTTPConnection | None = field(default=None, init=False)
+    io_lock: Lock = field(default_factory=Lock, init=False)
+
+    def __post_init__(self) -> None:
+        parsed = urlparse(self.base_url if "://" in self.base_url else f"http://{self.base_url}")
+        if not parsed.hostname:
+            raise ValueError(f"无效的远端推理地址: {self.base_url}")
+        self.parsed_host = parsed.hostname
+        self.parsed_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self.fetch_health()
+
+    def ensure_connection(self) -> http.client.HTTPConnection:
+        """复用持久 HTTP/1.1 连接并在新建时开启 ``TCP_NODELAY``。"""
+        if self.connection is None:
+            conn = http.client.HTTPConnection(
+                self.parsed_host,
+                self.parsed_port,
+                timeout=self.timeout_s,
+            )
+            conn.connect()
+            if conn.sock is not None:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection = conn
+        return self.connection
+
+    def drop_connection(self) -> None:
+        """关闭并丢弃当前失效的 TCP 连接。"""
+        if self.connection is not None:
+            try:
+                self.connection.close()
+            finally:
+                self.connection = None
+
+    def send_http(self, method: str, path: str, body: bytes | None = None) -> bytes:
+        """通过持久连接发送 HTTP 请求；遇到陈旧长连接断开时自动重连一次。"""
+        headers = {"Connection": "keep-alive"}
+        if body is not None:
+            headers["Content-Type"] = "application/octet-stream"
+            headers["Content-Length"] = str(len(body))
+        with self.io_lock:
+            for attempt in range(2):
+                try:
+                    conn = self.ensure_connection()
+                    conn.request(method, path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    if resp.status != 200:
+                        detail = data.decode("utf-8", errors="replace")
+                        raise RuntimeError(f"远端推理返回 HTTP {resp.status}: {detail}")
+                    return data
+                except (http.client.HTTPException, OSError):
+                    self.drop_connection()
+                    if attempt == 1:
+                        raise
+        raise RuntimeError("远端推理请求重试耗尽")
+
+    def fetch_health(self) -> dict[str, Any]:
+        """查询服务端健康状态并同步动作块长度、RTC 支持与推荐图像尺寸。"""
+        info = json.loads(self.send_http("GET", "/health").decode("utf-8"))
+        self.policy_type = str(info.get("policy_type", "unknown"))
+        self.chunk_size = int(info.get("chunk_size", 30))
+        self.n_action_steps = int(self.action_steps or info.get("n_action_steps", 8))
+        self.rtc_supported = bool(info.get("rtc_supported", False))
+        self.effective_image_size = (
+            self.image_size if self.image_size is not None else info.get("image_max_side")
+        )
+        return info
+
+    def configure_rtc(self, rtc_config: Any | None) -> None:
+        """记录客户端 RTC 引导参数，并校验远端策略是否支持 RTC。"""
+        if (
+            rtc_config is not None
+            and getattr(rtc_config, "enabled", False)
+            and not self.rtc_supported
+        ):
+            raise ValueError(f"远端策略 {self.policy_type} 不支持 RTC 推理")
+        self.rtc_config = rtc_config
+
+    def reset(self) -> None:
+        """清空本地队列并通知远端服务端重置策略状态。"""
+        self.action_queue.clear()
+        self.prediction_count = 0
+        self.send_http("POST", "/reset", b"")
+
+    def close(self) -> None:
+        """关闭到远端推理服务的持久 TCP 连接。"""
+        with self.io_lock:
+            self.drop_connection()
+
+    def build_predict_payload(
+        self,
+        observation: Observation,
+        rtc_header: dict[str, Any] | None = None,
+        extra_blobs: list[bytes] | None = None,
+    ) -> bytes:
+        """将当前观测与可选 RTC 前缀打包为精简二进制请求体。"""
+        camera_names = list(observation.images.keys())
+        blobs = [
+            encode_rgb_jpeg(
+                observation.images[name],
+                max_side=self.effective_image_size,
+                quality=self.jpeg_quality,
+            )
+            for name in camera_names
+        ]
+        if extra_blobs:
+            blobs.extend(extra_blobs)
+        header = {
+            "timestamp": float(observation.timestamp),
+            "camera_names": camera_names,
+            "state": np.asarray(observation.state, dtype=np.float64).tolist(),
+            "instruction": observation.instruction,
+            "direction": observation.direction,
+            "welding_speed_mps": observation.welding_speed_mps,
+            "work_angle_deg": observation.work_angle_deg,
+            "travel_angle_deg": observation.travel_angle_deg,
+            "tool_roll_deg": observation.tool_roll_deg,
+            "rtc": rtc_header,
+        }
+        return pack_binary_message(header, blobs)
+
+    def predict_absolute_chunk(self, observation: Observation) -> np.ndarray:
+        """同步请求远端推理，返回前 ``n_action_steps`` 个世界系 9D 目标。"""
+        self.prediction_count += 1
+        payload = self.build_predict_payload(observation)
+        self.last_payload_bytes = len(payload)
+        started = perf_counter()
+        raw_response = self.send_http("POST", "/predict", payload)
+        self.last_rtt_ms = (perf_counter() - started) * 1000.0
+        header, blobs = unpack_binary_message(raw_response)
+        self.last_server_ms = float(header.get("server_infer_ms", 0.0))
+        absolute = bytes_to_array(blobs[0], header["absolute_shape"], np.float64)
+        return absolute[: self.n_action_steps]
+
+    def select_action(self, observation: Observation) -> np.ndarray:
+        """同步模式下逐点弹出世界系目标，队列耗尽时触发一次远端预测。"""
+        if not self.action_queue:
+            self.action_queue.extend(self.predict_absolute_chunk(observation))
+        return self.action_queue.popleft()
+
+    def predict_rtc_chunk(
+        self,
+        observation: Observation,
+        prev_abs: Any | None = None,
+        prev_orig: Any | None = None,
+        inference_delay: int = 0,
+        execution_horizon: int = 12,
+        pad_to_horizon: bool = False,
+    ) -> tuple[Any, Any]:
+        """向远端服务发起带 SE(3) 前缀引导的 RTC 动作块预测。"""
+        import torch
+
+        self.prediction_count += 1
+        max_guidance_weight = float(getattr(self.rtc_config, "max_guidance_weight", 10.0))
+        schedule = getattr(self.rtc_config, "prefix_attention_schedule", "EXP")
+        schedule_name = schedule.name if hasattr(schedule, "name") else str(schedule)
+
+        extra_blobs: list[bytes] = []
+        prev_abs_shape = None
+        prev_orig_shape = None
+        if prev_abs is not None and prev_abs.numel() > 0:
+            # 仅上传前缀窗口内所需步数，减少网络负载。
+            prev_abs_shape, prev_abs_bytes = tensor_to_bytes(
+                prev_abs[:execution_horizon], np.float64
+            )
+            extra_blobs.append(prev_abs_bytes)
+        elif prev_orig is not None and prev_orig.numel() > 0:
+            prev_orig_shape, prev_orig_bytes = tensor_to_bytes(
+                prev_orig[:execution_horizon], np.float32
+            )
+            extra_blobs.append(prev_orig_bytes)
+
+        rtc_header = {
+            "inference_delay": int(inference_delay),
+            "execution_horizon": int(execution_horizon),
+            "max_guidance_weight": max_guidance_weight,
+            "prefix_attention_schedule": schedule_name,
+            "pad_to_horizon": bool(pad_to_horizon),
+            "prev_abs_shape": prev_abs_shape,
+            "prev_orig_shape": prev_orig_shape,
+        }
+        payload = self.build_predict_payload(
+            observation, rtc_header=rtc_header, extra_blobs=extra_blobs
+        )
+        self.last_payload_bytes = len(payload)
+        started = perf_counter()
+        raw_response = self.send_http("POST", "/predict", payload)
+        self.last_rtt_ms = (perf_counter() - started) * 1000.0
+        header, blobs = unpack_binary_message(raw_response)
+        self.last_server_ms = float(header.get("server_infer_ms", 0.0))
+        original = torch.from_numpy(bytes_to_array(blobs[0], header["original_shape"], np.float32))
+        absolute = torch.from_numpy(bytes_to_array(blobs[1], header["absolute_shape"], np.float64))
+        return original, absolute
+
+
+__all__ = [
+    "PolicyInferenceServer",
+    "RemoteLeRobotRuntime",
+    "decode_rgb_jpeg",
+    "encode_rgb_jpeg",
+    "pack_binary_message",
+    "unpack_binary_message",
+]
