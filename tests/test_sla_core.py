@@ -11,7 +11,7 @@ jnp = pytest.importorskip("jax.numpy")
 pytest.importorskip("flax")
 spm = pytest.importorskip("sentencepiece")
 
-from welding_path_vla.policies.sla.core.models import lora, model, pi0, pi0_config, tokenizer
+from welding_path_vla.policies.sla.core.models import gemma, lora, model, pi0, pi0_config, tokenizer
 
 
 def test_masked_loss_ignores_padding(monkeypatch):
@@ -22,6 +22,7 @@ def test_masked_loss_ignores_padding(monkeypatch):
     autoregressive = jnp.zeros((3,), dtype=bool)
     stub = SimpleNamespace(
         action_horizon=3,
+        rtc_training_max_delay=0,
         embed_prefix=lambda obs: (tokens, mask, autoregressive),
         embed_suffix=lambda obs, actions, time: (tokens, mask, autoregressive, None),
         PaliGemma=SimpleNamespace(llm=lambda inputs, **kwargs: (inputs, None)),
@@ -43,6 +44,77 @@ def test_masked_loss_ignores_padding(monkeypatch):
     np.testing.assert_allclose(loss, expected, rtol=1e-6)
     np.testing.assert_array_equal(loss, changed_loss)
     assert pi0.Pi0.compute_loss(stub, rng, None, actions, action_mask=jnp.zeros_like(valid)) == 0
+
+
+def test_sla_trained_rtc_masks_loss_and_fixes_prefix(monkeypatch):
+    """验证前缀保留、尾帧掩码与 JAX 去噪循环，无需构建 VLM。"""
+    monkeypatch.setattr(model, "preprocess_observation", lambda rng, obs, **kwargs: obs)
+    monkeypatch.setattr(jax.random, "normal", lambda rng, shape: jnp.ones(shape))
+    monkeypatch.setattr(jax.random, "randint", lambda rng, shape, low, high: jnp.full(shape, 2))
+    tokens = jnp.zeros((1, 3, 4))
+    mask = jnp.ones((1, 3), dtype=bool)
+    attention = jnp.zeros((3,), dtype=bool)
+    stub = SimpleNamespace(
+        action_horizon=3,
+        action_dim=4,
+        rtc_training_max_delay=2,
+        embed_prefix=lambda obs: (tokens, mask, attention),
+        embed_suffix=lambda obs, actions, time: (actions, mask, attention, time),
+        PaliGemma=SimpleNamespace(llm=lambda inputs, **kwargs: (inputs, None)),
+        action_out_proj=lambda hidden: jnp.zeros_like(hidden),
+    )
+    actions = jnp.asarray([[[10.] * 4, [3.] * 4, [20.] * 4]])
+    valid = mask.at[:, -1].set(False)[..., None]
+    rng = jax.random.key(0)
+    assert pi0.Pi0.compute_loss(stub, rng, None, actions, action_mask=valid) == 4
+    stub.action_out_proj = jnp.ones_like
+    predicted = pi0.Pi0.sample_actions(
+        stub,
+        rng,
+        SimpleNamespace(state=jnp.zeros((1, 4))),
+        num_steps=2,
+        noise=jnp.zeros_like(actions),
+        action_prefix=actions,
+        action_prefix_mask=jnp.array([[True, False, False]]),
+    )
+    np.testing.assert_array_equal(predicted[0, :, 0], [10, -1, -1])
+
+
+def test_sla_ada_rms_broadcast_preserves_checkpoint_weights():
+    """同样的 Dense 参数同时支持整块与逐动作步调制。"""
+    layer = gemma.RMSNorm()
+    tokens = jnp.ones((1, 3, 4))
+    condition = jnp.ones((1, 4))
+    variables = layer.init(jax.random.key(0), tokens, condition)
+    variables["params"]["Dense_0"]["kernel"] = jnp.ones((4, 12))
+    legacy, old_gate = layer.apply(variables, tokens, condition)
+    repeated, gates = layer.apply(variables, tokens, jnp.broadcast_to(condition[:, None], tokens.shape))
+    np.testing.assert_array_equal(legacy, repeated)
+    np.testing.assert_array_equal(jnp.broadcast_to(old_gate, gates.shape), gates)
+    _, mixed = layer.apply(variables, tokens, jnp.ones_like(tokens).at[:, 0].set(0))
+    np.testing.assert_array_equal(mixed[0, :, 0], [0, 4, 4])
+
+
+def test_sla_small_action_expert_accepts_token_time():
+    """用一层小专家验证逐步条件能通过实际的 Flax block 和 KV cache。"""
+    from flax import linen as nn
+
+    config = gemma.Config(width=8, depth=1, mlp_dim=16, num_heads=2, num_kv_heads=1, head_dim=4)
+    expert = gemma.Module(configs=[config, config], embed_dtype="float32", adarms=True)
+    state = jnp.ones((1, 1, 8))
+    actions = jnp.ones((1, 2, 8))
+    positions = jnp.arange(3, dtype=jnp.int32)[None]
+    mask = jnp.ones((1, 3, 3), dtype=bool)
+    condition = jnp.ones((1, 2, 8))
+    weights = nn.Module.init(
+        expert, jax.random.key(0), [state, actions], positions, mask, [None, condition]
+    )
+    _, cache = expert.apply(weights, [state, None], positions[:, :1], mask[:, :1, :1])
+    (_, result), _ = expert.apply(
+        weights, [None, actions], positions[:, 1:], mask[:, 1:], [None, condition], kv_cache=cache
+    )
+    assert result.shape == actions.shape
+    assert jnp.isfinite(result).all()
 
 
 @pytest.mark.parametrize("kind", ["einsum", "feedforward"])

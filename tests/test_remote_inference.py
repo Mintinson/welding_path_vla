@@ -24,6 +24,7 @@ from welding_path_vla.policies.remote import (
     pack_binary_message,
     unpack_binary_message,
 )
+from welding_path_vla.policies.rtc import TrainedRTCConfig
 from welding_path_vla.policies.sla.runtime import SLARuntime
 
 
@@ -221,9 +222,14 @@ def test_detect_image_max_side_supports_pi0_and_xvla_configs() -> None:
     assert detect_image_max_side(SimpleNamespace()) is None
 
 
-def test_remote_runtime_sync_and_rtc_round_trip() -> None:
+@pytest.mark.parametrize("trained", [False, True])
+def test_remote_runtime_sync_and_rtc_round_trip(trained, monkeypatch) -> None:
     """客户端代理应完整透传方向条件、缩放 JPEG 图像、RTC 前缀与 reset。"""
     dummy_runtime = DummyServerRuntime()
+    if trained:
+        runtime_info = dummy_runtime.runtime_info()
+        runtime_info.update(rtc_supported=False, rtc_training_max_delay=2)
+        monkeypatch.setattr(dummy_runtime, "runtime_info", lambda: runtime_info)
     server = PolicyInferenceServer(dummy_runtime, host="127.0.0.1", port=0)
     server.start_in_thread()
     client = RemoteLeRobotRuntime(f"http://127.0.0.1:{server.bound_port}", timeout_s=3.0)
@@ -231,7 +237,7 @@ def test_remote_runtime_sync_and_rtc_round_trip() -> None:
         assert client.policy_type == "vla_adapter"
         assert client.chunk_size == 12
         assert client.n_action_steps == 6
-        assert client.rtc_supported
+        assert client.rtc_supported is not trained
         assert client.effective_image_size == 224
 
         fwd_chunk = client.predict_absolute_chunk(make_sample_observation("forward"))
@@ -244,7 +250,8 @@ def test_remote_runtime_sync_and_rtc_round_trip() -> None:
         }
         assert client.last_rtt_ms > 0.0 and client.last_payload_bytes < 40_000
 
-        rtc_config = RTCConfig(
+        config_class = TrainedRTCConfig if trained else RTCConfig
+        rtc_config = config_class(
             enabled=True,
             prefix_attention_schedule=RTCAttentionSchedule.EXP,
             max_guidance_weight=8.5,
@@ -269,6 +276,7 @@ def test_remote_runtime_sync_and_rtc_round_trip() -> None:
         )
         assert dummy_runtime.records[-1]["direction"] == "reverse"
         assert dummy_runtime.records[-1]["inference_delay"] == 2
+        assert isinstance(dummy_runtime.rtc_configs[-1], TrainedRTCConfig) == trained
         assert dummy_runtime.records[-1]["prev_abs_shape"] == (10, 9)
         assert torch.allclose(abs1, abs0 + 10.0)
 
@@ -315,6 +323,50 @@ def test_remote_server_serves_jax_style_sla_runtime_without_policy_attr(monkeypa
 
         with pytest.raises(ValueError, match="不支持 RTC"):
             client.configure_rtc(RTCConfig(enabled=True))
+    finally:
+        client.close()
+        server.shutdown()
+
+
+def test_remote_sla_trained_rtc_reanchors_world_prefix(monkeypatch):
+    """用真实 SLA runtime 和小张量替身验证远端前缀往返。"""
+    runtime = SLARuntime(
+        model=SimpleNamespace(action_dim=32),
+        assets={
+            "policy": {"action_horizon": 5, "parameters": {"rtc_training_max_delay": 2}},
+            "stats": {"action": {"q01": [-1.0] * 9, "q99": [1.0] * 9}},
+        },
+        tokenizer=None,
+        device="cpu",
+        action_steps=2,
+        inference_steps=2,
+        rng=None,
+    )
+    observation = make_sample_observation()
+    world_prefix = torch.tensor(
+        [[0.36, 0, 0.4, 1, 0, 0, 0, 1, 0], [0.37, 0, 0.4, 1, 0, 0, 0, 1, 0]],
+        dtype=torch.float64,
+    )
+
+    def sample(batch, *, action_prefix, action_prefix_mask):
+        assert action_prefix.shape == (1, 5, 32)
+        np.testing.assert_array_equal(action_prefix_mask, [[True, True, False, False, False]])
+        np.testing.assert_allclose(action_prefix[0, :2, 0], [0.01, 0.02], atol=1e-6)
+        result = action_prefix[..., :9].copy()
+        result[0, 2:] = result[0, 1]
+        return result
+
+    monkeypatch.setattr(runtime, "predict_normalized", sample)
+    server = PolicyInferenceServer(runtime, host="127.0.0.1", port=0)
+    server.start_in_thread()
+    client = RemoteLeRobotRuntime(f"http://127.0.0.1:{server.bound_port}", timeout_s=3.0)
+    try:
+        client.configure_rtc(TrainedRTCConfig(execution_horizon=3))
+        original, absolute = client.predict_rtc_chunk(
+            observation, prev_abs=world_prefix, inference_delay=2, execution_horizon=3
+        )
+        assert original.shape == absolute.shape == (5, 9)
+        torch.testing.assert_close(absolute[:2], world_prefix, atol=1e-6, rtol=0)
     finally:
         client.close()
         server.shutdown()

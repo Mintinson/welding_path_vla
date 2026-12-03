@@ -10,14 +10,18 @@ from typing import Any
 
 import numpy as np
 
-from welding_path_vla.core.geometry import absolute_ee_actions_from_relative
+from welding_path_vla.core.geometry import (
+    absolute_ee_actions_from_relative,
+    relative_ee_actions_from_absolute,
+)
+from welding_path_vla.core.rtc import validate_trained_rtc, validate_trained_rtc_prefix
 from welding_path_vla.dataset.task_parameters import (
     DIRECTION_CODES,
     TASK_DIRECTION,
     TASK_PARAMETERS,
 )
 from welding_path_vla.policies.base import Observation
-from welding_path_vla.policies.sla.data import make_tokenizer, prepare_batch, unnormalize
+from welding_path_vla.policies.sla.data import make_tokenizer, normalize, prepare_batch, unnormalize
 
 
 @dataclass
@@ -33,6 +37,7 @@ class SLARuntime:
     rng: Any
     action_queue: deque = field(default_factory=deque)
     sample_actions: Any = field(default=None, init=False)
+    trained_rtc: bool = field(default=False, init=False)
     # 整次部署加载耗时（秒），与 LeRobotRuntime 保持一致。
     model_load_s: float = field(default=0.0, init=False)
 
@@ -92,13 +97,38 @@ class SLARuntime:
             "chunk_size": int(policy["action_horizon"]),
             "n_action_steps": int(self.action_steps),
             "rtc_supported": False,
+            "rtc_training_max_delay": self.rtc_training_max_delay,
             "image_max_side": 224,
             "camera_names": ["global", "wrist"],
             "state_dim": 13,
             "state_history_offsets_s": None,
         }
 
-    def predict_normalized(self, batch: dict[str, Any]) -> np.ndarray:
+    @property
+    def rtc_training_max_delay(self) -> int:
+        """从已训练的 checkpoint 读取延迟覆盖范围。"""
+        return self.assets["policy"].get("parameters", {}).get("rtc_training_max_delay", 0)
+
+    def configure_rtc(self, rtc_config: Any | None) -> None:
+        """配置远端服务的硬前缀模式并验证 checkpoint 能力。"""
+        enabled = rtc_config is not None and rtc_config.enabled
+        if enabled:
+            if getattr(rtc_config, "mode", "guided") != "trained":
+                raise ValueError("SLA supports only trained RTC")
+            validate_trained_rtc(
+                rtc_config.execution_horizon,
+                self.assets["policy"]["action_horizon"],
+                self.rtc_training_max_delay,
+            )
+        self.trained_rtc = enabled
+
+    def predict_normalized(
+        self,
+        batch: dict[str, Any],
+        *,
+        action_prefix: np.ndarray | None = None,
+        action_prefix_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
         """预测 [B, H, 9] 真实动作维度，供部署和离线评估共同使用。"""
         import jax
 
@@ -118,7 +148,13 @@ class SLARuntime:
         self.rng, key = jax.random.split(self.rng)
         with jax.default_device(self.device):
             observation = jax.device_put(observation, self.device)
-            actions = self.sample_actions(key, observation, num_steps=self.inference_steps)
+            prefix = {}
+            if action_prefix is not None:
+                prefix = {
+                    "action_prefix": jax.device_put(action_prefix, self.device),
+                    "action_prefix_mask": jax.device_put(action_prefix_mask, self.device),
+                }
+            actions = self.sample_actions(key, observation, num_steps=self.inference_steps, **prefix)
         return np.asarray(actions)[..., :9]
 
     def observation_sample(self, observation: Observation) -> dict[str, Any]:
@@ -144,10 +180,47 @@ class SLARuntime:
     def predict_absolute_chunk(self, observation: Observation) -> np.ndarray:
         """先反归一化整块，再用本次 TCP 锚点一次恢复世界系目标。"""
         normalized = self.predict_normalized(self.observation_sample(observation))[0]
+        return self.decode_absolute_chunk(observation, normalized)[: self.action_steps]
+
+    def decode_absolute_chunk(self, observation: Observation, normalized: np.ndarray) -> np.ndarray:
+        """使用当前观测的 TCP 解码完整的归一化动作块。"""
         relative = unnormalize(normalized, self.assets["stats"]["action"])
         state = np.asarray(observation.state)
         absolute = absolute_ee_actions_from_relative(relative, state[6:9], state[9:13])
-        return absolute[: self.action_steps].astype(np.float64)
+        return absolute.astype(np.float64)
+
+    def predict_rtc_chunk(
+        self,
+        observation: Observation,
+        prev_abs: Any | None = None,
+        prev_orig: Any | None = None,
+        inference_delay: int = 0,
+        execution_horizon: int = 12,
+        pad_to_horizon: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """对齐旧块世界系目标，返回远端 RTC 队列消费的完整动作块。"""
+        if not self.trained_rtc:
+            raise ValueError("SLA requires trained RTC mode for prefix inference")
+        prefix_source = prev_abs if prev_abs is not None else prev_orig
+        available = 0 if prefix_source is None else min(len(prefix_source), execution_horizon)
+        validate_trained_rtc_prefix(inference_delay, self.rtc_training_max_delay, available)
+        kwargs = {}
+        if inference_delay:
+            previous = np.asarray(prefix_source[:inference_delay], dtype=np.float32)
+            if prev_abs is not None:
+                state = np.asarray(observation.state, dtype=np.float32)
+                previous = relative_ee_actions_from_absolute(previous, state[6:9], state[9:13])
+                previous = normalize(previous, self.assets["stats"]["action"])
+            # 前缀统一补到完整 H×D，JIT 图与延迟步数解耦。
+            horizon = self.assets["policy"]["action_horizon"]
+            prefix = np.zeros((1, horizon, self.model.action_dim), dtype=np.float32)
+            prefix[0, :inference_delay, : previous.shape[-1]] = previous
+            kwargs = {
+                "action_prefix": prefix,
+                "action_prefix_mask": (np.arange(horizon) < inference_delay)[None],
+            }
+        normalized = self.predict_normalized(self.observation_sample(observation), **kwargs)[0]
+        return normalized, self.decode_absolute_chunk(observation, normalized)
 
     def select_action(self, observation: Observation) -> np.ndarray:
         """返回下一条世界系目标，队列耗尽后使用最新观测预测。"""

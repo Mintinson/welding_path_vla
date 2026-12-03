@@ -26,6 +26,7 @@ from welding_path_vla.policies.lerobot_training import (
     FiniteGradientAccelerator,
     make_train_config,
 )
+from welding_path_vla.policies.rtc import make_trained_rtc_prefix
 from welding_path_vla.policies.spec import VLA_ADAPTER
 from welding_path_vla.policies.vla_adapter.bridge import ProBridgeBlock
 from welding_path_vla.policies.vla_adapter.configuration_vla_adapter import (
@@ -240,7 +241,8 @@ def test_shared_bridge_heads_predict_9d_chunks(
     assert prediction.shape == (2, 5, 9)
 
 
-def test_flow_target_and_euler_steps_are_deterministic() -> None:
+@pytest.mark.parametrize("max_delay", [0, 1])
+def test_flow_target_and_euler_steps_are_deterministic(monkeypatch, max_delay) -> None:
     """固定 noise/time 时应复现直线 Flow 目标与反向 Euler 更新。"""
 
     class TinyFlow(VLAAdapterModel):
@@ -253,6 +255,7 @@ def test_flow_target_and_euler_steps_are_deterministic() -> None:
                 flow_time_offset=0.001,
                 chunk_size=2,
                 num_steps=2,
+                rtc_training_max_delay=max_delay,
             )
             self.action_dim = 3
 
@@ -268,12 +271,31 @@ def test_flow_target_and_euler_steps_are_deterministic() -> None:
     context = BridgeContext((), (), torch.ones(1, 1, dtype=torch.bool), torch.zeros(1, 1, 4))
     actions = torch.zeros(1, 2, 3)
     noise = torch.full_like(actions, 2)
+    monkeypatch.setattr(
+        torch, "randint", lambda high, size, **kwargs: torch.ones(size, dtype=torch.long)
+    )
     output = model.flow_matching_output(context, actions, noise, torch.tensor([0.25]))
-    assert torch.allclose(output.noisy_actions, torch.full_like(actions, 0.5))
+    expected = torch.full_like(actions, 0.5)
+    expected[:, :max_delay] = 0
+    assert torch.equal(output.noisy_actions, expected)
     assert torch.allclose(output.target_velocity, torch.full_like(actions, 2))
     assert torch.allclose(output.losses, torch.ones_like(actions))
-    sampled = model.sample_flow(context, noise=torch.zeros_like(actions), cache_conditions=False)
-    assert torch.allclose(sampled, -torch.ones_like(actions))
+    prefix = make_trained_rtc_prefix(torch.full((1, 3), 3.0), max_delay, max_delay, 2)
+    steps = []
+    sampled = model.sample_flow(
+        context, noise=actions, on_step=steps.append, cache_conditions=False, rtc_prefix=prefix
+    )
+    expected.fill_(-1)
+    expected[:, :max_delay] = 3
+    assert torch.equal(sampled, expected)
+    if max_delay:
+        assert torch.equal(output.action_loss_mask, torch.tensor([[True, False]]))
+        assert all(
+            step.time[0, 0] == 0 and torch.equal(step.actions[:, :1], expected[:, :1])
+            for step in steps
+        )
+    else:
+        assert output.action_loss_mask is None
 
 
 def test_flow_reuses_static_bridge_projections_within_one_chunk(monkeypatch) -> None:

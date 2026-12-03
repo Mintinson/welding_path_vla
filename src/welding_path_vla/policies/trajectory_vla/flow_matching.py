@@ -32,6 +32,8 @@ import torch.nn.functional as F
 from lerobot.utils.device_utils import get_safe_dtype
 from torch import Tensor, nn
 
+from welding_path_vla.policies.rtc import TrainedRTCPrefix, rtc_training_time
+
 
 @dataclass(slots=True)
 class TokenSequence:
@@ -83,13 +85,13 @@ class FlowMatchingOutput:
 
     Attributes:
         noise: 采样的高斯终点，形状与 ``actions`` 相同。
-        time: 每个样本的插值时间，``[B]``，范围
-            [flow_time_offset, flow_time_scale + flow_time_offset]。
+        time: 插值时间，普通训练为 ``[B]``，TT-RTC 为逐动作步 ``[B, H]``。
         noisy_actions: 时间 ``t`` 上的动作轨迹：``t * noise + (1 - t) * actions``。
         target_velocity: 解析目标速度 ``noise - actions``，即 noisy_actions 对 t 的导数。
         predicted_velocity: 动作专家预测的速度场，形状与 target_velocity 一致。
         losses: 未约简的逐时间、逐动作维 MSE，由调用方决定如何约简/加权。
         auxiliary_outputs: 模型支路公开的中间输出，不参与默认 Flow Matching loss。
+        action_loss_mask: 动作损失中跳过的干净前缀和 padding 帧。
     """
 
     noise: Tensor
@@ -99,6 +101,7 @@ class FlowMatchingOutput:
     predicted_velocity: Tensor
     losses: Tensor
     auxiliary_outputs: dict[str, Tensor] = field(default_factory=dict)
+    action_loss_mask: Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -131,25 +134,24 @@ def sinusoidal_time_embedding(
     差异（高频分量），也能感知整体时间进度（低频分量）。
 
     Args:
-        time: ``[B]`` 每个样本的 flow time。
+        time: 整块 ``[B]`` 或逐动作步 ``[B, H]`` 的 flow time。
         dimension: 输出维度，必须为偶数。
         min_period: 最短波长（高频分量）。
         max_period: 最长波长（低频分量）。
 
     Returns:
-        ``[B, dimension]``，前一半是 sin、后一半是 cos。
+        动作时间形状后追加 ``dimension``，前一半是 sin、后一半是 cos。
     """
     if dimension % 2:
         raise ValueError("time embedding dimension must be even")
-    if time.ndim != 1:
-        raise ValueError("time must have shape [batch]")
+    if time.ndim not in (1, 2):
+        raise ValueError("time must have shape [batch] or [batch, horizon]")
     dtype = get_safe_dtype(torch.float64, time.device.type)
     # 在 [min_period, max_period] 上按对数刻度取 dimension/2 个波长
     fraction = torch.linspace(0, 1, dimension // 2, dtype=dtype, device=time.device)
     period = min_period * (max_period / min_period) ** fraction
-    # time[:, None] 广播为 [B, D/2]，得到每个样本每个波长的相位角
-    phase = time[:, None] * (2 * math.pi / period)[None, :]
-    return torch.cat([torch.sin(phase), torch.cos(phase)], dim=1)
+    phase = time[..., None] * (2 * math.pi / period)
+    return torch.cat([torch.sin(phase), torch.cos(phase)], dim=-1)
 
 
 def make_attention_masks(padding_mask: Tensor, attention_ar: Tensor) -> Tensor:
@@ -543,8 +545,9 @@ class TrajectoryFlowModel(nn.Module):
             self.config.min_period,
             self.config.max_period,
         ).to(action_embedding.dtype)
-        # [B, 1, D] → [B, T, D]，每个动作 token 携带同一个时间条件
-        time_embedding = time_embedding[:, None, :].expand_as(action_embedding)
+        # 普通采样广播整块时间，TT-RTC 为每个动作 token 传入独立时间。
+        if time.ndim == 1:
+            time_embedding = time_embedding[:, None, :].expand_as(action_embedding)
         # 特征维拼接 + SwiGLU 风格的两层 MLP 融合
         embedding = torch.cat([action_embedding, time_embedding], dim=-1)
         embedding = self.action_time_mlp_out(F.silu(self.action_time_mlp_in(embedding)))
@@ -682,8 +685,10 @@ class TrajectoryFlowModel(nn.Module):
             noise if noise is not None else self.sample_noise(tuple(actions.shape), actions.device)
         )
         time = time if time is not None else self.sample_time(actions.shape[0], actions.device)
-        # t 沿 [B, T, D] 广播：t=0 是真实轨迹，t=1 是纯噪声
-        interpolation = time[:, None, None]
+        time, loss_mask = rtc_training_time(
+            time, actions, action_padding_mask, self.config.rtc_training_max_delay
+        )
+        interpolation = time[:, None, None] if time.ndim == 1 else time[..., None]
         noisy_actions = interpolation * noise + (1 - interpolation) * actions
         # 直线插值路径的解析速度就是两个端点之差，与 t 无关
         target_velocity = noise - actions
@@ -707,6 +712,7 @@ class TrajectoryFlowModel(nn.Module):
             predicted_velocity,
             losses,
             prediction.auxiliary_outputs,
+            loss_mask,
         )
 
     def forward(
@@ -817,6 +823,7 @@ class TrajectoryFlowModel(nn.Module):
         state: Tensor,
         noise: Tensor | None = None,
         on_step: Callable[[DenoisingState], None] | None = None,
+        rtc_prefix: TrainedRTCPrefix | None = None,
     ) -> Tensor:
         """用 Euler 法从高斯噪声积分得到完整动作轨迹。
 
@@ -835,6 +842,7 @@ class TrajectoryFlowModel(nn.Module):
             state: 补齐后的机器人状态。
             noise: 可选固定噪声，用于可复现实验。
             on_step: 每一步完成后调用的诊断或干预回调。
+            rtc_prefix: TT-RTC 中每轮积分都固定的干净动作前缀。
 
         Returns:
             ``[B, chunk_size, max_action_dim]`` 动作轨迹。
@@ -857,7 +865,7 @@ class TrajectoryFlowModel(nn.Module):
         cache = self.cache_context(context)
         # 时间从 1 反向走到 0，每步步长为 -1/num_steps
         step_size = -1.0 / self.config.num_steps
-        actions = noise
+        actions = noise if rtc_prefix is None else rtc_prefix.freeze(noise)
         for step in range(self.config.num_steps):
             # 当前积分时刻：1.0, 1-1/N, ..., 1/N（最后一次更新后到达 0）
             time = torch.full(
@@ -866,6 +874,8 @@ class TrajectoryFlowModel(nn.Module):
                 dtype=torch.float32,
                 device=state.device,
             )
+            if rtc_prefix is not None:
+                time = rtc_prefix.time(time)
             if cache is None:
                 # 禁用 KV cache 时仍需让每个去噪步骤读取完整上下文。
                 velocity = self.predict_velocity(
@@ -881,6 +891,8 @@ class TrajectoryFlowModel(nn.Module):
                     )
             # 显式 Euler 更新：沿速度场方向走一步
             actions = actions + step_size * velocity
+            if rtc_prefix is not None:
+                actions = rtc_prefix.freeze(actions)
             if on_step is not None:
                 # 回调可记录/干预每一步的去噪状态
                 on_step(DenoisingState(step, time, actions, velocity))

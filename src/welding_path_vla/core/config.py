@@ -498,6 +498,27 @@ class LeRobotExportConfig:
 
 
 @dataclass(slots=True)
+class RTCDeploymentConfig:
+    """Elfin 异步部署的 RTC 模式、前缀容量和队列触发阈值。"""
+
+    mode: str = "off"
+    execution_horizon: int = 10
+    queue_threshold: int = 12
+    max_guidance_weight: float = 10.0
+    prefix_attention_schedule: str = "LINEAR"
+
+    def __post_init__(self) -> None:
+        """检查共用字段，依赖 checkpoint 的限制在加载部署模型时校验。"""
+        if self.mode not in {"off", "guided", "trained"}:
+            raise ValueError("deployment.rtc.mode must be off, guided, or trained")
+        if min(self.execution_horizon, self.queue_threshold) < 1:
+            raise ValueError("RTC execution_horizon and queue_threshold must be positive")
+        self.prefix_attention_schedule = self.prefix_attention_schedule.upper()
+        if self.prefix_attention_schedule not in {"LINEAR", "EXP", "ONES", "ZEROS"}:
+            raise ValueError("Unknown RTC prefix_attention_schedule")
+
+
+@dataclass(slots=True)
 class DeploymentConfig:
     """仿真策略部署与输出组织参数。
 
@@ -518,6 +539,7 @@ class DeploymentConfig:
         inference_dtype: 推理精度；``None`` 保留模型默认精度，``bfloat16`` 启用低显存混合精度。
         flow_noise_scale: Flow 推理初始噪声缩放系数（``1.0`` 为标准高斯，``0.0`` 为零噪声）。
         flow_num_samples: Flow Matching 复用同一次 VLM 条件并行去噪并求平均的样本数。
+        rtc: Elfin 真机异步推理覆盖；留空时使用原有 rollout CLI 配置。
         remote_url: 可选远端推理服务地址（如 ``http://127.0.0.1:8765``）；设置后跳过本地加载模型。
         remote_timeout_s: 远端单次推理 HTTP 请求超时时间（秒）。
         remote_jpeg_quality: 远端传输相机图像使用的 JPEG 压缩质量（1-100）。
@@ -542,6 +564,7 @@ class DeploymentConfig:
     inference_dtype: str | None = None
     flow_noise_scale: float = 1.0
     flow_num_samples: int = 1
+    rtc: RTCDeploymentConfig | None = None
     remote_url: str | None = None
     remote_timeout_s: float = 5.0
     remote_jpeg_quality: int = 92

@@ -9,6 +9,8 @@ from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.utils.constants import OBS_IMAGES
 
+from welding_path_vla.policies.rtc import validate_rtc_training_delay
+
 
 @PreTrainedConfig.register_subclass("vla_adapter")
 @dataclass
@@ -60,6 +62,8 @@ class VLAAdapterConfig(PreTrainedConfig):
     use_amp: bool = True
 
     num_steps: int = 10
+    # 训练时模拟的最大推理延迟（动作步数）；0 表示普通 Flow Matching。
+    rtc_training_max_delay: int = 0
     # 为速度场增加一条零初始化的带噪动作线性旁路。
     flow_input_skip: bool = False
     flow_beta_alpha: float = 1.5
@@ -87,8 +91,11 @@ class VLAAdapterConfig(PreTrainedConfig):
     def __post_init__(self) -> None:
         """验证动作头、Bridge 深度和 Flow 参数。"""
         super().__post_init__()
+        validate_rtc_training_delay(self.rtc_training_max_delay, self.chunk_size)
         if self.action_head not in {"l1", "flow_matching"}:
             raise ValueError("action_head must be l1 or flow_matching")
+        if self.rtc_training_max_delay and self.action_head != "flow_matching":
+            raise ValueError("rtc_training_max_delay requires action_head=flow_matching")
         if self.flow_input_skip and self.action_head != "flow_matching":
             raise ValueError("flow_input_skip requires action_head=flow_matching")
         if self.n_action_steps > self.chunk_size:

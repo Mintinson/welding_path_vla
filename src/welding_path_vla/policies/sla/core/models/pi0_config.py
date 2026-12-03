@@ -6,10 +6,11 @@ import jax
 import jax.numpy as jnp
 from typing_extensions import override
 
-from welding_path_vla.policies.sla.core.models import model as _model
 import welding_path_vla.policies.sla.core.models.gemma as _gemma
-from welding_path_vla.policies.sla.core.shared import array_typing as at
 import welding_path_vla.policies.sla.core.shared.nnx_utils as nnx_utils
+from welding_path_vla.core.rtc import validate_rtc_training_delay
+from welding_path_vla.policies.sla.core.models import model as _model
+from welding_path_vla.policies.sla.core.shared import array_typing as at
 
 if TYPE_CHECKING:
     from welding_path_vla.policies.sla.core.models.pi0 import Pi0
@@ -26,6 +27,8 @@ class Pi0Config(_model.BaseModelConfig):
     # Set the model specific defaults.
     action_dim: int = 32
     action_horizon: int = 50
+    # 训练期模拟的最大延迟动作步数，0 沿用普通 Flow Matching。
+    rtc_training_max_delay: int = 0
     max_token_len: int = None  # type: ignore
     # Pi05 has two differences from Pi0:
     # - the state input is part of the discrete language tokens rather than a continuous input that is part of the suffix
@@ -35,6 +38,7 @@ class Pi0Config(_model.BaseModelConfig):
     discrete_state_input: bool = None  # type: ignore
 
     def __post_init__(self):
+        validate_rtc_training_delay(self.rtc_training_max_delay, self.action_horizon)
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:

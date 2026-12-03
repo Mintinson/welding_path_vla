@@ -10,6 +10,8 @@ from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTr
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 from lerobot.utils.constants import OBS_IMAGES
 
+from welding_path_vla.policies.rtc import validate_rtc_training_delay
+
 
 @PreTrainedConfig.register_subclass("trajectory_vla")
 @dataclass
@@ -39,6 +41,8 @@ class TrajectoryVLAConfig(PreTrainedConfig):
     pad_language_to: str = "max_length"
 
     num_steps: int = 10
+    # 训练时模拟的最大推理延迟（动作步数）；0 表示普通 Flow Matching。
+    rtc_training_max_delay: int = 0
     use_cache: bool = True
     flow_beta_alpha: float = 1.5
     flow_beta_beta: float = 1.0
@@ -76,6 +80,7 @@ class TrajectoryVLAConfig(PreTrainedConfig):
     def __post_init__(self) -> None:
         """检查动作块、网络宽度和 attention 配置。"""
         super().__post_init__()
+        validate_rtc_training_delay(self.rtc_training_max_delay, self.chunk_size)
         if self.n_action_steps > self.chunk_size:
             raise ValueError("n_action_steps cannot exceed chunk_size")
         if not 0 < self.expert_width_multiplier <= 1:

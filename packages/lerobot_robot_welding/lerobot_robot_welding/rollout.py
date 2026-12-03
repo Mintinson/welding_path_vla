@@ -7,6 +7,7 @@ import math
 import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
+from copy import copy
 from threading import Event, Lock, Thread
 from time import perf_counter, sleep
 from typing import Any
@@ -30,7 +31,9 @@ from welding_path_vla.policies.action_processors import (
 )
 from welding_path_vla.policies.base import Observation
 from welding_path_vla.policies.remote import RemoteLeRobotRuntime
+from welding_path_vla.policies.rtc import make_rtc_config, validate_trained_rtc
 from welding_path_vla.policies.runtime import LeRobotRuntime, apply_inference_overrides
+from welding_path_vla.policies.smolvla import configuration_smolvla_rtc  # noqa: F401
 from welding_path_vla.policies.spec import POLICY_SPECS, LeRobotPolicySpec
 from welding_path_vla.policies.traj_vla_qwen import (  # noqa: F401
     geometry_grounding,
@@ -43,6 +46,7 @@ from welding_path_vla.policies.trajectory_vla.configuration_trajectory_vla impor
 from welding_path_vla.policies.vla_adapter import processor_vla_adapter  # noqa: F401
 from welding_path_vla.policies.vla_adapter.configuration_vla_adapter import VLAAdapterConfig
 from welding_path_vla.policies.welding_prompt import configure_welding_prompt_builder
+from welding_path_vla.policies.xvla import configuration_xvla_rtc  # noqa: F401
 
 from .adapter import ElfinWelding, ElfinWeldingConfig
 
@@ -181,6 +185,7 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         self.robot = robot
         self.hw_features = hw_features
         self.rtc_config = rtc_config
+        self.trained_rtc = getattr(rtc_config, "mode", "guided") == "trained"
         self.fps = fps
         self.queue_threshold = queue_threshold
         self.use_torch_compile = use_torch_compile
@@ -195,6 +200,8 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         self.inference_count = 0
         self.obs_lock = Lock()
         self.inference_lock = Lock()
+        # 使动作索引、前缀快照和合并在同一消费时钟上对齐。
+        self.queue_lock = Lock()
         self.policy_active = Event()
         self.compile_warmup_done = Event()
         self.shutdown_event = Event()
@@ -268,7 +275,7 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         total_started = perf_counter()
         logger.info("开始 Welding RTC 同步编译预热 (共 %d 次推理)...", warmup_runs)
         for index in range(warmup_runs):
-            elapsed = self.infer_once(raw_obs, temp_queue, temp_tracker, step_period_s)
+            elapsed = self.infer_once(raw_obs, temp_queue, temp_tracker, step_period_s, warmup=True)
             logger.info(
                 "Welding RTC 编译预热 %d/%d 完成 (%.1fs)",
                 index + 1,
@@ -292,7 +299,8 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         """从动作队列无阻塞弹出下一帧世界系动作，队列为空时返回 ``None``。"""
         if self.action_queue is None:
             return None
-        action = self.action_queue.get()
+        with self.queue_lock:
+            action = self.action_queue.get()
         if action is None:
             return None
         return action[self.order]
@@ -314,6 +322,8 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         queue: ActionQueue,
         latency_tracker: LatencyTracker,
         step_period_s: float,
+        *,
+        warmup: bool = False,
     ) -> float:
         """执行一次完整的 RTC 预测、SE(3) 解码和队列融合。
 
@@ -322,23 +332,22 @@ class WeldingRTCInferenceEngine(InferenceEngine):
             queue: 主控线程与推理线程共享的动作队列。
             latency_tracker: 历史推理延迟追踪器，用于估计 ``inference_delay``。
             step_period_s: 控制节拍周期 ``1 / fps``（秒）。
+            warmup: 为带前缀的编译图提供一帧有效前缀，独立于实际推理延迟。
 
         Returns:
             本次推理从预处理到后处理完成的总耗时（秒）。
         """
         started = perf_counter()
-        idx_before = queue.get_action_index()
-        prev_abs = queue.get_processed_left_over()
-        prev_orig = queue.get_left_over()
-        has_prev = prev_abs is not None and prev_abs.numel() > 0
-        estimated_latency = latency_tracker.max()
-        delay = (
-            math.ceil(estimated_latency / step_period_s)
-            if (has_prev and estimated_latency)
-            else 0
-        )
-
         with self.inference_lock:
+            with self.queue_lock:
+                idx_before = queue.get_action_index()
+                prev_abs = queue.get_processed_left_over()
+                prev_orig = queue.get_left_over()
+            has_prev = prev_abs is not None and prev_abs.numel() > 0
+            estimated_latency = latency_tracker.max() or 0.0
+            delay = math.ceil(estimated_latency / step_period_s) if has_prev else 0
+            if warmup and has_prev and self.trained_rtc:
+                delay = 1
             observation = self.build_observation(raw_obs)
             original, absolute = self.runtime.predict_rtc_chunk(
                 observation,
@@ -348,11 +357,24 @@ class WeldingRTCInferenceEngine(InferenceEngine):
                 execution_horizon=self.rtc_config.execution_horizon,
                 pad_to_horizon=self.use_torch_compile,
             )
-
-        elapsed = perf_counter() - started
-        real_delay = math.ceil(elapsed / step_period_s) if has_prev else 0
-        queue.merge(original, absolute, real_delay, idx_before)
-        self.inference_count += 1
+            elapsed = perf_counter() - started
+            with self.queue_lock:
+                if self.trained_rtc:
+                    real_delay = queue.get_action_index() - idx_before
+                    if real_delay > delay:
+                        logger.warning(
+                            "Discarded RTC chunk: consumed %d actions, conditioned on %d",
+                            real_delay,
+                            delay,
+                        )
+                        return elapsed
+                    if delay > 0 and prev_abs is not None:
+                        # 保留已承诺的世界系目标，消除重锚定往返产生的舍入误差。
+                        absolute[:delay] = prev_abs[:delay]
+                else:
+                    real_delay = math.ceil(elapsed / step_period_s) if has_prev else 0
+                queue.merge(original, absolute, real_delay, idx_before)
+                self.inference_count += 1
         return elapsed
 
     def run_loop(self) -> None:
@@ -531,8 +553,35 @@ def build_elfin_rollout_context(config, shutdown_event):
     deployment = app_config.deployment
     inference_dtype = deployment.inference_dtype
     remote_mode = bool(deployment.remote_url)
+    inference = config.inference
+    rtc_settings = deployment.rtc
+    if rtc_settings is not None:
+        inference = SyncInferenceConfig()
+        if rtc_settings.mode != "off":
+            inference = RTCInferenceConfig(
+                rtc=make_rtc_config(
+                    rtc_settings.mode,
+                    rtc_settings.execution_horizon,
+                    rtc_settings.max_guidance_weight,
+                    rtc_settings.prefix_attention_schedule,
+                ),
+                queue_threshold=rtc_settings.queue_threshold,
+            )
+    trained_rtc = isinstance(inference, RTCInferenceConfig) and getattr(
+        inference.rtc, "mode", "guided"
+    ) == "trained"
+    native_config = copy(config)
+    # 硬前缀由项目引擎提供，沿用原生同步 context 完成模型与硬件加载。
+    native_config.inference = SyncInferenceConfig() if trained_rtc else inference
+    if trained_rtc and not remote_mode:
+        validate_trained_rtc(
+            inference.rtc.execution_horizon,
+            getattr(config.policy, "chunk_size", 0),
+            getattr(config.policy, "rtc_training_max_delay", 0),
+            inference.queue_threshold,
+        )
     with elfin_policy_loading(inference_dtype, remote_mode=remote_mode):
-        ctx = native_context_builder(config, shutdown_event)
+        ctx = native_context_builder(native_config, shutdown_event)
     robot = ctx.hardware.robot_wrapper.inner
     remote_runtime: RemoteLeRobotRuntime | None = None
     try:
@@ -545,17 +594,24 @@ def build_elfin_rollout_context(config, shutdown_event):
                 image_size=deployment.remote_image_size,
                 action_steps=deployment.action_steps or app_config.policy.action_steps,
             )
-            if isinstance(config.inference, RTCInferenceConfig):
-                remote_runtime.configure_rtc(config.inference.rtc)
+            if isinstance(inference, RTCInferenceConfig):
+                if trained_rtc:
+                    validate_trained_rtc(
+                        inference.rtc.execution_horizon,
+                        remote_runtime.chunk_size,
+                        remote_runtime.rtc_training_max_delay,
+                        inference.queue_threshold,
+                    )
+                remote_runtime.configure_rtc(inference.rtc)
                 ctx.policy.inference = WeldingRTCInferenceEngine(
                     runtime=remote_runtime,
                     task=config.task,
                     robot=robot,
                     hw_features=ctx.data.hw_features,
                     keys=ctx.data.ordered_action_keys,
-                    rtc_config=config.inference.rtc,
+                    rtc_config=inference.rtc,
                     fps=config.fps,
-                    queue_threshold=config.inference.queue_threshold,
+                    queue_threshold=inference.queue_threshold,
                     use_torch_compile=False,
                     compile_warmup_inferences=0,
                     shutdown_event=shutdown_event,
@@ -598,11 +654,10 @@ def build_elfin_rollout_context(config, shutdown_event):
                     spec,
                     inference_dtype=inference_dtype,
                 )
-                if isinstance(config.inference, RTCInferenceConfig):
-                    if (
-                        config.inference.rtc.enabled
-                        and getattr(policy, "rtc_processor", None) is None
-                    ):
+                if isinstance(inference, RTCInferenceConfig):
+                    if trained_rtc:
+                        runtime.configure_rtc(inference.rtc)
+                    elif inference.rtc.enabled and getattr(policy, "rtc_processor", None) is None:
                         raise ValueError(f"当前策略 {policy.config.type} 不支持 RTC 推理")
                     ctx.policy.inference = WeldingRTCInferenceEngine(
                         runtime=runtime,
@@ -610,9 +665,9 @@ def build_elfin_rollout_context(config, shutdown_event):
                         robot=robot,
                         hw_features=ctx.data.hw_features,
                         keys=ctx.data.ordered_action_keys,
-                        rtc_config=config.inference.rtc,
+                        rtc_config=inference.rtc,
                         fps=config.fps,
-                        queue_threshold=config.inference.queue_threshold,
+                        queue_threshold=inference.queue_threshold,
                         use_torch_compile=config.use_torch_compile,
                         compile_warmup_inferences=config.compile_warmup_inferences,
                         shutdown_event=shutdown_event,

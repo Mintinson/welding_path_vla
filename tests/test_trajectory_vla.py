@@ -1,29 +1,37 @@
 import re
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import numpy as np
 import pytest
 import torch
+from lerobot.configs import FeatureType, PolicyFeature, PreTrainedConfig
 
 from welding_path_vla.core.config import AppConfig
 from welding_path_vla.policies.base import Observation
 from welding_path_vla.policies.factory import get_policy_pipeline
+from welding_path_vla.policies.rtc import make_trained_rtc_prefix
 from welding_path_vla.policies.runtime import LeRobotRuntime
 from welding_path_vla.policies.simulation_rollout import deployment_output_dir
 from welding_path_vla.policies.spec import TRAJECTORY_VLA
 from welding_path_vla.policies.training import TrainingRequest
+from welding_path_vla.policies.traj_vla_qwen.modeling_traj_vla_qwen import TrajVLAQwenPolicy
 from welding_path_vla.policies.trajectory_vla.configuration_trajectory_vla import (
     TrajectoryVLAConfig,
 )
 from welding_path_vla.policies.trajectory_vla.flow_matching import (
+    TokenSequence,
+    TrajectoryFlowModel,
+    VelocityPrediction,
     make_attention_masks,
     pad_sequence,
     pad_vector,
     resize_with_pad,
     sinusoidal_time_embedding,
 )
+from welding_path_vla.policies.trajectory_vla.modeling_trajectory_vla import TrajectoryVLAPolicy
 
 
 @pytest.mark.parametrize(
@@ -144,3 +152,60 @@ def test_config_exposes_flow_and_backbone_parameters() -> None:
     assert config.expert_width_multiplier == 0.75
     with pytest.raises(ValueError):
         replace(config, n_action_steps=31)
+
+
+@pytest.mark.parametrize("policy_class", [TrajectoryVLAPolicy, TrajVLAQwenPolicy])
+def test_trained_rtc_preserves_prefix_and_masks_policy_loss(policy_class, monkeypatch, tmp_path):
+    """使用小张量验证两个策略均接通逐步时间、损失掩码和硬前缀采样。"""
+
+    class TinyTrajectory(TrajectoryFlowModel):
+        def __init__(self, config):
+            torch.nn.Module.__init__(self)
+            self.config = config
+            self.vlm_with_expert = SimpleNamespace(expert_hidden_size=4)
+            self.action_in_proj = torch.nn.Linear(4, 4)
+            self.action_time_mlp_in = torch.nn.Linear(8, 4)
+            self.action_time_mlp_out = torch.nn.Linear(4, 4)
+
+        def encode_context(self, *args):
+            return TokenSequence(torch.zeros(1, 1, 4), torch.ones(1, 1), torch.zeros(1, 1))
+
+        def cache_context(self, context):
+            return None
+
+        def predict_velocity_output(self, context, action_tokens):
+            speed = torch.tensor([10.0, 2.0, 20.0]).reshape(1, 3, 1)
+            return VelocityPrediction(speed.expand(1, 3, 4))
+
+    config = policy_class.config_class(
+        device="cpu",
+        chunk_size=3,
+        n_action_steps=2,
+        max_action_dim=4,
+        num_steps=2,
+        rtc_training_max_delay=2,
+        input_features={"observation.images.global": PolicyFeature(FeatureType.VISUAL, (3, 4, 4))},
+        output_features={"action": PolicyFeature(FeatureType.ACTION, (2,))},
+    )
+    config.save_pretrained(tmp_path)
+    assert PreTrainedConfig.from_pretrained(tmp_path).rtc_training_max_delay == 2
+    monkeypatch.setattr(policy_class, "flow_model_class", TinyTrajectory)
+    monkeypatch.setattr(
+        policy_class, "model_inputs", lambda self, batch: ([], [], None, None, torch.zeros(1, 4))
+    )
+    monkeypatch.setattr(torch, "randint", lambda high, size, **kwargs: torch.full(size, 2))
+    policy = policy_class(config)
+    batch = {"action": torch.zeros(1, 3, 2), "action_is_pad": torch.tensor([[False, False, True]])}
+    noise = torch.zeros(1, 3, 4)
+    loss, _ = policy(batch, noise=noise, time=torch.tensor([0.5]))
+    assert loss == 4.0
+
+    prefix = make_trained_rtc_prefix(torch.ones(1, 2), 1, 2, 3)
+    steps = []
+    actions = policy.predict_action_chunk(
+        batch, noise=noise, rtc_prefix=prefix, on_step=steps.append
+    )
+    assert torch.equal(actions, torch.tensor([[[1.0, 1.0], [-2.0, -2.0], [-20.0, -20.0]]]))
+    for step in steps:
+        assert step.time[0, 0] == 0
+        assert torch.equal(step.actions[0, 0], torch.tensor([1.0, 1.0, 0.0, 0.0]))

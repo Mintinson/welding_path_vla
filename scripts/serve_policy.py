@@ -57,7 +57,7 @@ class ServePolicyConfig:
 
 
 def warmup_runtime(
-    runtime: Any, app: AppConfig, use_rtc: bool, execution_horizon: int
+    runtime: Any, app: AppConfig, use_rtc: bool, execution_horizon: int, trained_rtc: bool = False
 ) -> None:
     """按运行时元数据构造虚拟观测执行一次前向预热，不耦合 PyTorch 或 JAX 内部结构。"""
     info = runtime.runtime_info()
@@ -70,12 +70,20 @@ def warmup_runtime(
         # 单位四元数避免姿态反归一化阶段出现零向量。
         dummy_state[9] = 1.0
     observation = Observation.from_state(0.0, dummy_images, dummy_state, app.task)
-    if use_rtc:
-        runtime.predict_rtc_chunk(
+    if use_rtc and (trained_rtc or info.get("rtc_supported", False)):
+        original, absolute = runtime.predict_rtc_chunk(
             observation,
             inference_delay=0,
             execution_horizon=execution_horizon,
         )
+        if trained_rtc:
+            runtime.predict_rtc_chunk(
+                observation,
+                prev_abs=absolute,
+                prev_orig=original,
+                inference_delay=1,
+                execution_horizon=execution_horizon,
+            )
     else:
         runtime.predict_absolute_chunk(observation)
     runtime.reset()
@@ -107,28 +115,34 @@ def main(config: ServePolicyConfig) -> None:
     runtime.reset()
     info = runtime.runtime_info()
 
-    rtc_enabled = config.rtc and info.get("rtc_supported", False)
+    rtc_settings = app.deployment.rtc
+    mode = rtc_settings.mode if rtc_settings else ("guided" if config.rtc else "off")
+    horizon = rtc_settings.execution_horizon if rtc_settings else config.execution_horizon
+    rtc_enabled = mode == "trained" or (mode == "guided" and info.get("rtc_supported", False))
     if rtc_enabled:
-        from lerobot.configs import RTCAttentionSchedule
-        from lerobot.policies.rtc.configuration_rtc import RTCConfig
+        from welding_path_vla.policies.rtc import make_rtc_config, validate_trained_rtc
 
-        schedule_name = config.prefix_attention_schedule.upper()
-        rtc_config = RTCConfig(
-            prefix_attention_schedule=RTCAttentionSchedule[schedule_name],
-            max_guidance_weight=config.max_guidance_weight,
-            execution_horizon=config.execution_horizon,
+        if mode == "trained":
+            validate_trained_rtc(horizon, info["chunk_size"], info.get("rtc_training_max_delay", 0))
+        rtc_config = make_rtc_config(
+            mode,
+            horizon,
+            rtc_settings.max_guidance_weight if rtc_settings else config.max_guidance_weight,
+            rtc_settings.prefix_attention_schedule if rtc_settings else config.prefix_attention_schedule,
         )
         try:
             runtime.configure_rtc(rtc_config)
         except ValueError as error:
+            if rtc_settings is not None:
+                raise
             logger.warning("当前策略未启用 RTC: %s", error)
             rtc_enabled = False
-    elif config.rtc:
+    elif mode == "guided":
         logger.info("当前策略 %s 不支持 RTC, 自动以同步模式提供远端服务", info.get("policy_type"))
 
     if config.warmup:
         logger.info("正在执行远端服务算子预热 (%s)...", info.get("policy_type"))
-        warmup_runtime(runtime, app, rtc_enabled, config.execution_horizon)
+        warmup_runtime(runtime, app, rtc_enabled, horizon, trained_rtc=mode == "trained")
         logger.info("远端服务预热完成 (模型加载 %.2fs)", getattr(runtime, "model_load_s", 0.0))
 
     server = PolicyInferenceServer(runtime, host=config.host, port=config.port)

@@ -14,6 +14,8 @@ from lerobot.utils.constants import OBS_IMAGES
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LambdaLR
 
+from welding_path_vla.policies.rtc import validate_rtc_training_delay
+
 
 @LRSchedulerConfig.register_subclass("fixed_cosine_decay_with_warmup")
 @dataclass
@@ -62,6 +64,8 @@ class TrajVLAQwenConfig(PreTrainedConfig):
     pad_language_to: str = "max_length"
 
     num_steps: int = 10
+    # 训练时模拟的最大推理延迟（动作步数）；0 表示普通 Flow Matching。
+    rtc_training_max_delay: int = 0
     use_cache: bool = True
     flow_beta_alpha: float = 1.5
     flow_beta_beta: float = 1.0
@@ -198,6 +202,9 @@ class TrajVLAQwenConfig(PreTrainedConfig):
     def __post_init__(self) -> None:
         """验证层配对、视觉网格和训练范围。"""
         super().__post_init__()
+        validate_rtc_training_delay(self.rtc_training_max_delay, self.chunk_size)
+        if self.rtc_training_max_delay and self.training_stage == "grounding_warmup":
+            raise ValueError("rtc_training_max_delay requires a stage that trains the action head")
         if self.n_action_steps > self.chunk_size:
             raise ValueError("n_action_steps cannot exceed chunk_size")
         if self.language_model_family != "qwen2_5":

@@ -42,6 +42,7 @@ def model_config(policy):
         train_vision_encoder=mode == "full" or parameters.get("train_vision_encoder", False),
         action_dim=32,
         action_horizon=policy["action_horizon"],
+        rtc_training_max_delay=parameters.get("rtc_training_max_delay", 0),
         max_token_len=200,
     )
 
@@ -71,7 +72,11 @@ def initialize_model(policy, seed=0):
     model = nnx.eval_shape(config.create, jax.random.key(seed))
     state = nnx.state(model)
     expected = traverse_util.flatten_dict(state.to_pure_dict(), sep="/")
-    source = Path(policy["parameters"]["pretrained_model"]).resolve()
+    source = (
+        resolve_checkpoint(policy["checkpoint"])
+        if policy.get("checkpoint")
+        else Path(policy["parameters"]["pretrained_model"]).resolve()
+    )
     loaded = traverse_util.flatten_dict(
         restore_params(source / "params", restore_type=np.ndarray), sep="/"
     )

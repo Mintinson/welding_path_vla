@@ -20,6 +20,7 @@ from lerobot.utils.constants import (
 )
 from torch import Tensor, nn
 
+from welding_path_vla.policies.rtc import TrainedRTCPrefix, rtc_training_time
 from welding_path_vla.policies.traj_vla_qwen.prismatic import (
     PrismaticProjector,
     PrismaticVisionEncoder,
@@ -322,7 +323,8 @@ class VLAAdapterModel(nn.Module):
             self.config.min_period,
             self.config.max_period,
         ).to(action.dtype)
-        time_embedding = time_embedding[:, None].expand_as(action)
+        if time.ndim == 1:
+            time_embedding = time_embedding[:, None].expand_as(action)
         combined = torch.cat((action, time_embedding), dim=-1)
         return self.flow_time_output(F.silu(self.flow_time_input(combined)))
 
@@ -356,13 +358,17 @@ class VLAAdapterModel(nn.Module):
         actions: Tensor,
         noise: Tensor | None = None,
         time: Tensor | None = None,
+        action_is_pad: Tensor | None = None,
     ) -> FlowMatchingOutput:
         """构造直线 Flow 路径，并返回逐维速度场 MSE。"""
         noise = (
             noise if noise is not None else self.sample_noise(tuple(actions.shape), actions.device)
         )
         time = time if time is not None else self.sample_time(actions.shape[0], actions.device)
-        interpolation = time[:, None, None]
+        time, loss_mask = rtc_training_time(
+            time, actions, action_is_pad, self.config.rtc_training_max_delay
+        )
+        interpolation = time[:, None, None] if time.ndim == 1 else time[..., None]
         noisy_actions = interpolation * noise + (1 - interpolation) * actions
         target_velocity = noise - actions
         predicted_velocity = self.predict_velocity(context, noisy_actions, time)
@@ -374,6 +380,7 @@ class VLAAdapterModel(nn.Module):
             target_velocity,
             predicted_velocity,
             losses,
+            action_loss_mask=loss_mask,
         )
 
     @torch.no_grad()
@@ -387,6 +394,7 @@ class VLAAdapterModel(nn.Module):
         inference_delay: int | None = None,
         prev_chunk_left_over: Tensor | None = None,
         execution_horizon: int | None = None,
+        rtc_prefix: TrainedRTCPrefix | None = None,
     ) -> Tensor:
         """用 Euler 法积分；只缓存当前动作块的静态条件，并可选接入 RTC 引导。
 
@@ -399,6 +407,7 @@ class VLAAdapterModel(nn.Module):
             inference_delay: RTC 估计的推理延迟步数。
             prev_chunk_left_over: 上一块重锚定到当前 TCP 坐标系下的剩余前缀。
             execution_horizon: RTC 前缀引导窗口长度；``None`` 时取配置默认值。
+            rtc_prefix: TT-RTC 中每轮积分都固定的干净动作前缀。
         """
         batch = context.state.shape[0]
         # 显式传入外部噪声时保持单样本路径，便于确定性对照测试。
@@ -424,6 +433,8 @@ class VLAAdapterModel(nn.Module):
             )
         step_size = -1 / self.config.num_steps
         rtc_enabled = rtc_processor is not None and rtc_processor.rtc_config.enabled
+        if rtc_prefix is not None:
+            actions = rtc_prefix.freeze(actions)
         for step in range(self.config.num_steps):
             time_value = 1 + step * step_size
             time = torch.full(
@@ -432,7 +443,10 @@ class VLAAdapterModel(nn.Module):
                 dtype=torch.float32,
                 device=actions.device,
             )
-            if rtc_enabled and rtc_processor is not None:
+            if rtc_prefix is not None:
+                time = rtc_prefix.time(time)
+                velocity = self.predict_velocity(context, actions, time)
+            elif rtc_enabled and rtc_processor is not None:
                 velocity = rtc_processor.denoise_step(
                     x_t=actions,
                     prev_chunk_left_over=prev_chunk_left_over,
@@ -446,11 +460,15 @@ class VLAAdapterModel(nn.Module):
             else:
                 velocity = self.predict_velocity(context, actions, time)
             actions = actions + step_size * velocity
+            if rtc_prefix is not None:
+                actions = rtc_prefix.freeze(actions)
             if on_step is not None:
                 on_step(DenoisingState(step, time, actions, velocity))
         if sample_count > 1:
             actions = actions.reshape(batch, sample_count, self.config.chunk_size, self.action_dim)
             actions = actions.mean(dim=1)
+            if rtc_prefix is not None:
+                actions = rtc_prefix.freeze(actions)
         return actions
 
 
@@ -636,8 +654,8 @@ class VLAAdapterPolicy(PreTrainedPolicy):
                 ),
                 "future_action_mae": float(self.masked_mae(errors, padding, 1).detach()),
             }
-        output = self.model.flow_matching_output(context, actions, noise, time)
-        loss = self.reduce_losses(output.losses, padding, reduction)
+        output = self.model.flow_matching_output(context, actions, noise, time, padding)
+        loss = self.reduce_losses(output.losses, output.action_loss_mask, reduction)
         logged = loss.mean() if loss.ndim else loss
         return loss, {
             "loss": float(logged.detach()),
@@ -655,6 +673,7 @@ class VLAAdapterPolicy(PreTrainedPolicy):
         batch: dict[str, Tensor],
         noise: Tensor | None = None,
         on_step: Callable[[DenoisingState], None] | None = None,
+        rtc_prefix: TrainedRTCPrefix | None = None,
         **kwargs: Any,
     ) -> Tensor:
         """预测完整动作块；L1 一次前向，Flow 使用配置步数积分并支持 RTC 引导。"""
@@ -670,6 +689,7 @@ class VLAAdapterPolicy(PreTrainedPolicy):
             inference_delay=kwargs.get("inference_delay"),
             prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
             execution_horizon=kwargs.get("execution_horizon"),
+            rtc_prefix=rtc_prefix,
         )
 
     @torch.no_grad()

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any, cast
 
@@ -11,6 +11,7 @@ import torch
 from accelerate import Accelerator
 
 from welding_path_vla.core.config import PolicyConfig, TrainingConfig
+from welding_path_vla.core.rtc import validate_rtc_training_delay
 from welding_path_vla.policies.action_processors import (
     relative_processor_factory,
     require_relative_checkpoint,
@@ -32,7 +33,7 @@ from welding_path_vla.policies.process import (
     lerobot_training_log,
     synchronized_lerobot_config_validation,
 )
-from welding_path_vla.policies.spec import LeRobotPolicySpec
+from welding_path_vla.policies.spec import POLICY_SPECS, RTC_POLICY_SPECS, LeRobotPolicySpec
 
 
 class FiniteGradientAccelerator(Accelerator):
@@ -78,6 +79,8 @@ def make_policy_config(policy: PolicyConfig, spec: LeRobotPolicySpec) -> Any:
     from lerobot.configs import PreTrainedConfig
 
     config_class = spec.config_class()
+    rtc_spec = RTC_POLICY_SPECS.get(spec.family)
+    rtc_config_class = rtc_spec.config_class() if rtc_spec else None
     source, parameters = pretrained_source(policy, spec)
     common = {
         "input_features": {},
@@ -95,8 +98,18 @@ def make_policy_config(policy: PolicyConfig, spec: LeRobotPolicySpec) -> Any:
         raise ValueError(f"{spec.display_name} requires a pretrained model")
 
     config = PreTrainedConfig.from_pretrained(source)
-    if not isinstance(config, config_class):
+    base_config_class = POLICY_SPECS[spec.family].config_class() if rtc_spec else config_class
+    if not isinstance(config, base_config_class):
         raise ValueError(f"pretrained model is not {spec.display_name}: {source}")
+    if rtc_config_class is not None and not isinstance(config, rtc_config_class):
+        delay = parameters.get("rtc_training_max_delay", 0)
+        validate_rtc_training_delay(delay, policy.action_horizon)
+        if delay or config_class is rtc_config_class:
+            # 保留官方 checkpoint 的主干、精度和特征配置，用新的策略类型承接同一组权重。
+            values = {field.name: getattr(config, field.name) for field in fields(config) if field.init}
+            config = rtc_config_class(**values)
+        else:
+            parameters.pop("rtc_training_max_delay", None)
     config.pretrained_path = Path(source)
     for name, value in {**common, **parameters}.items():
         if not hasattr(config, name):
@@ -169,6 +182,9 @@ def resumed_train_config(
     from lerobot.configs.train import TrainPipelineConfig
 
     config_class = spec.config_class()
+    rtc_spec = RTC_POLICY_SPECS.get(spec.family)
+    if rtc_spec is not None:
+        rtc_spec.config_class()
     checkpoint = find_resume_checkpoint(training.output_dir)
     require_relative_checkpoint(checkpoint.model)
     if training.steps <= checkpoint.step:
@@ -178,6 +194,9 @@ def resumed_train_config(
     config = TrainPipelineConfig.from_pretrained(checkpoint.config)
     if config.policy is None or not isinstance(config.policy, config_class):
         raise ValueError(f"checkpoint policy is not {spec.display_name}: {checkpoint.config}")
+    delay = policy.parameters.get("rtc_training_max_delay")
+    if delay is not None and delay != getattr(config.policy, "rtc_training_max_delay", 0):
+        raise ValueError("resume requires matching rtc_training_max_delay; fine-tune to change it")
     if (
         spec.family == "vla_adapter"
         and "flow_input_skip" in policy.parameters
@@ -288,8 +307,8 @@ def training_plan(
     plan = {
         "backend": "lerobot-train",
         "policy": spec.family,
-        "lerobot_policy_type": spec.policy_type,
-        "implementation": spec.implementation,
+        "lerobot_policy_type": config.policy.type,
+        "implementation": POLICY_SPECS.get(config.policy.type, spec).implementation,
         "pretrained_model": (
             str(config.policy.pretrained_path) if config.policy.pretrained_path else None
         ),

@@ -446,7 +446,7 @@ class TrajVLAQwenPolicy(TrajectoryVLAPolicy):
         else:
             output = self.forward_intermediates(batch, noise, time)
             auxiliary = output.auxiliary_outputs
-            flow_loss = self.reduce_losses(output.losses, batch.get("action_is_pad"), reduction)
+            flow_loss = self.reduce_losses(output.losses, output.action_loss_mask, reduction)
 
         auxiliary_losses = (
             geometry_grounding_losses(auxiliary, batch)

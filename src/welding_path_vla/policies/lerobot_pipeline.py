@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from welding_path_vla.core.config import AppConfig, PolicyConfig
-from welding_path_vla.policies.spec import LeRobotPolicySpec
+from welding_path_vla.policies.spec import RTC_POLICY_SPECS, LeRobotPolicySpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,9 +17,17 @@ class LeRobotPipeline:
 
     def training_overrides(self, config: PolicyConfig) -> dict[str, Any]:
         """生成与程序化训练配置等价的 LeRobot CLI 参数。"""
-        from welding_path_vla.policies.lerobot_training import pretrained_source
+        from welding_path_vla.policies.lerobot_training import make_policy_config, pretrained_source
 
         source, parameters = pretrained_source(config, self.spec)
+        rtc_spec = RTC_POLICY_SPECS.get(self.spec.family)
+        if rtc_spec is not None and (
+            "rtc_training_max_delay" in parameters or self.spec is rtc_spec
+        ):
+            from draccus import encode
+
+            policy = make_policy_config(config, self.spec)
+            return {f"policy.{name}": value for name, value in encode(policy).items()}
         if self.spec.config_mode == "pretrained" or (self.spec.config_mode == "scratch" and source):
             selector = {"policy.path": source}
         else:
