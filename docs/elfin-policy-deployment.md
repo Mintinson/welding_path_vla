@@ -22,7 +22,7 @@ python scripts/test_elfin_control.py \
 
 两种策略都输出世界系绝对 TCP 动作块。checkpoint 由现有 postprocessor 解码相对动作。默认同步模式下，测试入口执行完当前前缀后才读取新观测并预测下一块，按动作点频率提交目标，不做未经时间对齐的提前预测。
 
-对于支持 RTC 的 Flow Matching checkpoint（如 SmolVLA、π0、π0.5），可在同一入口中加 `--rtc=true`，在后台异步推理并重锚定 SE(3) 前缀。将 `APP_CONFIG` 设为本次任务的项目 YAML，`CHECKPOINT` 设为对应的 checkpoint，`TASK` 设为本次任务文本。先用 `--execute=false` 做只读自检。
+对于支持 RTC 的 Flow Matching checkpoint（如 SmolVLA、VLA-Adapter Flow、π0、π0.5），可在同一入口中加 `--rtc=true`，在后台异步推理并重锚定 SE(3) 前缀。PEFT LoRA checkpoint 在运行时会自动于 CPU 上执行 `merge_and_unload()` 释放冗余副本；8 GB 显卡部署 `vla_adapter` 可在配置中设置 `deployment.inference_dtype: bfloat16`（如 `configs/real_deploy_vla_adapter_pipe_top.yaml`）。将 `APP_CONFIG` 设为本次任务的项目 YAML，`CHECKPOINT` 设为对应的 checkpoint，`TASK` 设为本次任务文本。先用 `--execute=false` 做只读自检。
 
 ```bash
 # 1. 只读自检（机械臂不运动，确认相机为 device 且 RTC 推理链路正常）
@@ -60,7 +60,7 @@ lerobot-rollout \
   --fps=30 --duration=10 --play_sounds=false
 ```
 
-若使用支持 RTC 的 Flow Matching 模型（如 SmolVLA、π0、π0.5），可切换到 `--inference.type=rtc` 在后台异步推理，并在换块前自动将上一块剩余的世界系目标重锚定到当前 TCP 坐标系：
+若使用支持 RTC 的 Flow Matching 模型（如 SmolVLA、VLA-Adapter Flow、π0、π0.5），可切换到 `--inference.type=rtc` 在后台异步推理，并在换块前自动将上一块剩余的世界系目标重锚定到当前 TCP 坐标系。对于 PEFT LoRA 模型（如 `vla_adapter`），插件会自动在 CPU 上执行 `merge_and_unload()`，并按 `--robot.scene_config` 中的 `deployment.inference_dtype`（如 `configs/real_deploy_vla_adapter_pipe_top.yaml` 中的 `bfloat16`）转换推理精度：
 
 ```bash
 lerobot-rollout \

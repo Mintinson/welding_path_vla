@@ -470,6 +470,8 @@ def test_peft_resume_rebuilds_prismatic_base_and_loads_adapter(
     wrapped = policy.wrap_with_peft(
         peft_cli_overrides={"method_type": "LORA", "r": 2, "lora_alpha": 4}
     )
+    config.use_peft = True
+    config.save_pretrained(tmp_path)
     wrapped.save_pretrained(tmp_path)
 
     base = VLAAdapterPolicy.from_pretrained(config.prismatic_repo_id, config=config)
@@ -589,3 +591,234 @@ def test_tiny_policy_checkpoint_round_trip(
         restored.model.action_queries.weight,
         torch.full_like(restored.model.action_queries.weight, 0.25),
     )
+
+
+@pytest.mark.parametrize("use_bf16", [False, True])
+def test_flow_rtc_guidance_pulls_prefix_and_keeps_condition_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    use_bf16: bool,
+) -> None:
+    """Flow 动作头启用 RTC 后应沿前缀引导去噪，且与静态条件缓存兼容。"""
+    from lerobot.configs import RTCAttentionSchedule
+    from lerobot.policies.rtc.configuration_rtc import RTCConfig
+
+    from welding_path_vla.policies.vla_adapter import modeling_vla_adapter
+    from welding_path_vla.policies.vla_adapter.modeling_vla_adapter import VLAAdapterPolicy
+
+    monkeypatch.setattr(modeling_vla_adapter, "VLAAdapterBackbone", TinyBackbone)
+    config = make_tiny_config("flow_matching")
+    config.num_steps = 4
+    policy = VLAAdapterPolicy(config).eval()
+    if use_bf16:
+        policy = policy.to(dtype=torch.bfloat16)
+
+    batch = {
+        "observation.images.global": torch.rand(1, 3, 32, 32),
+        "observation.images.wrist": torch.rand(1, 3, 32, 32),
+        OBS_STATE: torch.randn(1, 13),
+        OBS_LANGUAGE_TOKENS: torch.ones(1, 6, dtype=torch.long),
+        OBS_LANGUAGE_ATTENTION_MASK: torch.ones(1, 6, dtype=torch.bool),
+    }
+    noise = torch.zeros(1, config.chunk_size, 9)
+    prefix = torch.full((3, 9), 2.0)
+
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=use_bf16):
+        plain = policy.predict_action_chunk(batch, noise=noise)
+        policy.config.rtc_config = RTCConfig(
+            enabled=True,
+            prefix_attention_schedule=RTCAttentionSchedule.EXP,
+            max_guidance_weight=5.0,
+            execution_horizon=3,
+        )
+        policy.init_rtc_processor()
+        assert policy.rtc_processor is not None
+        guided = policy.predict_action_chunk(
+            batch,
+            noise=noise,
+            inference_delay=2,
+            prev_chunk_left_over=prefix,
+        )
+
+    assert guided.shape == plain.shape == (1, config.chunk_size, 9)
+    assert torch.isfinite(guided).all()
+    # 前缀引导后，前 2 步应明显更靠近目标前缀。
+    assert (guided[0, :2] - prefix[:2]).abs().mean() < (plain[0, :2] - prefix[:2]).abs().mean()
+
+
+def test_l1_head_rejects_rtc_processor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """L1 一次性回归动作头不支持 RTC，初始化时应显式报错。"""
+    from lerobot.policies.rtc.configuration_rtc import RTCConfig
+
+    from welding_path_vla.policies.vla_adapter import modeling_vla_adapter
+    from welding_path_vla.policies.vla_adapter.modeling_vla_adapter import VLAAdapterPolicy
+
+    monkeypatch.setattr(modeling_vla_adapter, "VLAAdapterBackbone", TinyBackbone)
+    config = make_tiny_config("l1")
+    config.rtc_config = RTCConfig(enabled=True)
+    with pytest.raises(ValueError, match="仅 flow_matching 动作头支持 RTC"):
+        VLAAdapterPolicy(config)
+
+
+@pytest.mark.parametrize("flow_input_skip", [False, True])
+def test_runtime_merges_peft_and_supports_bfloat16_inference(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    flow_input_skip: bool,
+) -> None:
+    """验证 PEFT 权重合并后的 BF16 推理，包括带已训练旁路的动作头。"""
+    import numpy as np
+    from lerobot.processor import (
+        AddBatchDimensionProcessorStep,
+        DeviceProcessorStep,
+        RenameObservationsProcessorStep,
+    )
+    from peft import PeftModel
+
+    from welding_path_vla.policies.action_processors import (
+        AbsoluteEEActionsProcessorStep,
+        RelativeEEActionsProcessorStep,
+        connect_relative_processors,
+    )
+    from welding_path_vla.policies.base import Observation
+    from welding_path_vla.policies.runtime import LeRobotRuntime
+    from welding_path_vla.policies.vla_adapter import modeling_vla_adapter
+    from welding_path_vla.policies.vla_adapter.modeling_vla_adapter import VLAAdapterPolicy
+
+    monkeypatch.setattr(modeling_vla_adapter, "VLAAdapterBackbone", TinyBackbone)
+    config = make_tiny_config("flow_matching")
+    config.load_prismatic_weights = True
+    config.flow_input_skip = flow_input_skip
+    policy = VLAAdapterPolicy(config)
+    if policy.model.flow_input_skip is not None:
+        torch.nn.init.eye_(policy.model.flow_input_skip.weight)
+    wrapped = policy.wrap_with_peft(
+        peft_cli_overrides={"method_type": "LORA", "r": 2, "lora_alpha": 4}
+    )
+    config.use_peft = True
+    config.save_pretrained(tmp_path)
+    wrapped.save_pretrained(tmp_path)
+
+    preprocessor = PolicyProcessorPipeline(
+        steps=[
+            RenameObservationsProcessorStep(),
+            AddBatchDimensionProcessorStep(),
+            DeviceProcessorStep(device="cpu"),
+            RelativeEEActionsProcessorStep(),
+        ]
+    )
+    postprocessor = PolicyProcessorPipeline(steps=[AbsoluteEEActionsProcessorStep()])
+    connect_relative_processors(preprocessor, postprocessor, require_saved=True)
+    preprocessor.save_pretrained(tmp_path, config_filename="policy_preprocessor.json")
+    postprocessor.save_pretrained(tmp_path, config_filename="policy_postprocessor.json")
+
+    monkeypatch.setattr(
+        VLAAdapterPolicy,
+        "from_pretrained",
+        classmethod(lambda cls, path, config=None, **kwargs: cls(config)),
+    )
+    runtime = LeRobotRuntime.from_pretrained(
+        tmp_path,
+        "cpu",
+        VLA_ADAPTER,
+        inference_dtype="bfloat16",
+    )
+
+    assert not isinstance(runtime.policy, PeftModel)
+    assert all("lora_" not in name for name, _ in runtime.policy.named_parameters())
+    assert next(runtime.policy.parameters()).dtype == torch.bfloat16
+
+    obs = Observation(
+        timestamp=0.0,
+        images={
+            "global": np.zeros((32, 32, 3), dtype=np.uint8),
+            "wrist": np.zeros((32, 32, 3), dtype=np.uint8),
+        },
+        state=np.array([0, 0, 0, 0, 0, 0, 0.3, 0.1, 0.4, 1, 0, 0, 0], dtype=np.float32),
+        instruction="Weld along the seam.",
+    )
+    # 简化的 processor 不含 tokenizer，直接验证 bfloat16 下模型前向与 FP32 后处理完整通路。
+    sample = runtime.observation_sample(obs)
+    sample[OBS_LANGUAGE_TOKENS] = torch.ones(1, 6, dtype=torch.long)
+    sample[OBS_LANGUAGE_ATTENTION_MASK] = torch.ones(1, 6, dtype=torch.bool)
+    processed = runtime.preprocessor(sample)
+    with torch.inference_mode():
+        with runtime.autocast_context():
+            relative = runtime.policy.predict_action_chunk(processed)
+        absolute = runtime.postprocessor(relative)
+    assert absolute.shape == (1, config.chunk_size, 9)
+    assert absolute.dtype == torch.float32
+    assert torch.isfinite(absolute).all()
+
+
+def test_real_deploy_vla_adapter_pipe_top_config_loads() -> None:
+    """真机圆管顶部 VLA-Adapter 部署配置应加载有效策略与反向条件。"""
+    app = AppConfig.load("configs/real_deploy_vla_adapter_pipe_top.yaml")
+    assert app.policy.family == "vla_adapter"
+    assert app.policy.checkpoint is not None
+    checkpoint = Path(app.policy.checkpoint)
+    assert checkpoint.parent.parent == Path("outputs/train/vla_adapter_flow_real_pipe_top_full")
+    assert checkpoint.parent.name.isdecimal() and checkpoint.name == "pretrained_model"
+    assert app.deployment.inference_dtype in {None, "float32", "bfloat16"}
+    assert app.task.direction == "reverse"
+
+
+def test_flow_noise_scale_zero_is_deterministic(monkeypatch: pytest.MonkeyPatch) -> None:
+    """flow_noise_scale=0 时应以全零起点做确定性去噪，不受随机种子影响。"""
+    from welding_path_vla.policies.vla_adapter import modeling_vla_adapter
+    from welding_path_vla.policies.vla_adapter.modeling_vla_adapter import VLAAdapterPolicy
+
+    monkeypatch.setattr(modeling_vla_adapter, "VLAAdapterBackbone", TinyBackbone)
+    config = make_tiny_config("flow_matching")
+    config.flow_noise_scale = 0.0
+    policy = VLAAdapterPolicy(config).eval()
+    batch = {
+        "observation.images.global": torch.rand(1, 3, 32, 32),
+        "observation.images.wrist": torch.rand(1, 3, 32, 32),
+        OBS_STATE: torch.randn(1, 13),
+        OBS_LANGUAGE_TOKENS: torch.ones(1, 6, dtype=torch.long),
+        OBS_LANGUAGE_ATTENTION_MASK: torch.ones(1, 6, dtype=torch.bool),
+    }
+    torch.manual_seed(1)
+    first = policy.predict_action_chunk(batch)
+    torch.manual_seed(2)
+    second = policy.predict_action_chunk(batch)
+    explicit = policy.predict_action_chunk(batch, noise=torch.zeros(1, config.chunk_size, 9))
+    torch.testing.assert_close(first, second)
+    torch.testing.assert_close(first, explicit)
+
+
+@pytest.mark.parametrize("enable_rtc", [False, True])
+def test_flow_num_samples_reuses_single_vlm_and_supports_rtc(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_rtc: bool,
+) -> None:
+    """多噪声平均只运行一次 VLM 编码，并在普通与 RTC 模式下均输出平均动作块。"""
+    from unittest.mock import patch
+
+    from lerobot.policies.rtc.configuration_rtc import RTCConfig
+
+    from welding_path_vla.policies.vla_adapter import modeling_vla_adapter
+    from welding_path_vla.policies.vla_adapter.modeling_vla_adapter import VLAAdapterPolicy
+
+    monkeypatch.setattr(modeling_vla_adapter, "VLAAdapterBackbone", TinyBackbone)
+    config = make_tiny_config("flow_matching")
+    config.flow_num_samples = 4
+    config.flow_noise_scale = 0.3
+    if enable_rtc:
+        config.rtc_config = RTCConfig(enabled=True, execution_horizon=3)
+    policy = VLAAdapterPolicy(config).eval()
+    batch = {
+        "observation.images.global": torch.rand(1, 3, 32, 32),
+        "observation.images.wrist": torch.rand(1, 3, 32, 32),
+        OBS_STATE: torch.randn(1, 13),
+        OBS_LANGUAGE_TOKENS: torch.ones(1, 6, dtype=torch.long),
+        OBS_LANGUAGE_ATTENTION_MASK: torch.ones(1, 6, dtype=torch.bool),
+    }
+    kwargs = (
+        {"inference_delay": 1, "prev_chunk_left_over": torch.zeros(3, 9)} if enable_rtc else {}
+    )
+    with patch.object(policy.model.backbone, "forward", wraps=policy.model.backbone.forward) as vlm:
+        chunk = policy.predict_action_chunk(batch, **kwargs)
+    assert vlm.call_count == 1
+    assert chunk.shape == (1, config.chunk_size, 9)
+    assert torch.isfinite(chunk).all()

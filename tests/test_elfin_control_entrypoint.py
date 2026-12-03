@@ -802,3 +802,198 @@ def test_checkpoint_cli_rtc_requires_checkpoint(monkeypatch, devices):
     )
     with pytest.raises(ValueError, match="RTC 模式需要提供"):
         command.main()
+
+
+def test_native_rollout_vla_adapter_peft_merges_and_runs_rtc_bf16(
+    monkeypatch, devices, tmp_path
+):
+    """lerobot-rollout 应能直接加载 PEFT VLA-Adapter、CPU 合并权重并以 bfloat16 跑 RTC。"""
+    import torch
+    from lerobot.configs import FeatureType, PolicyFeature
+    from lerobot.processor import (
+        AddBatchDimensionProcessorStep,
+        DeviceProcessorStep,
+        PolicyProcessorPipeline,
+        RenameObservationsProcessorStep,
+    )
+    from lerobot.scripts import lerobot_rollout
+    from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
+    from peft import PeftModel
+
+    from welding_path_vla.policies.action_processors import (
+        AbsoluteEEActionsProcessorStep,
+        RelativeEEActionsProcessorStep,
+    )
+    from welding_path_vla.policies.vla_adapter import modeling_vla_adapter
+    from welding_path_vla.policies.vla_adapter.configuration_vla_adapter import VLAAdapterConfig
+    from welding_path_vla.policies.vla_adapter.modeling_vla_adapter import VLAAdapterPolicy
+    from welding_path_vla.policies.vla_adapter.processor_vla_adapter import (
+        VLAAdapterActionPromptProcessorStep,
+    )
+    from welding_path_vla.policies.welding_prompt import WeldingPromptBuilder
+
+    class TinyBackbone(torch.nn.Module):
+        def __init__(self, config: VLAAdapterConfig) -> None:
+            super().__init__()
+            self.hidden_size = 32
+            self.config = config
+            self.projector = torch.nn.Linear(32, 32)
+            self.vision_encoder = torch.nn.Sequential(torch.nn.Linear(32, 32))
+            self.qwen = torch.nn.Module()
+            self.qwen.model = torch.nn.Module()
+            self.qwen.model.layers = torch.nn.ModuleList()
+            for _ in range(config.num_bridge_layers):
+                layer = torch.nn.Module()
+                layer.self_attn = torch.nn.Module()
+                layer.self_attn.q_proj = torch.nn.Linear(32, 32)
+                self.qwen.model.layers.append(layer)
+
+        def forward(self, images, image_masks, language_tokens, language_mask, action_queries):
+            batch = language_tokens.shape[0]
+            dtype = next(self.projector.parameters()).dtype
+            visual = self.projector(
+                self.vision_encoder(
+                    images[0].to(dtype).flatten(1).mean(1, keepdim=True).expand(-1, 32)
+                )
+            )
+            raw = visual[:, None].expand(-1, 4, -1)
+            query = action_queries[None].expand(batch, -1, -1).to(dtype)
+            mask = torch.ones(batch, 4, dtype=torch.bool, device=language_tokens.device)
+            return (
+                tuple(raw for _ in range(self.config.num_bridge_layers)),
+                tuple(query for _ in range(self.config.num_bridge_layers)),
+                mask,
+            )
+
+    cps, _ = devices
+    monkeypatch.setattr(modeling_vla_adapter, "VLAAdapterBackbone", TinyBackbone)
+    config = VLAAdapterConfig(
+        input_features={
+            "observation.images.global": PolicyFeature(FeatureType.VISUAL, (3, 480, 640)),
+            "observation.images.wrist": PolicyFeature(FeatureType.VISUAL, (3, 480, 640)),
+            "observation.state": PolicyFeature(FeatureType.STATE, (13,)),
+        },
+        output_features={"action": PolicyFeature(FeatureType.ACTION, (9,))},
+        action_head="flow_matching",
+        chunk_size=10,
+        n_action_steps=8,
+        num_action_queries=4,
+        num_bridge_layers=2,
+        bridge_num_heads=4,
+        num_steps=2,
+        resize_imgs_with_padding=(32, 32),
+        device="cpu",
+        load_prismatic_weights=True,
+        load_base_weights=False,
+    )
+    policy = VLAAdapterPolicy(config)
+    wrapped = policy.wrap_with_peft(
+        peft_cli_overrides={"method_type": "LORA", "r": 2, "lora_alpha": 4}
+    )
+    config.use_peft = True
+    config.save_pretrained(tmp_path)
+    wrapped.save_pretrained(tmp_path)
+
+    PolicyProcessorPipeline(
+        steps=[
+            RenameObservationsProcessorStep(),
+            AddBatchDimensionProcessorStep(),
+            WeldingPromptBuilder(fields=("direction",)),
+            VLAAdapterActionPromptProcessorStep(),
+            DeviceProcessorStep(device="cpu"),
+            RelativeEEActionsProcessorStep(),
+        ]
+    ).save_pretrained(tmp_path, config_filename="policy_preprocessor.json")
+    PolicyProcessorPipeline(steps=[AbsoluteEEActionsProcessorStep()]).save_pretrained(
+        tmp_path, config_filename="policy_postprocessor.json"
+    )
+
+    loaded_policies = []
+    orig_predict = VLAAdapterPolicy.predict_action_chunk
+
+    def predict_with_tokens(self, batch, **kwargs):
+        loaded_policies.append(self)
+        batch[OBS_LANGUAGE_TOKENS] = torch.ones(1, 6, dtype=torch.long)
+        batch[OBS_LANGUAGE_ATTENTION_MASK] = torch.ones(1, 6, dtype=torch.bool)
+        # 缩小模拟输出幅值，避免随机权重目标越出机械臂安全边界。
+        return orig_predict(self, batch, **kwargs) * 0.001
+
+    scene_yaml = tmp_path / "deploy_bf16.yaml"
+    scene_yaml.write_text(
+        f"includes: [{Path('configs/deploy/vla_adapter_pipe_top.yaml').resolve()}]\n"
+        "deployment: {inference_dtype: bfloat16}\n"
+        "task: {direction: reverse}\n"
+    )
+
+    monkeypatch.setattr(VLAAdapterPolicy, "predict_action_chunk", predict_with_tokens)
+    monkeypatch.setattr(
+        VLAAdapterPolicy,
+        "from_pretrained",
+        classmethod(lambda cls, pretrained_name_or_path=None, config=None, **kwargs: cls(config)),
+    )
+    monkeypatch.setattr(
+        lerobot_rollout,
+        "ProcessSignalHandler",
+        lambda **_: SimpleNamespace(shutdown_event=Event()),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "lerobot-rollout",
+            "--strategy.type=base",
+            "--inference.type=rtc",
+            "--inference.rtc.execution_horizon=5",
+            "--inference.queue_threshold=10",
+            "--robot.type=elfin_welding",
+            "--robot.active=true",
+            f"--robot.scene_config={scene_yaml}",
+            f"--policy.path={tmp_path}",
+            "--device=cpu",
+            "--fps=30",
+            "--duration=0.35",
+            "--play_sounds=false",
+            "--return_to_initial_position=false",
+            "--task=Weld along the seam.",
+        ],
+    )
+
+    lerobot_rollout.main()
+
+    assert loaded_policies
+    active_policy = loaded_policies[0]
+    assert not isinstance(active_policy, PeftModel)
+    assert active_policy.rtc_processor is not None
+    assert next(active_policy.parameters()).dtype == torch.bfloat16
+    assert cps.calls[:2] == ["start", "push"] and cps.calls[-2:] == ["stop", "disconnect"]
+
+
+def test_elfin_policy_loading_bf16_loads_full_checkpoint_on_cpu_first(monkeypatch):
+    """非 PEFT 全量权重开启 bfloat16 推理时应先在 CPU 加载降精度，再恢复目标设备。"""
+    import lerobot.rollout.context as rollout_context
+    import lerobot_robot_welding.rollout as rollout_mod
+    import torch
+
+    observed_devices: list[str] = []
+
+    class DummyPolicy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(2, 2, dtype=torch.float32))
+
+        @classmethod
+        def from_pretrained(cls, *args, config=None, **kwargs):
+            del args, kwargs
+            observed_devices.append(config.device)
+            return cls()
+
+    monkeypatch.setattr(rollout_context, "get_policy_class", lambda name: DummyPolicy)
+    cfg = SimpleNamespace(use_peft=False, device="cuda")
+
+    with rollout_mod.elfin_policy_loading("bfloat16"):
+        loader = rollout_context.get_policy_class("vla_adapter")
+        policy = loader.from_pretrained("dummy", config=cfg)
+
+    assert observed_devices == ["cpu"]
+    assert cfg.device == "cuda"
+    assert policy.weight.dtype == torch.bfloat16
