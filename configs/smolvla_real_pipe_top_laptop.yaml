@@ -1,0 +1,32 @@
+includes:
+  - base.yaml
+  - policies/smolvla.yaml
+  - real_training.yaml
+
+policy:
+  # 双相机缩放到 256×256，冻结视觉语言主干，仅训练动作专家和状态投影。
+  parameters:
+    resize_imgs_with_padding: [256, 256]
+    compile_model: false
+    scheduler_warmup_steps: 500
+    scheduler_decay_steps: 80000
+
+training:
+  dataset_repo_id: huayan/elfin_welding_path_v1
+  dataset_root: datasets/real/elfin_welding_pipe_top
+  output_dir: outputs/train/smolvla_real_pipe_top_laptop
+  batch_size: 4
+  num_workers: 2
+  # 90 个训练回合在 batch 4 下约为一次数据遍历。
+  steps: 80000
+  lr: 0.00005
+  # 在 CPU 上增强亮度、对比度、饱和度和色调，节省 GPU 显存。
+  image_aug: true
+  image_aug_backend: dataloader
+  amp_dtype: bfloat16
+  eval_split: 0.1
+  eval_steps: 5000
+  max_eval_samples: 0
+  save_freq: 5000
+  wandb: false
+  resume: false
