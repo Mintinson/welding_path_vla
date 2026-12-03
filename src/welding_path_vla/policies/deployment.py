@@ -33,27 +33,40 @@ class DeploymentRequest:
         Raises:
             ValueError: 当 policy.checkpoint 为空字符串或 None 时。
         """
-        if not self.policy.checkpoint:
-            raise ValueError("policy.checkpoint is required for deployment")
+        if not self.policy.checkpoint and not self.deployment.remote_url:
+            raise ValueError(
+                "policy.checkpoint or deployment.remote_url is required for deployment"
+            )
 
 
 def deploy_simulation(config: AppConfig):
-    """通过策略注册表启动对应的 robosuite rollout。
-
-    执行流程：
-      1. 从全局配置中提取策略和部署配置，构建 DeploymentRequest 并校验。
-      2. 通过策略工厂获取对应策略家族的管道，调用其 deploy_simulation 方法，
-         传入完整配置和 checkpoint 路径，返回部署结果。
+    """通过策略注册表或远端代理运行时启动 robosuite 闭环 rollout。
 
     Args:
         config: 全局应用配置，包含 policy、deployment 等子配置。
 
     Returns:
-        策略管道 deploy_simulation 的返回值，通常为 rollout 报告列表或类似结构。
+        rollout 报告字典。
     """
-    # 构建并校验部署请求，确保 checkpoint 存在。
+    # 构建并校验部署请求，确保本地 checkpoint 或远端服务地址至少配置其一。
     request = DeploymentRequest(config.policy, config.deployment)
     request.validate()
+
+    if config.deployment.remote_url:
+        from welding_path_vla.policies.remote import RemoteLeRobotRuntime
+        from welding_path_vla.policies.simulation_rollout import deploy_episodes
+
+        runtime = RemoteLeRobotRuntime(
+            base_url=config.deployment.remote_url,
+            timeout_s=config.deployment.remote_timeout_s,
+            jpeg_quality=config.deployment.remote_jpeg_quality,
+            image_size=config.deployment.remote_image_size,
+            action_steps=config.deployment.action_steps or config.policy.action_steps,
+        )
+        try:
+            return deploy_episodes(config, runtime)
+        finally:
+            runtime.close()
 
     return get_policy_pipeline(config.policy.family).deploy_simulation(
         config,

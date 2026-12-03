@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -32,6 +33,8 @@ class SLARuntime:
     rng: Any
     action_queue: deque = field(default_factory=deque)
     sample_actions: Any = field(default=None, init=False)
+    # 整次部署加载耗时（秒），与 LeRobotRuntime 保持一致。
+    model_load_s: float = field(default=0.0, init=False)
 
     @classmethod
     def from_pretrained(
@@ -54,6 +57,7 @@ class SLARuntime:
         """
         from welding_path_vla.policies.sla.training import configure_jax
 
+        load_started = perf_counter()
         configure_jax()
         import jax
 
@@ -74,7 +78,25 @@ class SLARuntime:
             raise ValueError("Invalid action_steps or num_inference_steps")
         tokenizer = make_tokenizer(assets["tokenizer_path"])
         model.eval()
-        return cls(model, assets, tokenizer, selected, steps, count, jax.random.key(0))
+        runtime = cls(model, assets, tokenizer, selected, steps, count, jax.random.key(0))
+        runtime.model_load_s = perf_counter() - load_started
+        return runtime
+
+    def runtime_info(self) -> dict[str, Any]:
+        """返回与远端服务和统一部署入口对齐的后端无关模型能力元数据。"""
+        policy = self.assets["policy"]
+        return {
+            "policy_type": "sla",
+            "device": str(self.device),
+            "inference_dtype": None,
+            "chunk_size": int(policy["action_horizon"]),
+            "n_action_steps": int(self.action_steps),
+            "rtc_supported": False,
+            "image_max_side": 224,
+            "camera_names": ["global", "wrist"],
+            "state_dim": 13,
+            "state_history_offsets_s": None,
+        }
 
     def predict_normalized(self, batch: dict[str, Any]) -> np.ndarray:
         """预测 [B, H, 9] 真实动作维度，供部署和离线评估共同使用。"""

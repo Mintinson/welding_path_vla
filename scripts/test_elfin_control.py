@@ -154,7 +154,11 @@ def build_rtc_engine(
         max_guidance_weight=config.max_guidance_weight,
         execution_horizon=config.execution_horizon,
     )
-    runtime.configure_rtc(rtc_config)
+    configure_rtc = getattr(runtime, "configure_rtc", None)
+    if not callable(configure_rtc):
+        policy_type = runtime.runtime_info().get("policy_type", "unknown")
+        raise ValueError(f"当前策略 {policy_type} 不支持 RTC 推理")
+    configure_rtc(rtc_config)
 
     hw_features = hw_to_dataset_features(robot.observation_features, "observation")
     action_keys = list(robot.action_features.keys())
@@ -298,21 +302,20 @@ def main(config: ElfinControlConfig) -> None:
         horizon = runtime.chunk_size
     elif checkpoint:
         from welding_path_vla.policies.factory import get_policy_pipeline
-        from welding_path_vla.policies.runtime import LeRobotRuntime
 
-        runtime = LeRobotRuntime.from_pretrained(
+        runtime = get_policy_pipeline(app.policy.family).load_runtime(
+            app,
             checkpoint,
-            app.policy.device,
-            get_policy_pipeline(app.policy.family).spec,
             action_steps=app.policy.action_steps,
-            inference_steps=app.deployment.inference_steps,
-            inference_dtype=app.deployment.inference_dtype,
-            flow_noise_scale=app.deployment.flow_noise_scale,
-            flow_num_samples=app.deployment.flow_num_samples,
         )
         runtime.reset()
-        horizon = runtime.policy.config.chunk_size
-        if config.use_torch_compile:
+        info_fn = getattr(runtime, "runtime_info", None)
+        horizon = (
+            int(info_fn()["chunk_size"])
+            if callable(info_fn)
+            else int(runtime.policy.config.chunk_size)
+        )
+        if config.use_torch_compile and hasattr(runtime, "policy"):
             configure_policy_compile(runtime.policy, config.compile_mode)
 
     try:

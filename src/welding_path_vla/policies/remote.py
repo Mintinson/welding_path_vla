@@ -24,7 +24,6 @@ import cv2
 import numpy as np
 
 from welding_path_vla.policies.base import Observation
-from welding_path_vla.policies.runtime import LeRobotRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -111,9 +110,11 @@ def decode_rgb_jpeg(raw: bytes) -> np.ndarray:
 
 
 def detect_image_max_side(policy_config: Any) -> int | None:
-    """从策略配置推断建议的客户端缩放长边尺寸，避免多传冗余像素。"""
-    resize_shape = getattr(policy_config, "resize_imgs_with_padding", None)
-    if resize_shape and len(resize_shape) == 2:
+    """从策略配置推断建议的客户端缩放长边尺寸，兼容常见图像分辨率字段。"""
+    resize_shape = getattr(policy_config, "resize_imgs_with_padding", None) or getattr(
+        policy_config, "image_resolution", None
+    )
+    if resize_shape is not None and len(resize_shape) == 2:
         return int(max(resize_shape))
     return None
 
@@ -147,11 +148,11 @@ class KeepAliveHTTPServer(ThreadingHTTPServer):
 
 
 class PolicyInferenceServer:
-    """将 :class:`LeRobotRuntime` 封装为支持同步与 RTC 的 HTTP/1.1 远端服务。"""
+    """将任意项目运行时（PyTorch 或 JAX）封装为支持同步与可选 RTC 的 HTTP/1.1 服务。"""
 
     def __init__(
         self,
-        runtime: LeRobotRuntime,
+        runtime: Any,
         host: str = "0.0.0.0",
         port: int = 8765,
     ) -> None:
@@ -170,44 +171,35 @@ class PolicyInferenceServer:
         return int(self.http_server.server_address[1])
 
     def health_payload(self) -> dict[str, Any]:
-        """返回服务端模型规格、能力与建议传输尺寸。"""
-        config = self.runtime.policy.config
-        return {
-            "status": "ok",
-            "policy_type": str(getattr(config, "type", "unknown")),
-            "device": self.runtime.device,
-            "inference_dtype": self.runtime.inference_dtype,
-            "chunk_size": int(getattr(config, "chunk_size", 30)),
-            "n_action_steps": int(getattr(config, "n_action_steps", 8)),
-            "rtc_supported": callable(getattr(self.runtime.policy, "init_rtc_processor", None))
-            and getattr(config, "action_head", "flow_matching") != "l1",
-            "image_max_side": detect_image_max_side(config),
-        }
+        """返回服务端模型规格、能力与建议传输尺寸（不耦合具体推理框架）。"""
+        return {"status": "ok", **self.runtime.runtime_info()}
 
     def ensure_server_rtc(self, rtc_header: dict[str, Any]) -> None:
         """按客户端请求参数同步服务端 RTC 处理器配置。"""
         from lerobot.configs import RTCAttentionSchedule
         from lerobot.policies.rtc.configuration_rtc import RTCConfig
 
+        configure_rtc = getattr(self.runtime, "configure_rtc", None)
+        info = self.runtime.runtime_info()
+        if not callable(configure_rtc) or not info.get("rtc_supported"):
+            policy_type = info.get("policy_type", "unknown")
+            raise ValueError(f"远端策略 {policy_type} 不支持 RTC 推理")
         horizon = int(rtc_header["execution_horizon"])
         weight = float(rtc_header["max_guidance_weight"])
         schedule = str(rtc_header["prefix_attention_schedule"]).upper()
         rtc_key = (horizon, weight, schedule)
-        if self.active_rtc_key == rtc_key and getattr(self.runtime.policy, "rtc_processor", None):
+        if self.active_rtc_key == rtc_key:
             return
         rtc_config = RTCConfig(
-            enabled=True,
             prefix_attention_schedule=RTCAttentionSchedule[schedule],
             max_guidance_weight=weight,
             execution_horizon=horizon,
         )
-        self.runtime.configure_rtc(rtc_config)
+        configure_rtc(rtc_config)
         self.active_rtc_key = rtc_key
 
     def handle_predict(self, payload: bytes) -> bytes:
-        """解包远端观测请求并执行同步或 RTC 动作块推理。"""
-        import torch
-
+        """解包远端观测请求并执行同步或 RTC 动作块推理（同步路径零 PyTorch 依赖）。"""
         header, blobs = unpack_binary_message(payload)
         camera_names: list[str] = header["camera_names"]
         images = {
@@ -226,10 +218,13 @@ class PolicyInferenceServer:
             travel_angle_deg=header.get("travel_angle_deg"),
             tool_roll_deg=header.get("tool_roll_deg"),
         )
+        history_entries = header.get("state_history") or ()
         rtc_header = header.get("rtc")
         prev_abs = None
         prev_orig = None
         if rtc_header is not None:
+            import torch
+
             if rtc_header.get("prev_abs_shape") is not None:
                 prev_abs = torch.from_numpy(
                     bytes_to_array(blobs[blob_cursor], rtc_header["prev_abs_shape"], np.float64)
@@ -242,6 +237,15 @@ class PolicyInferenceServer:
 
         started = perf_counter()
         with self.inference_lock:
+            if history_entries:
+                replay = getattr(self.runtime, "replay_state_history", None)
+                if callable(replay):
+                    replay(
+                        [
+                            (float(item[0]), np.asarray(item[1], dtype=np.float32))
+                            for item in history_entries
+                        ]
+                    )
             if rtc_header is not None:
                 self.ensure_server_rtc(rtc_header)
                 original, absolute = self.runtime.predict_rtc_chunk(
@@ -369,10 +373,16 @@ class RemoteLeRobotRuntime:
     n_action_steps: int = field(default=8, init=False)
     rtc_supported: bool = field(default=False, init=False)
     effective_image_size: int | None = field(default=None, init=False)
+    camera_names: list[str] = field(default_factory=lambda: ["global", "wrist"], init=False)
+    state_dim: int = field(default=13, init=False)
+    state_history_offsets_s: list[float] | None = field(default=None, init=False)
     rtc_config: Any | None = field(default=None, init=False)
-    # 同步模式本地复用队列及最近一次远程请求的性能统计。
+    # 同步模式本地复用队列、短时状态历史缓存与性能统计。
     action_queue: deque[np.ndarray] = field(default_factory=deque, init=False)
+    pending_state_history: list[tuple[float, list[float]]] = field(default_factory=list, init=False)
     prediction_count: int = field(default=0, init=False)
+    queue_clear_count: int = field(default=0, init=False)
+    model_load_s: float = field(default=0.0, init=False)
     last_server_ms: float = field(default=0.0, init=False)
     last_rtt_ms: float = field(default=0.0, init=False)
     last_payload_bytes: int = field(default=0, init=False)
@@ -445,7 +455,30 @@ class RemoteLeRobotRuntime:
         self.effective_image_size = (
             self.image_size if self.image_size is not None else info.get("image_max_side")
         )
+        self.camera_names = list(info.get("camera_names", ["global", "wrist"]))
+        self.state_dim = int(info.get("state_dim", 13))
+        offsets = info.get("state_history_offsets_s")
+        self.state_history_offsets_s = list(offsets) if offsets else None
         return info
+
+    def runtime_info(self) -> dict[str, Any]:
+        """返回与本地运行时结构一致的远端策略能力元数据。"""
+        return {
+            "policy_type": self.policy_type,
+            "device": self.device,
+            "inference_dtype": None,
+            "chunk_size": self.chunk_size,
+            "n_action_steps": self.n_action_steps,
+            "rtc_supported": self.rtc_supported,
+            "image_max_side": self.effective_image_size,
+            "camera_names": list(self.camera_names),
+            "state_dim": self.state_dim,
+            "state_history_offsets_s": (
+                list(self.state_history_offsets_s)
+                if self.state_history_offsets_s is not None
+                else None
+            ),
+        }
 
     def configure_rtc(self, rtc_config: Any | None) -> None:
         """记录客户端 RTC 引导参数，并校验远端策略是否支持 RTC。"""
@@ -457,10 +490,32 @@ class RemoteLeRobotRuntime:
             raise ValueError(f"远端策略 {self.policy_type} 不支持 RTC 推理")
         self.rtc_config = rtc_config
 
-    def reset(self) -> None:
-        """清空本地队列并通知远端服务端重置策略状态。"""
+    def record_state(self, observation: Observation) -> None:
+        """当远端策略启用短时状态历史时，缓存动作复用期间的中间状态随下次请求发送。"""
+        if not self.state_history_offsets_s:
+            return
+        self.pending_state_history.append(
+            (float(observation.timestamp), np.asarray(observation.state, dtype=np.float32).tolist())
+        )
+        # 只保留最近一段窗口，防止长时间未请求时无界增长。
+        if len(self.pending_state_history) > 64:
+            self.pending_state_history = self.pending_state_history[-64:]
+
+    def discard_pending_actions(self) -> None:
+        """限幅后清空旧锚点的余下动作，下拍依据最新实测位姿重新请求。"""
         self.action_queue.clear()
+        self.queue_clear_count += 1
+
+    def seed_inference(self, seed: int) -> None:
+        """兼容仿真部署接口；远端随机种子由服务端维护。"""
+        del seed
+
+    def reset(self) -> None:
+        """清空本地队列与状态历史缓存，并通知远端服务端重置策略状态。"""
+        self.action_queue.clear()
+        self.pending_state_history.clear()
         self.prediction_count = 0
+        self.queue_clear_count = 0
         self.send_http("POST", "/reset", b"")
 
     def close(self) -> None:
@@ -486,6 +541,7 @@ class RemoteLeRobotRuntime:
         ]
         if extra_blobs:
             blobs.extend(extra_blobs)
+        history_to_send = self.pending_state_history if self.pending_state_history else None
         header = {
             "timestamp": float(observation.timestamp),
             "camera_names": camera_names,
@@ -496,8 +552,10 @@ class RemoteLeRobotRuntime:
             "work_angle_deg": observation.work_angle_deg,
             "travel_angle_deg": observation.travel_angle_deg,
             "tool_roll_deg": observation.tool_roll_deg,
+            "state_history": history_to_send,
             "rtc": rtc_header,
         }
+        self.pending_state_history = []
         return pack_binary_message(header, blobs)
 
     def predict_absolute_chunk(self, observation: Observation) -> np.ndarray:
@@ -515,6 +573,7 @@ class RemoteLeRobotRuntime:
 
     def select_action(self, observation: Observation) -> np.ndarray:
         """同步模式下逐点弹出世界系目标，队列耗尽时触发一次远端预测。"""
+        self.record_state(observation)
         if not self.action_queue:
             self.action_queue.extend(self.predict_absolute_chunk(observation))
         return self.action_queue.popleft()
