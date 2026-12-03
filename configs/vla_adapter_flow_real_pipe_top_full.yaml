@@ -9,11 +9,13 @@ policy:
     train_language_model: true
     gradient_checkpointing_vision: true
     gradient_checkpointing_qwen: true
+    scheduler_warmup_steps: 440
+    scheduler_decay_steps: 40000
 
 training:
   output_dir: outputs/train_v2/vla_adapter_flow_real_pipe_top_full
   peft: null
-  # 双卡每卡 8 条样本，87,602 帧训练 25,000 步约为 4.57 轮。
+  # 双卡每卡 8 条样本，87,602 帧训练 40,000 步约为 7.31 轮。
   batch_size: 8
   lr: 1.0e-5
-  steps: 25000
+  steps: 40000
