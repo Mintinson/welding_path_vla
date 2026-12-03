@@ -71,6 +71,9 @@ class LeRobotPipeline:
             self.spec,
             action_steps=config.deployment.action_steps,
             inference_steps=config.deployment.inference_steps,
+            inference_dtype=config.deployment.inference_dtype,
+            flow_noise_scale=config.deployment.flow_noise_scale,
+            flow_num_samples=config.deployment.flow_num_samples,
         )
         if config.deployment.zero_pair_residual:
             disable = getattr(runtime.policy, "disable_pair_injection", None)

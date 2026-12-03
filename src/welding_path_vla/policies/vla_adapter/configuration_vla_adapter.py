@@ -67,6 +67,10 @@ class VLAAdapterConfig(PreTrainedConfig):
     flow_time_offset: float = 0.001
     min_period: float = 4e-3
     max_period: float = 4.0
+    # 推理期 Flow 初始噪声缩放系数（0 表示零噪声确定性起点，1 表示标准高斯噪声）。
+    flow_noise_scale: float = 1.0
+    # 推理期复用单次 VLM 条件并行去噪并取平均的样本数（1 表示单次采样）。
+    flow_num_samples: int = 1
 
     optimizer_lr: float = 1e-4
     optimizer_betas: tuple[float, float] = (0.9, 0.95)
@@ -92,6 +96,10 @@ class VLAAdapterConfig(PreTrainedConfig):
             raise ValueError("Qwen2.5-0.5B provides at most 24 bridge-aligned layers")
         if self.num_steps < 1:
             raise ValueError("num_steps must be positive")
+        if self.flow_noise_scale < 0:
+            raise ValueError("flow_noise_scale must be non-negative")
+        if self.flow_num_samples < 1:
+            raise ValueError("flow_num_samples must be positive")
         if self.frozen_vision_dtype not in {"float32", "bfloat16"}:
             raise ValueError("frozen_vision_dtype must be float32 or bfloat16")
         if not 0 <= self.train_language_last_n_layers <= self.num_bridge_layers:

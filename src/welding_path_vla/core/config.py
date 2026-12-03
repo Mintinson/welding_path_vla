@@ -515,6 +515,9 @@ class DeploymentConfig:
         record_video: 是否记录全局与腕部相机视频。
         action_steps: 每次动作块预测后连续执行的动作数；``None`` 保留 checkpoint 配置。
         inference_steps: Flow Matching 去噪步数；``None`` 保留 checkpoint 配置。
+        inference_dtype: 推理精度；``None`` 保留模型默认精度，``bfloat16`` 启用低显存混合精度。
+        flow_noise_scale: Flow 推理初始噪声缩放系数（``1.0`` 为标准高斯，``0.0`` 为零噪声）。
+        flow_num_samples: Flow Matching 复用同一次 VLM 条件并行去噪并求平均的样本数。
         profile: 记录每条 rollout 的阶段耗时和实际动作块复用率。
         scene_limit: scene 模式每任务最多运行前 N 个固定场景；None 保留完整场景库。
     """
@@ -532,6 +535,9 @@ class DeploymentConfig:
     record_video: bool = True
     action_steps: int | None = None
     inference_steps: int | None = None
+    inference_dtype: str | None = None
+    flow_noise_scale: float = 1.0
+    flow_num_samples: int = 1
     profile: bool = False
     scene_limit: int | None = None
     # PAIR 部署消融：保留已训练的 Bridge，只将注入动作流的残差置零。
@@ -822,6 +828,12 @@ class AppConfig:
             )
         ):
             raise ValueError("deployment inference counts must be positive")
+        if self.deployment.inference_dtype not in {None, "float32", "bfloat16"}:
+            raise ValueError("deployment.inference_dtype must be null, float32, or bfloat16")
+        if self.deployment.flow_noise_scale < 0:
+            raise ValueError("deployment.flow_noise_scale must be non-negative")
+        if self.deployment.flow_num_samples < 1:
+            raise ValueError("deployment.flow_num_samples must be positive")
         if any(
             value is not None and value <= 0
             for value in (

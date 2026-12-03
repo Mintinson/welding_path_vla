@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import math
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from threading import Event, Lock, Thread
 from time import perf_counter, sleep
 from typing import Any
@@ -20,6 +22,8 @@ from lerobot.rollout.inference.base import InferenceEngine
 from lerobot.scripts import lerobot_rollout
 from lerobot.utils.feature_utils import build_dataset_frame
 
+# 导入项目自定义 processor 模块，确保 lerobot-rollout 反序列化 checkpoint 时完成注册。
+from welding_path_vla.core.config import AppConfig
 from welding_path_vla.core.geometry import relative_ee_actions_from_absolute
 from welding_path_vla.dataset.actions import ABSOLUTE_ACTION_NAMES
 from welding_path_vla.policies.action_processors import (
@@ -27,12 +31,17 @@ from welding_path_vla.policies.action_processors import (
     connect_relative_processors,
 )
 from welding_path_vla.policies.base import Observation
-from welding_path_vla.policies.runtime import LeRobotRuntime
+from welding_path_vla.policies.runtime import LeRobotRuntime, apply_inference_overrides
 from welding_path_vla.policies.spec import POLICY_SPECS, LeRobotPolicySpec
+from welding_path_vla.policies.traj_vla_qwen import (  # noqa: F401
+    geometry_grounding,
+    processor_traj_vla_qwen,
+)
 from welding_path_vla.policies.traj_vla_qwen.configuration_traj_vla_qwen import TrajVLAQwenConfig
 from welding_path_vla.policies.trajectory_vla.configuration_trajectory_vla import (
     TrajectoryVLAConfig,
 )
+from welding_path_vla.policies.vla_adapter import processor_vla_adapter  # noqa: F401
 from welding_path_vla.policies.vla_adapter.configuration_vla_adapter import VLAAdapterConfig
 from welding_path_vla.policies.welding_prompt import configure_welding_prompt_builder
 
@@ -405,11 +414,12 @@ class WeldingRTCInferenceEngine(InferenceEngine):
 
             # RTC 内部在 enable_grad 下求引导梯度，不能使用 inference_mode。
             with torch.no_grad():
-                actions = self.runtime.policy.predict_action_chunk(
-                    processed_obs,
-                    inference_delay=delay,
-                    prev_chunk_left_over=prev_left_over,
-                )
+                with self.runtime.autocast_context():
+                    actions = self.runtime.policy.predict_action_chunk(
+                        processed_obs,
+                        inference_delay=delay,
+                        prev_chunk_left_over=prev_left_over,
+                    )
                 original = actions[0].detach().clone()
                 absolute = self.runtime.postprocessor(actions)[0].detach().to(torch.float64).cpu()
 
@@ -481,6 +491,73 @@ class WeldingRTCInferenceEngine(InferenceEngine):
                 self.global_shutdown_event.set()
 
 
+@contextmanager
+def elfin_policy_loading(inference_dtype: str | None) -> Iterator[None]:
+    """在官方 context 加载策略期间注入本地策略查找、CPU PEFT 合并和推理精度。
+
+    LeRobot 原生 ``build_rollout_context`` 仅内置官方策略表，且加载 PEFT 模型后会
+    直接把未合并的双份权重搬运到 GPU。此上下文在不修改 LeRobot 源码的前提下，
+    回退到项目策略表、在 CPU 上完成 ``merge_and_unload()`` 并在上卡前转换目标精度；
+
+    Args:
+        inference_dtype: 部署配置中的推理精度（``None``、``float32`` 或 ``bfloat16``）。
+    """
+    import lerobot.rollout.context as rollout_context
+    import peft
+
+    original_get_policy_class = rollout_context.get_policy_class
+    original_peft_descriptor = peft.PeftModel.__dict__["from_pretrained"]
+    original_peft_loader = peft.PeftModel.from_pretrained
+
+    def cast_for_inference(policy: Any) -> Any:
+        if inference_dtype == "bfloat16":
+            return policy.to(dtype=torch.bfloat16)
+        return policy
+
+    def resolve_policy_class(name: str) -> Any:
+        try:
+            policy_class = original_get_policy_class(name)
+        except ValueError:
+            policy_class = policy_spec_for_type(name).policy_class()
+        if inference_dtype != "bfloat16":
+            return policy_class
+
+        class PrecisionPolicyLoader:
+            """在搬运到推理设备前按部署配置在 CPU 上转换非 PEFT 权重精度。"""
+
+            @staticmethod
+            def from_pretrained(*args: Any, **kwargs: Any) -> Any:
+                cfg = kwargs.get("config")
+                is_peft = cfg is not None and getattr(cfg, "use_peft", False)
+                original_device = (
+                    getattr(cfg, "device", None) if (cfg is not None and not is_peft) else None
+                )
+                if original_device is not None:
+                    cfg.device = "cpu"
+                try:
+                    policy = policy_class.from_pretrained(*args, **kwargs)
+                finally:
+                    if original_device is not None:
+                        cfg.device = original_device
+                if is_peft:
+                    return policy
+                return cast_for_inference(policy)
+
+        return PrecisionPolicyLoader
+
+    def load_and_merge_peft(*args: Any, **kwargs: Any) -> Any:
+        merged = original_peft_loader(*args, **kwargs).merge_and_unload()
+        return cast_for_inference(merged)
+
+    rollout_context.get_policy_class = resolve_policy_class
+    peft.PeftModel.from_pretrained = staticmethod(load_and_merge_peft)
+    try:
+        yield
+    finally:
+        rollout_context.get_policy_class = original_get_policy_class
+        peft.PeftModel.from_pretrained = original_peft_descriptor
+
+
 def build_elfin_rollout_context(config, shutdown_event):
     """沿用官方 context，为 Elfin 接好整块解码、RTC 与高频伺服。"""
     if not isinstance(config.robot, ElfinWeldingConfig):
@@ -494,14 +571,27 @@ def build_elfin_rollout_context(config, shutdown_event):
     if config.interpolation_multiplier != 1:
         raise ValueError("Elfin 已在 ServoP 线程插值, 请使用 --interpolation_multiplier=1")
 
-    ctx = native_context_builder(config, shutdown_event)
+    app_config = AppConfig.load(config.robot.scene_config)
+    deployment = app_config.deployment
+    inference_dtype = deployment.inference_dtype
+    with elfin_policy_loading(inference_dtype):
+        ctx = native_context_builder(config, shutdown_event)
     robot = ctx.hardware.robot_wrapper.inner
     try:
         policy = ctx.policy.policy
+        apply_inference_overrides(
+            policy.config,
+            action_steps=None,
+            inference_steps=deployment.inference_steps,
+            flow_noise_scale=deployment.flow_noise_scale,
+            flow_num_samples=deployment.flow_num_samples,
+        )
         preprocessor, postprocessor = ctx.policy.preprocessor, ctx.policy.postprocessor
         uses_welding_pipeline = isinstance(
             policy.config, (TrajectoryVLAConfig, TrajVLAQwenConfig, VLAAdapterConfig)
-        ) or any(isinstance(step, RelativeEEActionsProcessorStep) for step in preprocessor.steps)
+        ) or any(
+            isinstance(step, RelativeEEActionsProcessorStep) for step in preprocessor.steps
+        )
         if uses_welding_pipeline:
             connect_relative_processors(preprocessor, postprocessor, require_saved=True)
             configure_welding_prompt_builder(preprocessor)
@@ -509,9 +599,19 @@ def build_elfin_rollout_context(config, shutdown_event):
             if callable(prepare):
                 prepare()
             spec = policy_spec_for_type(policy.config.type)
-            runtime = LeRobotRuntime(policy, preprocessor, postprocessor, config.device, spec)
+            runtime = LeRobotRuntime(
+                policy,
+                preprocessor,
+                postprocessor,
+                config.device,
+                spec,
+                inference_dtype=inference_dtype,
+            )
             if isinstance(config.inference, RTCInferenceConfig):
-                if config.inference.rtc.enabled and getattr(policy, "rtc_processor", None) is None:
+                if (
+                    config.inference.rtc.enabled
+                    and getattr(policy, "rtc_processor", None) is None
+                ):
                     raise ValueError(f"当前策略 {policy.config.type} 不支持 RTC 推理")
                 ctx.policy.inference = WeldingRTCInferenceEngine(
                     runtime=runtime,
@@ -528,7 +628,11 @@ def build_elfin_rollout_context(config, shutdown_event):
                 )
             else:
                 ctx.policy.inference = WeldingInferenceEngine(
-                    runtime, config.task, robot, ctx.data.hw_features, ctx.data.ordered_action_keys
+                    runtime,
+                    config.task,
+                    robot,
+                    ctx.data.hw_features,
+                    ctx.data.ordered_action_keys,
                 )
             if config.use_torch_compile:
                 ctx.policy.inference.warmup_compile(robot.get_observation())

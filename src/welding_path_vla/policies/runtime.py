@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -52,13 +53,17 @@ def apply_inference_overrides(
     config: PreTrainedConfig,
     action_steps: int | None,
     inference_steps: int | None,
+    flow_noise_scale: float | None = None,
+    flow_num_samples: int | None = None,
 ) -> None:
-    """覆盖只影响在线部署的动作复用和 Flow Matching 步数。
+    """覆盖只影响在线部署的动作复用、去噪步数与 Flow 采样平滑参数。
 
     Args:
         config: 从 checkpoint 恢复的 LeRobot 策略配置。
         action_steps: 每次预测后执行的动作数；``None`` 表示保留 checkpoint 值。
         inference_steps: Flow Matching 去噪步数；``None`` 表示保留 checkpoint 值。
+        flow_noise_scale: 可选初始采样噪声缩放系数；``None`` 表示保留配置默认值。
+        flow_num_samples: 可选多噪声样本平均份数；``None`` 表示保留配置默认值。
 
     Raises:
         ValueError: 覆盖值超出动作块长度，或策略不支持指定字段。
@@ -84,6 +89,14 @@ def apply_inference_overrides(
         if field is None:
             raise ValueError("当前策略不支持 deployment.inference_steps")
         setattr(config, field, inference_steps)
+    if flow_noise_scale is not None and flow_noise_scale != 1.0:
+        if not hasattr(config, "flow_noise_scale"):
+            raise ValueError("当前策略不支持 deployment.flow_noise_scale")
+        config.flow_noise_scale = flow_noise_scale
+    if flow_num_samples is not None and flow_num_samples != 1:
+        if not hasattr(config, "flow_num_samples"):
+            raise ValueError("当前策略不支持 deployment.flow_num_samples")
+        config.flow_num_samples = flow_num_samples
 
 
 @dataclass(slots=True)
@@ -105,6 +118,8 @@ class LeRobotRuntime:
     postprocessor: Any
     device: str
     spec: LeRobotPolicySpec
+    # 可选推理精度（None 保持默认，bfloat16 启用低显存混合精度前向）。
+    inference_dtype: str | None = None
     action_queue: deque[np.ndarray] = field(default_factory=deque, init=False)
     state_history: RobotStateHistory | None = field(default=None, init=False)
     # 每条 episode 的真实预测次数和限幅清队列次数，用于解释动作块复用率。
@@ -121,8 +136,17 @@ class LeRobotRuntime:
         spec: LeRobotPolicySpec,
         action_steps: int | None = None,
         inference_steps: int | None = None,
+        inference_dtype: str | None = None,
+        flow_noise_scale: float | None = None,
+        flow_num_samples: int | None = None,
     ) -> LeRobotRuntime:
-        """加载模型、processor 和可选 PEFT adapter，并应用部署推理覆盖。"""
+        """加载模型、processor 和可选 PEFT adapter，并应用部署推理覆盖。
+
+        PEFT checkpoint 在 CPU 上先执行 ``merge_and_unload()`` 合并 LoRA 并释放
+        ``modules_to_save`` 冗余副本后再搬运到推理设备，避免小显存 GPU 发生 OOM。
+        """
+        import torch
+
         load_started = perf_counter()
         path = resolve_checkpoint(checkpoint)
         selected = device if is_torch_device_available(device) else str(auto_select_torch_device())
@@ -132,7 +156,13 @@ class LeRobotRuntime:
         if not isinstance(config, config_class):
             raise ValueError(f"checkpoint policy is not {spec.display_name}: {path}")
         config.device = selected
-        apply_inference_overrides(config, action_steps, inference_steps)
+        apply_inference_overrides(
+            config,
+            action_steps,
+            inference_steps,
+            flow_noise_scale=flow_noise_scale,
+            flow_num_samples=flow_num_samples,
+        )
 
         if config.use_peft:
             from peft import PeftConfig, PeftModel
@@ -148,8 +178,17 @@ class LeRobotRuntime:
                     raise ValueError(f"PEFT checkpoint does not identify its base model: {path}")
                 policy = make_peft_base(config)
             policy = PeftModel.from_pretrained(policy, path, config=adapter)
+            policy = policy.merge_and_unload()
         else:
-            policy = policy_class.from_pretrained(path, config=config)
+            # 开启 bfloat16 推理时先在 CPU 加载 FP32 权重并降精度，再搬运到 GPU 避免小显存 OOM。
+            if inference_dtype == "bfloat16":
+                config.device = "cpu"
+            try:
+                policy = policy_class.from_pretrained(path, config=config)
+            finally:
+                config.device = selected
+        if inference_dtype == "bfloat16":
+            policy = policy.to(dtype=torch.bfloat16)
         policy = policy.to(selected).eval()
         prepare_for_inference = getattr(policy, "prepare_for_inference", None)
         if callable(prepare_for_inference):
@@ -160,7 +199,7 @@ class LeRobotRuntime:
             require_saved=True,
             preprocessor_overrides={"device_processor": {"device": selected}},
         )
-        runtime = cls(policy, preprocessor, postprocessor, selected, spec)
+        runtime = cls(policy, preprocessor, postprocessor, selected, spec, inference_dtype)
         runtime.model_load_s = perf_counter() - load_started
         return runtime
 
@@ -169,6 +208,14 @@ class LeRobotRuntime:
         import torch
 
         torch.manual_seed(seed)
+
+    def autocast_context(self) -> Any:
+        """按部署精度返回前向上下文；未启用 ``bfloat16`` 时保持默认精度。"""
+        import torch
+
+        if self.inference_dtype != "bfloat16":
+            return nullcontext()
+        return torch.autocast(device_type=torch.device(self.device).type, dtype=torch.bfloat16)
 
     def reset(self) -> None:
         """清空策略和 processor 的跨步状态。"""
@@ -239,8 +286,9 @@ class LeRobotRuntime:
         self.prediction_count += 1
         processed = self.preprocessor(self.observation_sample(observation))
         with torch.inference_mode():
-            relative_chunk = self.policy.predict_action_chunk(processed)
-            # postprocessor 先反归一化，再用共享锚点恢复整段世界系位姿。
+            with self.autocast_context():
+                relative_chunk = self.policy.predict_action_chunk(processed)
+            # 退出 autocast 后由 postprocessor 在 FP32 中反归一化并恢复世界系位姿。
             absolute_chunk: torch.Tensor = self.postprocessor(relative_chunk)
         count = min(self.policy.config.n_action_steps, absolute_chunk.shape[1])
         return absolute_chunk[0, :count].detach().to(torch.float64).cpu().numpy()

@@ -46,6 +46,27 @@ class BridgeContext:
     conditions: list[BridgeCondition] | None = None
 
 
+def repeat_bridge_context(context: BridgeContext, count: int) -> BridgeContext:
+    """沿 batch 维复制 VLM 条件，用于同观测多噪声样本并行去噪求平均。
+
+    Args:
+        context: 单次 VLM 前向编码得到的逐层条件。
+        count: 每个观测样本复制的并行噪声份数。
+
+    Returns:
+        batch 维扩展为 ``B * count`` 的条件对象。
+    """
+    if count == 1:
+        return context
+    return BridgeContext(
+        raw_layers=tuple(layer.repeat_interleave(count, dim=0) for layer in context.raw_layers),
+        query_layers=tuple(layer.repeat_interleave(count, dim=0) for layer in context.query_layers),
+        raw_mask=context.raw_mask.repeat_interleave(count, dim=0),
+        state=context.state.repeat_interleave(count, dim=0),
+        conditions=None,
+    )
+
+
 class VLAAdapterBackbone(nn.Module):
     """DINOv2、SigLIP 与 Qwen2.5-0.5B 组成的 Prismatic VLM。"""
 
@@ -287,7 +308,9 @@ class VLAAdapterModel(nn.Module):
             dtype=context.state.dtype,
             device=context.state.device,
         )
-        return self.l1_output(self.bridge_forward(self.l1_input(action), context).float())
+        hidden = self.bridge_forward(self.l1_input(action), context)
+        output_dtype = next(self.l1_output.parameters()).dtype
+        return self.l1_output(hidden.to(output_dtype)).float()
 
     def encode_flow_action(self, actions: Tensor, time: Tensor) -> Tensor:
         """融合 noisy action 与连续时间编码。"""
@@ -305,9 +328,12 @@ class VLAAdapterModel(nn.Module):
     def predict_velocity(self, context: BridgeContext, actions: Tensor, time: Tensor) -> Tensor:
         """预测 Flow Matching 速度场。"""
         hidden = self.bridge_forward(self.encode_flow_action(actions, time), context)
-        velocity = self.flow_output(hidden.float())
+        output_dtype = next(self.flow_output.parameters()).dtype
+        velocity = self.flow_output(hidden.to(output_dtype)).float()
         if self.flow_input_skip is not None:
-            velocity = velocity + self.flow_input_skip(actions.float()).to(velocity.dtype)
+            # 旁路按自身权重的精度计算，返回 FP32 速度供 Euler 积分。
+            skip_dtype = next(self.flow_input_skip.parameters()).dtype
+            velocity = velocity + self.flow_input_skip(actions.to(skip_dtype)).float()
         return velocity
 
     def sample_noise(self, shape: tuple[int, ...], device: torch.device) -> Tensor:
@@ -365,20 +391,32 @@ class VLAAdapterModel(nn.Module):
             on_step: 每个积分步后的回调。
             cache_conditions: 复用静态 K/V 和位置表；关闭可作性能与数值对照。
         """
-        context = replace(context, conditions=[] if cache_conditions else None)
         batch = context.state.shape[0]
-        actions = (
-            noise
-            if noise is not None
-            else self.sample_noise(
-                (batch, self.config.chunk_size, self.action_dim),
-                context.state.device,
+        # 显式传入外部噪声时保持单样本路径，便于确定性对照测试。
+        sample_count = 1 if noise is not None else getattr(self.config, "flow_num_samples", 1)
+        noise_scale = float(getattr(self.config, "flow_noise_scale", 1.0))
+        expanded = repeat_bridge_context(context, sample_count)
+        context = replace(expanded, conditions=[] if cache_conditions else None)
+        if noise is not None:
+            actions = noise
+        elif noise_scale == 0.0:
+            actions = torch.zeros(
+                (batch * sample_count, self.config.chunk_size, self.action_dim),
+                dtype=torch.float32,
+                device=context.state.device,
             )
-        )
+        else:
+            actions = (
+                self.sample_noise(
+                    (batch * sample_count, self.config.chunk_size, self.action_dim),
+                    context.state.device,
+                )
+                * noise_scale
+            )
         step_size = -1 / self.config.num_steps
         for step in range(self.config.num_steps):
             time = torch.full(
-                (batch,),
+                (batch * sample_count,),
                 1 + step * step_size,
                 dtype=torch.float32,
                 device=actions.device,
@@ -387,6 +425,9 @@ class VLAAdapterModel(nn.Module):
             actions = actions + step_size * velocity
             if on_step is not None:
                 on_step(DenoisingState(step, time, actions, velocity))
+        if sample_count > 1:
+            actions = actions.reshape(batch, sample_count, self.config.chunk_size, self.action_dim)
+            actions = actions.mean(dim=1)
         return actions
 
 
