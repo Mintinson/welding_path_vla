@@ -232,6 +232,51 @@ class LeRobotRuntime:
         if self.state_history is not None:
             self.state_history.samples.clear()
 
+    def runtime_info(self) -> dict[str, Any]:
+        """返回与远端服务和统一部署入口对齐的模型能力元数据。"""
+        config = self.policy.config
+        resize_shape = getattr(config, "resize_imgs_with_padding", None) or getattr(
+            config, "image_resolution", None
+        )
+        image_max_side = (
+            int(max(resize_shape))
+            if resize_shape is not None and len(resize_shape) == 2
+            else None
+        )
+        input_features = getattr(config, "input_features", None) or {}
+        camera_names = [
+            key.removeprefix("observation.images.")
+            for key in input_features
+            if key.startswith("observation.images.")
+        ]
+        state_feature = input_features.get("observation.state")
+        state_dim = int(state_feature.shape[0]) if state_feature is not None else 13
+        use_history = bool(getattr(config, "use_state_history", False))
+        offsets = list(getattr(config, "state_history_offsets_s", ())) if use_history else None
+        return {
+            "policy_type": str(getattr(config, "type", self.spec.policy_type)),
+            "device": self.device,
+            "inference_dtype": self.inference_dtype,
+            "chunk_size": int(getattr(config, "chunk_size", 30)),
+            "n_action_steps": int(getattr(config, "n_action_steps", 8)),
+            "rtc_supported": callable(getattr(self.policy, "init_rtc_processor", None))
+            and getattr(config, "action_head", "flow_matching") != "l1",
+            "image_max_side": image_max_side,
+            "camera_names": camera_names or ["global", "wrist"],
+            "state_dim": state_dim,
+            "state_history_offsets_s": offsets,
+        }
+
+    def replay_state_history(self, samples: list[tuple[float, np.ndarray]]) -> None:
+        """按时间顺序补录远端客户端在动作块执行期间采集的中间状态。"""
+        config = getattr(self.policy, "config", None)
+        if not getattr(config, "use_state_history", False):
+            return
+        if self.state_history is None:
+            self.state_history = RobotStateHistory(tuple(config.state_history_offsets_s))
+        for timestamp, state in samples:
+            self.state_history.record(float(timestamp), state)
+
     def record_state(self, observation: Observation) -> None:
         """只记录轻量机器人状态，动作复用期间不处理图像或调用模型。"""
         config = getattr(self.policy, "config", None)

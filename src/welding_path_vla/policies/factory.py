@@ -18,6 +18,19 @@ class PolicyPipeline(Protocol):
 
     def load(self, checkpoint: str, device: str) -> Any: ...
 
+    def load_runtime(
+        self,
+        config: AppConfig,
+        checkpoint: str,
+        *,
+        device: str | None = None,
+        action_steps: int | None = None,
+        inference_steps: int | None = None,
+        inference_dtype: str | None = None,
+        flow_noise_scale: float | None = None,
+        flow_num_samples: int | None = None,
+    ) -> Any: ...
+
     def evaluate(self, config: AppConfig, checkpoint: str) -> Any: ...
 
     def deploy_simulation(self, config: AppConfig, checkpoint: str) -> Any: ...

@@ -49,6 +49,35 @@ class SLAPipeline:
 
         return SLARuntime.from_pretrained(checkpoint, device)
 
+    def load_runtime(
+        self,
+        config,
+        checkpoint,
+        *,
+        device=None,
+        action_steps=None,
+        inference_steps=None,
+        inference_dtype=None,
+        flow_noise_scale=None,
+        flow_num_samples=None,
+    ):
+        """按统一部署配置加载原生 JAX SLA 运行时。"""
+        del inference_dtype, flow_noise_scale, flow_num_samples
+        from .runtime import SLARuntime
+
+        return SLARuntime.from_pretrained(
+            checkpoint,
+            device or config.policy.device,
+            action_steps=(
+                action_steps if action_steps is not None else config.deployment.action_steps
+            ),
+            inference_steps=(
+                inference_steps
+                if inference_steps is not None
+                else config.deployment.inference_steps
+            ),
+        )
+
     def evaluate(self, config, checkpoint):
         """使用现有留出帧与报告协议评价 JAX 模型。"""
         from .evaluation import evaluate_checkpoint
@@ -64,12 +93,5 @@ class SLAPipeline:
             os.environ.setdefault("MUJOCO_EGL_DEVICE_ID", str(config.camera.render_gpu_device_id))
         from welding_path_vla.policies.simulation_rollout import deploy_episodes
 
-        from .runtime import SLARuntime
-
-        runtime = SLARuntime.from_pretrained(
-            checkpoint,
-            config.policy.device,
-            action_steps=config.deployment.action_steps,
-            inference_steps=config.deployment.inference_steps,
-        )
+        runtime = self.load_runtime(config, checkpoint)
         return deploy_episodes(config, runtime)

@@ -54,6 +54,56 @@ class LeRobotPipeline:
 
         return LeRobotRuntime.from_pretrained(checkpoint, device, self.spec)
 
+    def load_runtime(
+        self,
+        config: AppConfig,
+        checkpoint: str,
+        *,
+        device: str | None = None,
+        action_steps: int | None = None,
+        inference_steps: int | None = None,
+        inference_dtype: str | None = None,
+        flow_noise_scale: float | None = None,
+        flow_num_samples: int | None = None,
+    ) -> Any:
+        """按统一项目部署配置加载 PyTorch LeRobot 运行时并应用覆盖参数。"""
+        from welding_path_vla.policies.runtime import LeRobotRuntime
+
+        runtime = LeRobotRuntime.from_pretrained(
+            checkpoint,
+            device or config.policy.device,
+            self.spec,
+            action_steps=(
+                action_steps if action_steps is not None else config.deployment.action_steps
+            ),
+            inference_steps=(
+                inference_steps
+                if inference_steps is not None
+                else config.deployment.inference_steps
+            ),
+            inference_dtype=(
+                inference_dtype
+                if inference_dtype is not None
+                else config.deployment.inference_dtype
+            ),
+            flow_noise_scale=(
+                flow_noise_scale
+                if flow_noise_scale is not None
+                else config.deployment.flow_noise_scale
+            ),
+            flow_num_samples=(
+                flow_num_samples
+                if flow_num_samples is not None
+                else config.deployment.flow_num_samples
+            ),
+        )
+        if config.deployment.zero_pair_residual:
+            disable = getattr(runtime.policy, "disable_pair_injection", None)
+            if disable is None:
+                raise ValueError("zero_pair_residual 需要 PAIR 策略")
+            disable()
+        return runtime
+
     def evaluate(self, config: AppConfig, checkpoint: str) -> Any:
         """运行任务均衡的离线评估。"""
         from welding_path_vla.policies.offline_evaluation import evaluate_checkpoint
@@ -62,24 +112,9 @@ class LeRobotPipeline:
 
     def deploy_simulation(self, config: AppConfig, checkpoint: str) -> Any:
         """在 robosuite 环境运行闭环 rollout。"""
-        from welding_path_vla.policies.runtime import LeRobotRuntime
         from welding_path_vla.policies.simulation_rollout import deploy_episodes
 
-        runtime = LeRobotRuntime.from_pretrained(
-            checkpoint,
-            config.policy.device,
-            self.spec,
-            action_steps=config.deployment.action_steps,
-            inference_steps=config.deployment.inference_steps,
-            inference_dtype=config.deployment.inference_dtype,
-            flow_noise_scale=config.deployment.flow_noise_scale,
-            flow_num_samples=config.deployment.flow_num_samples,
-        )
-        if config.deployment.zero_pair_residual:
-            disable = getattr(runtime.policy, "disable_pair_injection", None)
-            if disable is None:
-                raise ValueError("zero_pair_residual 需要 PAIR 策略")
-            disable()
+        runtime = self.load_runtime(config, checkpoint)
         return deploy_episodes(config, runtime)
 
 

@@ -1,4 +1,4 @@
-"""远端推理服务端、零显存客户端代理与 RTC 闭环集成测试。"""
+"""远端推理服务端、零显存客户端代理与多策略家族泛化集成测试。"""
 
 from __future__ import annotations
 
@@ -11,19 +11,24 @@ from lerobot.policies.rtc import ActionQueue, LatencyTracker
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot_robot_welding.rollout import WeldingRTCInferenceEngine
 
+from welding_path_vla.core.config import AppConfig
 from welding_path_vla.policies.base import Observation
+from welding_path_vla.policies.factory import get_policy_pipeline
 from welding_path_vla.policies.remote import (
     PolicyInferenceServer,
     RemoteLeRobotRuntime,
     decode_rgb_jpeg,
+    detect_image_max_side,
     encode_rgb_jpeg,
     pack_binary_message,
     unpack_binary_message,
 )
+from welding_path_vla.policies.sla.runtime import SLARuntime
+from welding_path_vla.policies.spec import POLICY_SPECS
 
 
 class DummyServerRuntime:
-    """模拟服务端 LeRobotRuntime，记录收到的观测条件与 RTC 前缀参数。"""
+    """模拟支持 RTC 的 PyTorch 运行时，记录收到的观测条件与 RTC 前缀参数。"""
 
     def __init__(self) -> None:
         self.device = "cpu"
@@ -43,6 +48,20 @@ class DummyServerRuntime:
             rtc_processor=None,
             init_rtc_processor=self.init_rtc_processor,
         )
+
+    def runtime_info(self) -> dict:
+        return {
+            "policy_type": "vla_adapter",
+            "device": self.device,
+            "inference_dtype": self.inference_dtype,
+            "chunk_size": 12,
+            "n_action_steps": 6,
+            "rtc_supported": True,
+            "image_max_side": 224,
+            "camera_names": ["global", "wrist"],
+            "state_dim": 13,
+            "state_history_offsets_s": None,
+        }
 
     def init_rtc_processor(self) -> None:
         self.policy.rtc_processor = object() if self.policy.config.rtc_config is not None else None
@@ -99,13 +118,76 @@ class DummyServerRuntime:
         return original, absolute
 
 
-def make_sample_observation(direction: str = "forward") -> Observation:
+class DummyJAXSLARuntime:
+    """模拟无 ``.policy`` 属性、不支持 RTC 的原生 JAX SLA 运行时。"""
+
+    def __init__(self) -> None:
+        self.reset_calls = 0
+        self.seen_directions: list[str | None] = []
+        self.seen_shapes: list[dict[str, tuple[int, ...]]] = []
+
+    def runtime_info(self) -> dict:
+        return {
+            "policy_type": "sla",
+            "device": "cuda:0",
+            "inference_dtype": None,
+            "chunk_size": 30,
+            "n_action_steps": 8,
+            "rtc_supported": False,
+            "image_max_side": 224,
+            "camera_names": ["global", "wrist"],
+            "state_dim": 13,
+            "state_history_offsets_s": None,
+        }
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+
+    def predict_absolute_chunk(self, observation: Observation) -> np.ndarray:
+        self.seen_directions.append(observation.direction)
+        self.seen_shapes.append({k: v.shape for k, v in observation.images.items()})
+        sign = -1.0 if observation.direction == "reverse" else 1.0
+        return np.full((8, 9), sign * 0.25, dtype=np.float64)
+
+
+class DummyStateHistoryRuntime:
+    """模拟启用短时状态历史的 ``traj_vla_qwen`` 运行时。"""
+
+    def __init__(self) -> None:
+        self.replayed_batches: list[list[tuple[float, np.ndarray]]] = []
+
+    def runtime_info(self) -> dict:
+        return {
+            "policy_type": "traj_vla_qwen",
+            "device": "cpu",
+            "inference_dtype": None,
+            "chunk_size": 10,
+            "n_action_steps": 3,
+            "rtc_supported": False,
+            "image_max_side": 224,
+            "camera_names": ["global", "wrist"],
+            "state_dim": 13,
+            "state_history_offsets_s": [-8 / 30, -4 / 30, 0.0],
+        }
+
+    def reset(self) -> None:
+        self.replayed_batches.clear()
+
+    def replay_state_history(self, samples: list[tuple[float, np.ndarray]]) -> None:
+        self.replayed_batches.append(samples)
+
+    def predict_absolute_chunk(self, observation: Observation) -> np.ndarray:
+        del observation
+        return np.zeros((3, 9), dtype=np.float64)
+
+
+def make_sample_observation(direction: str = "forward", timestamp: float = 1.25) -> Observation:
     """构造带双目 640x480 图像与 13D 状态的测试观测。"""
     global_img = np.full((480, 640, 3), 120, dtype=np.uint8)
     wrist_img = np.full((480, 640, 3), 180, dtype=np.uint8)
     state = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.35, 0.0, 0.4, 1.0, 0.0, 0.0, 0.0])
     return Observation(
-        timestamp=1.25,
+        timestamp=timestamp,
         images={"global": global_img, "wrist": wrist_img},
         state=state,
         instruction="Weld along the circular seam around the top rim of the pipe.",
@@ -132,6 +214,13 @@ def test_binary_frame_and_aspect_preserving_jpeg_round_trip() -> None:
     assert decoded[:, :, 0].mean() > 190
 
 
+def test_detect_image_max_side_supports_pi0_and_xvla_configs() -> None:
+    """图像长边推断应同时兼容 resize_imgs_with_padding 与 pi0/pi05 的 image_resolution。"""
+    assert detect_image_max_side(SimpleNamespace(resize_imgs_with_padding=[256, 256])) == 256
+    assert detect_image_max_side(SimpleNamespace(image_resolution=(224, 224))) == 224
+    assert detect_image_max_side(SimpleNamespace()) is None
+
+
 def test_remote_runtime_sync_and_rtc_round_trip() -> None:
     """客户端代理应完整透传方向条件、缩放 JPEG 图像、RTC 前缀与 reset。"""
     dummy_runtime = DummyServerRuntime()
@@ -145,7 +234,6 @@ def test_remote_runtime_sync_and_rtc_round_trip() -> None:
         assert client.rtc_supported is True
         assert client.effective_image_size == 224
 
-        # 同步模式验证 forward/reverse 方向透传与等比缩小
         fwd_chunk = client.predict_absolute_chunk(make_sample_observation("forward"))
         rev_chunk = client.predict_absolute_chunk(make_sample_observation("reverse"))
         assert fwd_chunk.shape == (6, 9)
@@ -156,7 +244,6 @@ def test_remote_runtime_sync_and_rtc_round_trip() -> None:
         }
         assert client.last_rtt_ms > 0.0 and client.last_payload_bytes < 40_000
 
-        # RTC 模式验证首次无前缀与二次带 SE(3) 前缀
         rtc_config = RTCConfig(
             enabled=True,
             prefix_attention_schedule=RTCAttentionSchedule.EXP,
@@ -182,7 +269,6 @@ def test_remote_runtime_sync_and_rtc_round_trip() -> None:
         )
         assert dummy_runtime.records[-1]["direction"] == "reverse"
         assert dummy_runtime.records[-1]["inference_delay"] == 4
-        # 客户端应自动截断到 execution_horizon=10 再上传，节省带宽
         assert dummy_runtime.records[-1]["prev_abs_shape"] == (10, 9)
         assert torch.allclose(abs1, abs0 + 10.0)
 
@@ -191,6 +277,86 @@ def test_remote_runtime_sync_and_rtc_round_trip() -> None:
     finally:
         client.close()
         server.shutdown()
+
+
+def test_remote_server_serves_jax_style_sla_runtime_without_policy_attr(monkeypatch) -> None:
+    """无 ``.policy`` 属性的 JAX SLA 运行时应能直接通过远端服务完成同步推理。"""
+    import importlib.util
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path("scripts").resolve()))
+    spec = importlib.util.spec_from_file_location(
+        "serve_policy_mod", Path("scripts/serve_policy.py")
+    )
+    assert spec is not None and spec.loader is not None
+    serve_policy_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(serve_policy_mod)
+
+    sla_dummy = DummyJAXSLARuntime()
+    serve_policy_mod.warmup_runtime(sla_dummy, AppConfig(), use_rtc=False, execution_horizon=12)
+    assert sla_dummy.reset_calls == 1
+
+    server = PolicyInferenceServer(sla_dummy, host="127.0.0.1", port=0)
+    server.start_in_thread()
+    client = RemoteLeRobotRuntime(f"http://127.0.0.1:{server.bound_port}", timeout_s=3.0)
+    try:
+        info = client.runtime_info()
+        assert info["policy_type"] == "sla"
+        assert info["chunk_size"] == 30
+        assert info["rtc_supported"] is False
+        assert info["image_max_side"] == 224
+
+        fwd = client.select_action(make_sample_observation("forward"))
+        assert fwd.shape == (9,) and np.allclose(fwd, 0.25)
+        client.reset()
+        rev = client.select_action(make_sample_observation("reverse"))
+        assert np.allclose(rev, -0.25)
+        assert sla_dummy.seen_shapes[-1] == {"global": (168, 224, 3), "wrist": (168, 224, 3)}
+    finally:
+        client.close()
+        server.shutdown()
+
+
+def test_remote_runtime_forwards_state_history_for_traj_vla() -> None:
+    """启用短时状态历史的策略在远端同步复用期间应把中间状态补录回服务端。"""
+    hist_runtime = DummyStateHistoryRuntime()
+    server = PolicyInferenceServer(hist_runtime, host="127.0.0.1", port=0)
+    server.start_in_thread()
+    client = RemoteLeRobotRuntime(f"http://127.0.0.1:{server.bound_port}", timeout_s=3.0)
+    try:
+        assert client.state_history_offsets_s == [-8 / 30, -4 / 30, 0.0]
+        # 前 3 步消费第 1 块，第 4 步触发第 2 次远端预测时应携带前 3 步的中间状态。
+        for step in range(4):
+            client.select_action(make_sample_observation("forward", timestamp=step / 30.0))
+        assert len(hist_runtime.replayed_batches) == 2
+        assert len(hist_runtime.replayed_batches[0]) == 1
+        assert len(hist_runtime.replayed_batches[1]) == 3
+    finally:
+        client.close()
+        server.shutdown()
+
+
+def test_all_policy_pipelines_expose_load_runtime_and_sla_runtime_info() -> None:
+    """全部策略家族工厂均应提供统一 ``load_runtime``，且 ``SLARuntime.runtime_info`` 字段完整。"""
+    for family in (*POLICY_SPECS, "sla"):
+        pipeline = get_policy_pipeline(family)
+        assert callable(getattr(pipeline, "load_runtime", None))
+
+    sla_stub = SLARuntime(
+        model=None,
+        assets={"policy": {"action_horizon": 30, "action_steps": 8}},
+        tokenizer=None,
+        device="cuda:0",
+        action_steps=8,
+        inference_steps=10,
+        rng=None,
+    )
+    info = sla_stub.runtime_info()
+    assert info["policy_type"] == "sla"
+    assert info["chunk_size"] == 30
+    assert info["n_action_steps"] == 8
+    assert info["image_max_side"] == 224
+    assert info["rtc_supported"] is False
 
 
 def test_welding_rtc_engine_works_transparently_with_remote_runtime() -> None:
