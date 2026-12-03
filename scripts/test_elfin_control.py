@@ -37,6 +37,7 @@ class ElfinControlConfig:
         record_config: 真机录制配置文件，提供控制器地址、相机配置与默认任务文本。
         app_config: 部署配置文件，提供策略类型、checkpoint 路径及结构化任务条件。
         checkpoint: 可选模型目录，显式传入时覆盖 ``app_config`` 中的配置。
+        remote_url: 可选远端推理服务地址（如 ``http://127.0.0.1:8765``）；设置后跳过本地加载模型。
         host: 可选控制器 IP，显式传入时覆盖 ``record_config`` 中的地址。
         execute: 是否真正启动 ServoP 下发运动；``False`` 仅做只读与推理演练。
         duration_s: 计划执行的总动作时长（秒）。
@@ -54,6 +55,7 @@ class ElfinControlConfig:
     record_config: Path = Path("configs/real_record.yaml")
     app_config: Path | None = None
     checkpoint: str | None = None
+    remote_url: str | None = None
     host: str | None = None
     execute: bool = False
     duration_s: float = 26.0
@@ -152,12 +154,7 @@ def build_rtc_engine(
         max_guidance_weight=config.max_guidance_weight,
         execution_horizon=config.execution_horizon,
     )
-    runtime.policy.config.rtc_config = rtc_config
-    init_rtc = getattr(runtime.policy, "init_rtc_processor", None)
-    if callable(init_rtc):
-        init_rtc()
-    if getattr(runtime.policy, "rtc_processor", None) is None:
-        raise ValueError(f"当前策略 {runtime.policy.config.type} 不支持 RTC 推理")
+    runtime.configure_rtc(rtc_config)
 
     hw_features = hw_to_dataset_features(robot.observation_features, "observation")
     action_keys = list(robot.action_features.keys())
@@ -279,12 +276,27 @@ def main(config: ElfinControlConfig) -> None:
     action_hz = recorded.fps / app.policy.action_stride
     steps = round(config.duration_s * action_hz)
     checkpoint = config.checkpoint or app.policy.checkpoint
-    if config.rtc and not checkpoint:
-        raise ValueError("RTC 模式需要提供 --checkpoint 或在 app_config 中设置 policy.checkpoint")
+    remote_url = config.remote_url or app.deployment.remote_url
+    if config.rtc and not checkpoint and not remote_url:
+        raise ValueError(
+            "RTC 模式需要提供 --checkpoint、--remote_url 或在 app_config 中配置对应项"
+        )
 
     horizon = app.policy.action_horizon
-    runtime = None
-    if checkpoint:
+    runtime: Any = None
+    if remote_url:
+        from welding_path_vla.policies.remote import RemoteLeRobotRuntime
+
+        runtime = RemoteLeRobotRuntime(
+            base_url=remote_url,
+            timeout_s=app.deployment.remote_timeout_s,
+            jpeg_quality=app.deployment.remote_jpeg_quality,
+            image_size=app.deployment.remote_image_size,
+            action_steps=app.policy.action_steps,
+        )
+        runtime.reset()
+        horizon = runtime.chunk_size
+    elif checkpoint:
         from welding_path_vla.policies.factory import get_policy_pipeline
         from welding_path_vla.policies.runtime import LeRobotRuntime
 
@@ -294,53 +306,66 @@ def main(config: ElfinControlConfig) -> None:
             get_policy_pipeline(app.policy.family).spec,
             action_steps=app.policy.action_steps,
             inference_steps=app.deployment.inference_steps,
+            inference_dtype=app.deployment.inference_dtype,
+            flow_noise_scale=app.deployment.flow_noise_scale,
+            flow_num_samples=app.deployment.flow_num_samples,
         )
         runtime.reset()
         horizon = runtime.policy.config.chunk_size
         if config.use_torch_compile:
             configure_policy_compile(runtime.policy, config.compile_mode)
 
-    with robot:
-        initial = robot.policy_observation(task)
-        if config.rtc:
-            assert runtime is not None
-            shutdown_event = Event()
-            engine = build_rtc_engine(runtime, robot, task, action_hz, config, shutdown_event)
-            chunks = run_rtc_rollout(robot, engine, config, action_hz, steps, shutdown_event)
-        else:
-            if runtime is not None and config.use_torch_compile:
-                runtime.predict_absolute_chunk(initial)
-                runtime.reset()
-                refresh_cameras_after_warmup(robot)
-            position, quaternion = initial.state[6:9], initial.state[9:13]
-            start = np.r_[position, rotation_to_6d_rows(quaternion_to_matrix(quaternion))]
-            predict = (
-                runtime.predict_absolute_chunk
-                if runtime is not None
-                else figure_eight_policy(start, steps, app.policy)
-            )
-            chunks = run_sync_rollout(robot, predict, task, config, action_hz, steps)
+    try:
+        with robot:
+            initial = robot.policy_observation(task)
+            if config.rtc:
+                assert runtime is not None
+                shutdown_event = Event()
+                engine = build_rtc_engine(runtime, robot, task, action_hz, config, shutdown_event)
+                chunks = run_rtc_rollout(robot, engine, config, action_hz, steps, shutdown_event)
+            else:
+                if runtime is not None and not remote_url and config.use_torch_compile:
+                    runtime.predict_absolute_chunk(initial)
+                    runtime.reset()
+                    refresh_cameras_after_warmup(robot)
+                position, quaternion = initial.state[6:9], initial.state[9:13]
+                start = np.r_[position, rotation_to_6d_rows(quaternion_to_matrix(quaternion))]
+                predict = (
+                    runtime.predict_absolute_chunk
+                    if runtime is not None
+                    else figure_eight_policy(start, steps, app.policy)
+                )
+                chunks = run_sync_rollout(robot, predict, task, config, action_hz, steps)
 
-        report: dict[str, Any] = {
-            "host": robot.config.host,
-            "execute": config.execute,
-            "rtc": config.rtc,
-            "cameras": {
-                name: "black" if isinstance(camera, BlackCamera) else "device"
-                for name, camera in robot.cameras.items()
-            },
-            "task": initial.instruction,
-            "state_size": initial.state.size,
-            "checkpoint": checkpoint,
-            "chunks": chunks,
-            "action_hz": action_hz,
-            "action_horizon": horizon,
-            "action_steps": app.policy.action_steps,
-        }
-        if config.rtc:
-            report["execution_horizon"] = config.execution_horizon
-            report["queue_threshold"] = config.queue_threshold
-        output_json(report)
+            report: dict[str, Any] = {
+                "host": robot.config.host,
+                "execute": config.execute,
+                "rtc": config.rtc,
+                "cameras": {
+                    name: "black" if isinstance(camera, BlackCamera) else "device"
+                    for name, camera in robot.cameras.items()
+                },
+                "task": initial.instruction,
+                "state_size": initial.state.size,
+                "checkpoint": checkpoint,
+                "remote_url": remote_url,
+                "chunks": chunks,
+                "action_hz": action_hz,
+                "action_horizon": horizon,
+                "action_steps": app.policy.action_steps,
+            }
+            if config.rtc:
+                report["execution_horizon"] = config.execution_horizon
+                report["queue_threshold"] = config.queue_threshold
+            if remote_url and runtime is not None:
+                report["last_rtt_ms"] = round(runtime.last_rtt_ms, 2)
+                report["last_server_ms"] = round(runtime.last_server_ms, 2)
+                report["last_payload_bytes"] = runtime.last_payload_bytes
+            output_json(report)
+    finally:
+        close = getattr(runtime, "close", None)
+        if callable(close):
+            close()
 
 
 if __name__ == "__main__":
