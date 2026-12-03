@@ -14,8 +14,6 @@ from typing import Any
 import torch
 from lerobot.policies.rtc import ActionQueue, LatencyTracker
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
-from lerobot.processor import NormalizerProcessorStep
-from lerobot.processor.converters import TransitionKey, create_transition
 from lerobot.rollout import BaseStrategyConfig
 from lerobot.rollout.inference import RTCInferenceConfig, SyncInferenceConfig
 from lerobot.rollout.inference.base import InferenceEngine
@@ -24,11 +22,11 @@ from lerobot.utils.feature_utils import build_dataset_frame
 
 # 导入项目自定义 processor 模块，确保 lerobot-rollout 反序列化 checkpoint 时完成注册。
 from welding_path_vla.core.config import AppConfig
-from welding_path_vla.core.geometry import relative_ee_actions_from_absolute
 from welding_path_vla.dataset.actions import ABSOLUTE_ACTION_NAMES
 from welding_path_vla.policies.action_processors import (
     RelativeEEActionsProcessorStep,
     connect_relative_processors,
+    reanchor_rtc_prefix,  # noqa: F401
 )
 from welding_path_vla.policies.base import Observation
 from welding_path_vla.policies.runtime import LeRobotRuntime, apply_inference_overrides
@@ -93,49 +91,6 @@ def policy_spec_for_type(policy_type: str) -> LeRobotPolicySpec:
         if policy_type in (spec.policy_type, spec.family):
             return spec
     raise ValueError(f"policy pipeline is not implemented: {policy_type}")
-
-
-def reanchor_rtc_prefix(
-    prev_actions_absolute: torch.Tensor,
-    relative_step: RelativeEEActionsProcessorStep,
-    normalizer_step: NormalizerProcessorStep | None,
-    device: torch.device,
-    execution_horizon: int,
-    pad_to_horizon: bool,
-) -> torch.Tensor:
-    """将上一块剩余的世界系绝对动作重锚定到当前 TCP 坐标系并归一化。
-
-    RTC 在去噪时需要用上一块未执行前缀引导新动作块。由于焊接模型在当前观测 TCP
-    坐标系下输出归一化 SE(3) 相对动作，因此必须先把旧块世界系目标转换到本次观测
-    缓存的 TCP 锚点下，再经过训练统计量归一化，保证新旧块处于同一模型动作空间。
-
-    Args:
-        prev_actions_absolute: 上一块未执行的世界系 9D 绝对目标 ``[T, 9]``。
-        relative_step: 已在当前观测上运行过的相对动作处理器，提供最新 TCP 锚点。
-        normalizer_step: 模型前置归一化处理器；无归一化时为 ``None``。
-        device: 策略推理所在设备。
-        execution_horizon: RTC 前缀引导窗口长度（步数）。
-        pad_to_horizon: 开启 ``torch.compile`` 时是否零填充到固定长度以避免重编译。
-
-    Returns:
-        对齐到当前 TCP 锚点且与模型输出同尺度的前缀张量 ``[T_prefix, 9]``。
-    """
-    if relative_step.anchor_positions is None or relative_step.anchor_quaternions is None:
-        raise RuntimeError("RTC 重锚定缺少当前观测缓存的 TCP 锚点")
-    anchor_pos = relative_step.anchor_positions.to(device=device, dtype=torch.float32)
-    anchor_quat = relative_step.anchor_quaternions.to(device=device, dtype=torch.float32)
-    prev_batch = prev_actions_absolute.detach().unsqueeze(0).to(device=device, dtype=torch.float32)
-    relative = relative_ee_actions_from_absolute(prev_batch, anchor_pos, anchor_quat)[0]
-    if normalizer_step is not None:
-        relative = normalizer_step(create_transition(action=relative))[TransitionKey.ACTION]
-    steps, action_dim = relative.shape
-    if steps > execution_horizon:
-        relative = relative[:execution_horizon]
-    elif pad_to_horizon and steps < execution_horizon:
-        padded = torch.zeros((execution_horizon, action_dim), dtype=relative.dtype, device=device)
-        padded[:steps] = relative
-        relative = padded
-    return relative.to(device=device)
 
 
 class WeldingInferenceEngine(InferenceEngine):
@@ -229,23 +184,6 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         self.global_shutdown_event = shutdown_event
         # 从项目统一 9D 动作顺序重排到 LeRobot 期望的 ordered_action_keys 顺序。
         self.order = [ABSOLUTE_ACTION_NAMES.index(key.removesuffix(".pos")) for key in keys]
-
-        self.relative_step = next(
-            (
-                step
-                for step in runtime.preprocessor.steps
-                if isinstance(step, RelativeEEActionsProcessorStep)
-            ),
-            None,
-        )
-        self.normalizer_step = next(
-            (
-                step
-                for step in runtime.preprocessor.steps
-                if isinstance(step, NormalizerProcessorStep)
-            ),
-            None,
-        )
 
         # 线程间共享的动作队列、最新观测快照与生命周期状态。
         self.action_queue: ActionQueue | None = None
@@ -384,6 +322,7 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         started = perf_counter()
         idx_before = queue.get_action_index()
         prev_abs = queue.get_processed_left_over()
+        prev_orig = queue.get_left_over()
         has_prev = prev_abs is not None and prev_abs.numel() > 0
         estimated_latency = latency_tracker.max()
         delay = (
@@ -391,37 +330,17 @@ class WeldingRTCInferenceEngine(InferenceEngine):
             if (has_prev and estimated_latency)
             else 0
         )
-        device = torch.device(self.runtime.device)
 
         with self.inference_lock:
             observation = self.build_observation(raw_obs)
-            processed_obs = self.runtime.preprocessor(self.runtime.observation_sample(observation))
-            prev_left_over = None
-            if has_prev and prev_abs is not None:
-                if self.relative_step is not None:
-                    prev_left_over = reanchor_rtc_prefix(
-                        prev_abs,
-                        self.relative_step,
-                        self.normalizer_step,
-                        device,
-                        self.rtc_config.execution_horizon,
-                        pad_to_horizon=self.use_torch_compile,
-                    )
-                else:
-                    prev_orig = queue.get_left_over()
-                    if prev_orig is not None and prev_orig.numel() > 0:
-                        prev_left_over = prev_orig[: self.rtc_config.execution_horizon].to(device)
-
-            # RTC 内部在 enable_grad 下求引导梯度，不能使用 inference_mode。
-            with torch.no_grad():
-                with self.runtime.autocast_context():
-                    actions = self.runtime.policy.predict_action_chunk(
-                        processed_obs,
-                        inference_delay=delay,
-                        prev_chunk_left_over=prev_left_over,
-                    )
-                original = actions[0].detach().clone()
-                absolute = self.runtime.postprocessor(actions)[0].detach().to(torch.float64).cpu()
+            original, absolute = self.runtime.predict_rtc_chunk(
+                observation,
+                prev_abs=prev_abs if has_prev else None,
+                prev_orig=prev_orig if has_prev else None,
+                inference_delay=delay,
+                execution_horizon=self.rtc_config.execution_horizon,
+                pad_to_horizon=self.use_torch_compile,
+            )
 
         elapsed = perf_counter() - started
         real_delay = math.ceil(elapsed / step_period_s) if has_prev else 0

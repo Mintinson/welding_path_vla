@@ -16,7 +16,7 @@ from lerobot.processor import (
     ProcessorStepRegistry,
     UnnormalizerProcessorStep,
 )
-from lerobot.processor.converters import EnvTransition, TransitionKey
+from lerobot.processor.converters import EnvTransition, TransitionKey, create_transition
 from lerobot.utils.constants import OBS_STATE
 
 from welding_path_vla.core.geometry import (
@@ -182,6 +182,49 @@ def connect_relative_processors(preprocessor: Any, postprocessor: Any, require_s
     absolute.relative_step = relative
 
 
+def reanchor_rtc_prefix(
+    prev_actions_absolute: torch.Tensor,
+    relative_step: Any,
+    normalizer_step: Any,
+    device: torch.device,
+    execution_horizon: int,
+    pad_to_horizon: bool = False,
+) -> torch.Tensor:
+    """将上一块剩余的世界系绝对动作重锚定到当前 TCP 坐标系并归一化。
+
+    RTC 在去噪时需要用上一块未执行前缀引导新动作块。由于焊接模型在当前观测 TCP
+    坐标系下输出归一化 SE(3) 相对动作，因此必须先把旧块世界系目标转换到本次观测
+    缓存的 TCP 锚点下，再经过训练统计量归一化，保证新旧块处于同一模型动作空间。
+
+    Args:
+        prev_actions_absolute: 上一块未执行的世界系 9D 绝对目标 ``[T, 9]``。
+        relative_step: 已在当前观测上运行过的相对动作处理器，提供最新 TCP 锚点。
+        normalizer_step: 模型前置归一化处理器；无归一化时为 ``None``。
+        device: 策略推理所在设备。
+        execution_horizon: RTC 前缀引导窗口长度（步数）。
+        pad_to_horizon: 开启 ``torch.compile`` 时是否零填充到固定长度以避免重编译。
+
+    Returns:
+        对齐到当前 TCP 锚点且与模型输出同尺度的前缀张量 ``[T_prefix, 9]``。
+    """
+    if relative_step.anchor_positions is None or relative_step.anchor_quaternions is None:
+        raise RuntimeError("RTC 重锚定缺少当前观测缓存的 TCP 锚点")
+    anchor_pos = relative_step.anchor_positions.to(device=device, dtype=torch.float32)
+    anchor_quat = relative_step.anchor_quaternions.to(device=device, dtype=torch.float32)
+    prev_batch = prev_actions_absolute.detach().unsqueeze(0).to(device=device, dtype=torch.float32)
+    relative = relative_ee_actions_from_absolute(prev_batch, anchor_pos, anchor_quat)[0]
+    if normalizer_step is not None:
+        relative = normalizer_step(create_transition(action=relative))[TransitionKey.ACTION]
+    steps, action_dim = relative.shape
+    if steps > execution_horizon:
+        relative = relative[:execution_horizon]
+    elif pad_to_horizon and steps < execution_horizon:
+        padded = torch.zeros((execution_horizon, action_dim), dtype=relative.dtype, device=device)
+        padded[:steps] = relative
+        relative = padded
+    return relative.to(device=device)
+
+
 def require_relative_checkpoint(path: str | Path) -> None:
     """拒绝继续训练动作语义不明确的旧项目 checkpoint。"""
     root = Path(path)
@@ -241,6 +284,7 @@ __all__ = [
     "RelativeEEActionsProcessorStep",
     "connect_relative_processors",
     "make_relative_pre_post_processors",
+    "reanchor_rtc_prefix",
     "relative_processor_factory",
     "require_relative_checkpoint",
 ]

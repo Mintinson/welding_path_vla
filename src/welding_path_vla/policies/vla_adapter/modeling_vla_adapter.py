@@ -11,6 +11,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from lerobot.policies.pretrained import PreTrainedPolicy
+from lerobot.policies.rtc.modeling_rtc import RTCProcessor
 from lerobot.utils.constants import (
     ACTION,
     OBS_LANGUAGE_ATTENTION_MASK,
@@ -382,14 +383,22 @@ class VLAAdapterModel(nn.Module):
         noise: Tensor | None = None,
         on_step: Callable[[DenoisingState], None] | None = None,
         cache_conditions: bool = True,
+        rtc_processor: RTCProcessor | None = None,
+        inference_delay: int | None = None,
+        prev_chunk_left_over: Tensor | None = None,
+        execution_horizon: int | None = None,
     ) -> Tensor:
-        """用 Euler 法积分；只缓存当前动作块的静态条件，不改变积分步数。
+        """用 Euler 法积分；只缓存当前动作块的静态条件，并可选接入 RTC 引导。
 
         Args:
             context: 当前观测的条件。
             noise: 可选固定噪声。
             on_step: 每个积分步后的回调。
             cache_conditions: 复用静态 K/V 和位置表；关闭可作性能与数值对照。
+            rtc_processor: 可选 Real-Time Chunking 引导处理器。
+            inference_delay: RTC 估计的推理延迟步数。
+            prev_chunk_left_over: 上一块重锚定到当前 TCP 坐标系下的剩余前缀。
+            execution_horizon: RTC 前缀引导窗口长度；``None`` 时取配置默认值。
         """
         batch = context.state.shape[0]
         # 显式传入外部噪声时保持单样本路径，便于确定性对照测试。
@@ -414,14 +423,28 @@ class VLAAdapterModel(nn.Module):
                 * noise_scale
             )
         step_size = -1 / self.config.num_steps
+        rtc_enabled = rtc_processor is not None and rtc_processor.rtc_config.enabled
         for step in range(self.config.num_steps):
+            time_value = 1 + step * step_size
             time = torch.full(
                 (batch * sample_count,),
-                1 + step * step_size,
+                time_value,
                 dtype=torch.float32,
                 device=actions.device,
             )
-            velocity = self.predict_velocity(context, actions, time)
+            if rtc_enabled and rtc_processor is not None:
+                velocity = rtc_processor.denoise_step(
+                    x_t=actions,
+                    prev_chunk_left_over=prev_chunk_left_over,
+                    inference_delay=inference_delay,
+                    time=time_value,
+                    original_denoise_step_partial=lambda current_x, current_time=time: (
+                        self.predict_velocity(context, current_x, current_time)
+                    ),
+                    execution_horizon=execution_horizon,
+                )
+            else:
+                velocity = self.predict_velocity(context, actions, time)
             actions = actions + step_size * velocity
             if on_step is not None:
                 on_step(DenoisingState(step, time, actions, velocity))
@@ -441,8 +464,23 @@ class VLAAdapterPolicy(PreTrainedPolicy):
         super().__init__(config)
         config.validate_features()
         self.config = config
+        self.rtc_processor: RTCProcessor | None = None
+        self.init_rtc_processor()
         self.model = VLAAdapterModel(config)
         self.reset()
+
+    def init_rtc_processor(self) -> None:
+        """按当前策略配置初始化或关闭 RTC 处理器。
+
+        Raises:
+            ValueError: L1 回归动作头启用了 RTC。
+        """
+        self.rtc_processor = None
+        if self.config.rtc_config is None:
+            return
+        if self.config.action_head != "flow_matching":
+            raise ValueError("VLA-Adapter 仅 flow_matching 动作头支持 RTC 推理")
+        self.rtc_processor = RTCProcessor(self.config.rtc_config)
 
     @classmethod
     def from_pretrained(
@@ -619,12 +657,20 @@ class VLAAdapterPolicy(PreTrainedPolicy):
         on_step: Callable[[DenoisingState], None] | None = None,
         **kwargs: Any,
     ) -> Tensor:
-        """预测完整动作块；L1 一次前向，Flow 使用配置步数积分。"""
+        """预测完整动作块；L1 一次前向，Flow 使用配置步数积分并支持 RTC 引导。"""
         self.eval()
         context = self.encode_context(batch)
         if self.config.action_head == "l1":
             return self.model.predict_l1(context)
-        return self.model.sample_flow(context, noise, on_step)
+        return self.model.sample_flow(
+            context,
+            noise,
+            on_step,
+            rtc_processor=self.rtc_processor,
+            inference_delay=kwargs.get("inference_delay"),
+            prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
+            execution_horizon=kwargs.get("execution_horizon"),
+        )
 
     @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor:

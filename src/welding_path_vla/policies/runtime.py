@@ -21,7 +21,11 @@ from welding_path_vla.dataset.task_parameters import (
     TASK_DIRECTION,
     TASK_PARAMETERS,
 )
-from welding_path_vla.policies.action_processors import make_relative_pre_post_processors
+from welding_path_vla.policies.action_processors import (
+    RelativeEEActionsProcessorStep,
+    make_relative_pre_post_processors,
+    reanchor_rtc_prefix,
+)
 from welding_path_vla.policies.base import Observation
 from welding_path_vla.policies.checkpoint import resolve_checkpoint
 from welding_path_vla.policies.spec import LeRobotPolicySpec
@@ -278,6 +282,96 @@ class LeRobotRuntime:
             # 缓冲始终返回 batch=1，避免 H 被当作 batch 或被重复补 batch 维。
             sample.update(self.state_history.observation())
         return sample
+
+    def configure_rtc(self, rtc_config: Any | None) -> None:
+        """按指定配置初始化或关闭策略的 RTC 处理器。
+
+        Args:
+            rtc_config: LeRobot ``RTCConfig`` 实例；传 ``None`` 表示关闭 RTC。
+
+        Raises:
+            ValueError: 启用 RTC 但当前策略不支持 ``rtc_processor``。
+        """
+        self.policy.config.rtc_config = rtc_config
+        init_rtc = getattr(self.policy, "init_rtc_processor", None)
+        if callable(init_rtc):
+            init_rtc()
+        if (
+            rtc_config is not None
+            and getattr(rtc_config, "enabled", False)
+            and getattr(self.policy, "rtc_processor", None) is None
+        ):
+            raise ValueError(f"当前策略 {self.policy.config.type} 不支持 RTC 推理")
+
+    def predict_rtc_chunk(
+        self,
+        observation: Observation,
+        prev_abs: Any | None = None,
+        prev_orig: Any | None = None,
+        inference_delay: int = 0,
+        execution_horizon: int = 12,
+        pad_to_horizon: bool = False,
+    ) -> tuple[Any, Any]:
+        """执行一次完整的 RTC 前缀重锚定、引导去噪与世界系解码。
+
+        Args:
+            observation: 本次推理的统一焊接观测。
+            prev_abs: 上一动作块尚未执行的世界系绝对 9D 目标 ``(K, 9)``。
+            prev_orig: 上一动作块尚未执行的策略归一化空间动作 ``(K, D)``，供无相对动作处理器时回退。
+            inference_delay: 估计推理延迟步数。
+            execution_horizon: RTC 前缀引导窗口步数。
+            pad_to_horizon: 是否把前缀零填充到固定长度以稳定 ``torch.compile`` 形状。
+
+        Returns:
+            ``(original, absolute)`` 元组：``original`` 为策略输出空间动作 ``(T, D)``，
+            ``absolute`` 为解码后的世界系绝对 9D 目标 ``(T, 9)``（CPU float64）。
+        """
+        import torch
+        from lerobot.processor import NormalizerProcessorStep
+
+        self.prediction_count += 1
+        device = torch.device(self.device)
+        processed = self.preprocessor(self.observation_sample(observation))
+        relative_step = next(
+            (
+                step
+                for step in self.preprocessor.steps
+                if isinstance(step, RelativeEEActionsProcessorStep)
+            ),
+            None,
+        )
+        normalizer_step = next(
+            (
+                step
+                for step in self.preprocessor.steps
+                if isinstance(step, NormalizerProcessorStep)
+            ),
+            None,
+        )
+        prev_left_over = None
+        if prev_abs is not None and prev_abs.numel() > 0 and relative_step is not None:
+            prev_left_over = reanchor_rtc_prefix(
+                prev_abs,
+                relative_step,
+                normalizer_step,
+                device,
+                execution_horizon,
+                pad_to_horizon=pad_to_horizon,
+            )
+        elif prev_orig is not None and prev_orig.numel() > 0:
+            prev_left_over = prev_orig[:execution_horizon].to(device)
+
+        # RTC 内部在 enable_grad 下计算前缀引导梯度，不能使用 inference_mode。
+        with torch.no_grad():
+            with self.autocast_context():
+                actions = self.policy.predict_action_chunk(
+                    processed,
+                    inference_delay=inference_delay,
+                    prev_chunk_left_over=prev_left_over,
+                )
+            original = actions[0].detach().to(torch.float32).cpu()
+            absolute = self.postprocessor(actions)[0].detach().to(torch.float64).cpu()
+        return original, absolute
 
     def predict_absolute_chunk(self, observation: Observation) -> np.ndarray:
         """预测相对动作块，用本次观测 TCP 一次解码为世界系目标。"""

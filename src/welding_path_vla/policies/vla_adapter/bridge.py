@@ -224,9 +224,13 @@ class ProBridgePolicy(nn.Module):
             condition = None
             if conditions is not None:
                 if index == len(conditions):
-                    conditions.append(
-                        bridge_layer.prepare_condition(action_query, raw, state, raw_mask, action)
-                    )
+                    # 静态视觉/状态投影在推理块内不变，脱离梯度图以兼容 RTC 引导反传。
+                    with torch.no_grad():
+                        conditions.append(
+                            bridge_layer.prepare_condition(
+                                action_query, raw, state, raw_mask, action
+                            )
+                        )
                 condition = conditions[index]
             action = bridge_layer(action, action_query, raw, state, raw_mask, condition)
         return action

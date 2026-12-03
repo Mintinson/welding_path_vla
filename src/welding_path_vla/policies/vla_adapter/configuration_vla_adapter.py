@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.utils.constants import OBS_IMAGES
 
 
@@ -71,6 +72,8 @@ class VLAAdapterConfig(PreTrainedConfig):
     flow_noise_scale: float = 1.0
     # 推理期复用单次 VLM 条件并行去噪并取平均的样本数（1 表示单次采样）。
     flow_num_samples: int = 1
+    # 可选实时动作块引导配置；仅在 action_head == "flow_matching" 推理时生效。
+    rtc_config: RTCConfig | None = None
 
     optimizer_lr: float = 1e-4
     optimizer_betas: tuple[float, float] = (0.9, 0.95)
