@@ -154,7 +154,11 @@ def build_rtc_engine(
         max_guidance_weight=config.max_guidance_weight,
         execution_horizon=config.execution_horizon,
     )
-    runtime.configure_rtc(rtc_config)
+    configure_rtc = getattr(runtime, "configure_rtc", None)
+    if not callable(configure_rtc):
+        policy_type = runtime.runtime_info().get("policy_type", "unknown")
+        raise ValueError(f"当前策略 {policy_type} 不支持 RTC 推理")
+    configure_rtc(rtc_config)
 
     hw_features = hw_to_dataset_features(robot.observation_features, "observation")
     action_keys = list(robot.action_features.keys())

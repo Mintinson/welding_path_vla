@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from lerobot.configs import RTCAttentionSchedule
 from lerobot.policies.rtc import ActionQueue, LatencyTracker
@@ -280,7 +281,7 @@ def test_remote_runtime_sync_and_rtc_round_trip() -> None:
 
 
 def test_remote_server_serves_jax_style_sla_runtime_without_policy_attr(monkeypatch) -> None:
-    """无 ``.policy`` 属性的 JAX SLA 运行时应能直接通过远端服务完成同步推理。"""
+    """无 ``.policy`` 属性的 JAX SLA 运行时应能直接通过远端服务完成同步推理并拒绝 RTC。"""
     import importlib.util
     from pathlib import Path
 
@@ -312,6 +313,11 @@ def test_remote_server_serves_jax_style_sla_runtime_without_policy_attr(monkeypa
         rev = client.select_action(make_sample_observation("reverse"))
         assert np.allclose(rev, -0.25)
         assert sla_dummy.seen_shapes[-1] == {"global": (168, 224, 3), "wrist": (168, 224, 3)}
+
+        with pytest.raises(ValueError, match="不支持 RTC"):
+            client.configure_rtc(RTCConfig(enabled=True))
+        with pytest.raises(ValueError, match="远端策略 sla 不支持 RTC 推理"):
+            server.ensure_server_rtc({})
     finally:
         client.close()
         server.shutdown()

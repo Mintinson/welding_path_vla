@@ -176,6 +176,11 @@ class PolicyInferenceServer:
 
     def ensure_server_rtc(self, rtc_header: dict[str, Any]) -> None:
         """按客户端请求参数同步服务端 RTC 处理器配置。"""
+        configure_rtc = getattr(self.runtime, "configure_rtc", None)
+        if not callable(configure_rtc) or not self.runtime.runtime_info().get("rtc_supported"):
+            policy_type = self.runtime.runtime_info().get("policy_type", "unknown")
+            raise ValueError(f"远端策略 {policy_type} 不支持 RTC 推理")
+
         from lerobot.configs import RTCAttentionSchedule
         from lerobot.policies.rtc.configuration_rtc import RTCConfig
 
@@ -183,7 +188,7 @@ class PolicyInferenceServer:
         weight = float(rtc_header["max_guidance_weight"])
         schedule = str(rtc_header["prefix_attention_schedule"]).upper()
         rtc_key = (horizon, weight, schedule)
-        if self.active_rtc_key == rtc_key and getattr(self.runtime.policy, "rtc_processor", None):
+        if self.active_rtc_key == rtc_key:
             return
         rtc_config = RTCConfig(
             enabled=True,
@@ -191,7 +196,7 @@ class PolicyInferenceServer:
             max_guidance_weight=weight,
             execution_horizon=horizon,
         )
-        self.runtime.configure_rtc(rtc_config)
+        configure_rtc(rtc_config)
         self.active_rtc_key = rtc_key
 
     def handle_predict(self, payload: bytes) -> bytes:
