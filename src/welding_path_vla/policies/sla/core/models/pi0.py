@@ -271,6 +271,9 @@ class Pi0(_model.BaseModel):
         noise: at.Float[at.Array, "b ah ad"] | None = None,
         action_prefix: at.Float[at.Array, "b ah ad"] | None = None,
         action_prefix_mask: at.Bool[at.Array, "b ah"] | None = None,
+        guided_prefix: at.Float[at.Array, "b ah ad"] | None = None,
+        guided_weights: at.Float[at.Array, "b ah ad"] | None = None,
+        max_guidance_weight: float | at.Float[at.Array, ""] = 10.0,
     ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
@@ -293,35 +296,57 @@ class Pi0(_model.BaseModel):
             timestep = jnp.broadcast_to(time, batch_size)
             if action_prefix is not None:
                 timestep = jnp.where(action_prefix_mask, 0, timestep[:, None])
-            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_t, timestep
-            )
-            # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
-            # other
-            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-            # `prefix_attn_mask` is shape (b, suffix_len, prefix_len) indicating how the suffix tokens can attend to the
-            # prefix tokens
-            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-            # `combined_mask` is shape (b, suffix_len, prefix_len + suffix_len) indicating how the suffix tokens (which
-            # generate the queries) can attend to the full prefix + suffix sequence (which generates the keys and values)
-            full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
-            assert full_attn_mask.shape == (
-                batch_size,
-                suffix_tokens.shape[1],
-                prefix_tokens.shape[1] + suffix_tokens.shape[1],
-            )
-            # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
-            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
 
-            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
-                [None, suffix_tokens],
-                mask=full_attn_mask,
-                positions=positions,
-                kv_cache=kv_cache,
-                adarms_cond=[None, adarms_cond],
-            )
-            assert prefix_out is None
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            def predict_velocity(current_x):
+                suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+                    observation, current_x, timestep
+                )
+                suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+                prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+                full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
+                assert full_attn_mask.shape == (
+                    batch_size,
+                    suffix_tokens.shape[1],
+                    prefix_tokens.shape[1] + suffix_tokens.shape[1],
+                )
+                suffix_positions = (
+                    jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+                )
+
+                (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+                    [None, suffix_tokens],
+                    mask=full_attn_mask,
+                    positions=suffix_positions,
+                    kv_cache=kv_cache,
+                    adarms_cond=[None, adarms_cond],
+                )
+                assert prefix_out is None
+                return self.action_out_proj(suffix_out[:, -self.action_horizon :])
+
+            if action_prefix is None and guided_prefix is not None and guided_weights is not None:
+                # IT-RTC 伪逆引导：仅沿缓存后的动作专家后缀计算 VJP，避免反传至 VLM 前缀。
+                def clean_prediction(current_x):
+                    velocity = predict_velocity(current_x)
+                    return current_x - time * velocity, velocity
+
+                (clean_estimate, v_t), vjp_fn = jax.vjp(clean_prediction, x_t, has_aux=True)
+                error = (guided_prefix - clean_estimate) * guided_weights
+                correction = vjp_fn(error)[0]
+                tau = 1.0 - time
+                one_minus_tau = 1.0 - tau
+                inv_r2 = (one_minus_tau**2 + tau**2) / jnp.maximum(one_minus_tau**2, 1e-8)
+                scale = jnp.where(
+                    tau <= 0.0,
+                    max_guidance_weight,
+                    jnp.where(
+                        one_minus_tau <= 0.0,
+                        0.0,
+                        (one_minus_tau / jnp.maximum(tau, 1e-8)) * inv_r2,
+                    ),
+                )
+                v_t = v_t - jnp.minimum(scale, max_guidance_weight) * correction
+            else:
+                v_t = predict_velocity(x_t)
 
             updated = x_t + dt * v_t
             if action_prefix is not None:

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.utils.constants import OBS_IMAGES
 
 from welding_path_vla.policies.rtc import validate_rtc_training_delay
@@ -43,6 +44,8 @@ class TrajectoryVLAConfig(PreTrainedConfig):
     num_steps: int = 10
     # 训练时模拟的最大推理延迟（动作步数）；0 表示普通 Flow Matching。
     rtc_training_max_delay: int = 0
+    # 可选实时动作块引导配置；开启后推理期按上一块剩余前缀执行 IT-RTC 引导。
+    rtc_config: RTCConfig | None = None
     use_cache: bool = True
     flow_beta_alpha: float = 1.5
     flow_beta_beta: float = 1.0

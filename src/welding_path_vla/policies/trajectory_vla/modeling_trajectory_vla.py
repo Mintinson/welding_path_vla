@@ -18,7 +18,7 @@ from lerobot.utils.constants import (
 )
 from torch import Tensor
 
-from welding_path_vla.policies.rtc import TrainedRTCPrefix
+from welding_path_vla.policies.rtc import TrainedRTCPrefix, init_guided_rtc_processor
 from welding_path_vla.policies.trajectory_vla.configuration_trajectory_vla import (
     TrajectoryVLAConfig,
 )
@@ -46,6 +46,8 @@ class TrajectoryVLAPolicy(PreTrainedPolicy):
         super().__init__(config)
         config.validate_features()
         self.config = config
+        self.rtc_processor: Any | None = None
+        self.init_rtc_processor()
         self.model = self.flow_model_class(config)
         if config.compile_model:
             torch.set_float32_matmul_precision("high")
@@ -58,6 +60,10 @@ class TrajectoryVLAPolicy(PreTrainedPolicy):
                 mode=config.compile_mode,
             )
         self.reset()
+
+    def init_rtc_processor(self) -> None:
+        """按策略配置初始化或清空 IT-RTC 处理器，供 Trajectory-VLA 与 TrajVLA-Qwen 共用。"""
+        init_guided_rtc_processor(self)
 
     def reset(self) -> None:
         """清空当前 episode 尚未执行的动作。"""
@@ -163,6 +169,10 @@ class TrajectoryVLAPolicy(PreTrainedPolicy):
             noise=noise,
             on_step=on_step,
             rtc_prefix=rtc_prefix,
+            rtc_processor=self.rtc_processor,
+            inference_delay=kwargs.get("inference_delay"),
+            prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
+            execution_horizon=kwargs.get("execution_horizon"),
         )
         action_feature = self.config.action_feature
         if action_feature is None:

@@ -32,10 +32,11 @@ class ServePolicyConfig:
         action_steps: 可选同步模式动作前缀执行步数覆盖。
         flow_noise_scale: 可选 Flow 初始噪声缩放系数覆盖。
         flow_num_samples: 可选 Flow 多样本平均份数覆盖。
-        rtc: 启动时是否为支持 RTC 的策略预初始化 RTC 处理器。
-        execution_horizon: 启动预热与默认 RTC 前缀引导窗口长度。
-        max_guidance_weight: 默认 RTC 前缀引导权重上限。
-        prefix_attention_schedule: 默认 RTC 前缀衰减策略（``EXP``/``LINEAR``/``ZEROS``/``ONES``）。
+        rtc: 兼容旧版开关（留空默认尝试 guided；显式传 ``--rtc=true`` 会触发废弃警告）。
+        rtc_mode: 可选启动 RTC 模式（``off``/``guided``/``trained``），覆盖 YAML 配置。
+        execution_horizon: 可选覆盖的启动预热与默认 RTC 前缀窗口长度。
+        max_guidance_weight: 可选覆盖的 ``guided`` 前缀引导权重上限。
+        prefix_attention_schedule: 可选覆盖的 ``guided`` 衰减策略（EXP/LINEAR/ZEROS/ONES）。
         warmup: 启动后是否执行一次虚拟观测前向预热 CUDA/XLA 算子。
     """
 
@@ -49,10 +50,11 @@ class ServePolicyConfig:
     action_steps: int | None = None
     flow_noise_scale: float | None = None
     flow_num_samples: int | None = None
-    rtc: bool = True
-    execution_horizon: int = 12
-    max_guidance_weight: float = 10.0
-    prefix_attention_schedule: str = "EXP"
+    rtc: bool | None = None
+    rtc_mode: str | None = None
+    execution_horizon: int | None = None
+    max_guidance_weight: float | None = None
+    prefix_attention_schedule: str | None = None
     warmup: bool = True
 
 
@@ -76,14 +78,14 @@ def warmup_runtime(
             inference_delay=0,
             execution_horizon=execution_horizon,
         )
-        if trained_rtc:
-            runtime.predict_rtc_chunk(
-                observation,
-                prev_abs=absolute,
-                prev_orig=original,
-                inference_delay=1,
-                execution_horizon=execution_horizon,
-            )
+        # 同时预热无前缀与带前缀两条计算图（涵盖 TT-RTC 与 IT-RTC 引导路径）。
+        runtime.predict_rtc_chunk(
+            observation,
+            prev_abs=absolute,
+            prev_orig=original,
+            inference_delay=1,
+            execution_horizon=execution_horizon,
+        )
     else:
         runtime.predict_absolute_chunk(observation)
     runtime.reset()
@@ -116,33 +118,51 @@ def main(config: ServePolicyConfig) -> None:
     info = runtime.runtime_info()
 
     rtc_settings = app.deployment.rtc
-    mode = rtc_settings.mode if rtc_settings else ("guided" if config.rtc else "off")
-    horizon = rtc_settings.execution_horizon if rtc_settings else config.execution_horizon
-    rtc_enabled = mode == "trained" or (mode == "guided" and info.get("rtc_supported", False))
-    if rtc_enabled:
-        from welding_path_vla.policies.rtc import make_rtc_config, validate_trained_rtc
-
-        if mode == "trained":
-            validate_trained_rtc(horizon, info["chunk_size"], info.get("rtc_training_max_delay", 0))
-        rtc_config = make_rtc_config(
-            mode,
-            horizon,
-            rtc_settings.max_guidance_weight if rtc_settings else config.max_guidance_weight,
-            rtc_settings.prefix_attention_schedule if rtc_settings else config.prefix_attention_schedule,
+    rtc_enabled = False
+    trained_rtc = False
+    horizon = (
+        config.execution_horizon
+        if config.execution_horizon is not None
+        else (rtc_settings.execution_horizon if rtc_settings is not None else 12)
+    )
+    effective_rtc = True if config.rtc is None else config.rtc
+    if rtc_settings is not None or config.rtc_mode is not None or effective_rtc:
+        from welding_path_vla.policies.rtc import (
+            configure_runtime_rtc,
+            resolve_rtc_plan,
+            warn_legacy_rtc_flag,
         )
-        try:
-            runtime.configure_rtc(rtc_config)
-        except ValueError as error:
-            if rtc_settings is not None:
-                raise
-            logger.warning("当前策略未启用 RTC: %s", error)
-            rtc_enabled = False
-    elif mode == "guided":
-        logger.info("当前策略 %s 不支持 RTC, 自动以同步模式提供远端服务", info.get("policy_type"))
+
+        rtc_plan = resolve_rtc_plan(
+            rtc_settings,
+            mode=config.rtc_mode,
+            rtc=effective_rtc,
+            execution_horizon=config.execution_horizon,
+            max_guidance_weight=config.max_guidance_weight,
+            prefix_attention_schedule=config.prefix_attention_schedule,
+        )
+        warn_legacy_rtc_flag(
+            rtc_plan,
+            rtc=bool(config.rtc),
+            mode=config.rtc_mode,
+            has_yaml_rtc=rtc_settings is not None,
+        )
+        # 仅当用户显式设置 YAML deployment.rtc 或命令行 --rtc_mode 时才把不支持视为硬错误。
+        explicit_rtc = rtc_settings is not None or config.rtc_mode is not None
+        rtc_enabled = configure_runtime_rtc(runtime, rtc_plan, allow_fallback=not explicit_rtc)
+        trained_rtc = rtc_enabled and rtc_plan.trained
+        if rtc_plan.rtc_config is not None:
+            horizon = rtc_plan.rtc_config.execution_horizon
+        if rtc_plan.enabled and not rtc_enabled:
+            logger.info(
+                "当前策略 %s 不支持 %s RTC, 自动以同步模式提供远端服务",
+                info.get("policy_type"),
+                rtc_plan.mode,
+            )
 
     if config.warmup:
         logger.info("正在执行远端服务算子预热 (%s)...", info.get("policy_type"))
-        warmup_runtime(runtime, app, rtc_enabled, horizon, trained_rtc=mode == "trained")
+        warmup_runtime(runtime, app, rtc_enabled, horizon, trained_rtc=trained_rtc)
         logger.info("远端服务预热完成 (模型加载 %.2fs)", getattr(runtime, "model_load_s", 0.0))
 
     server = PolicyInferenceServer(runtime, host=config.host, port=config.port)

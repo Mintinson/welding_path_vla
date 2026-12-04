@@ -132,6 +132,8 @@ class LeRobotRuntime:
     state_history: RobotStateHistory | None = field(default=None, init=False)
     # 由部署选择硬前缀推理，训练覆盖范围始终从 checkpoint 读取。
     trained_rtc: bool = field(default=False, init=False)
+    # 针对不自带 init_rtc_processor 的上游 Flow-Matching 策略（如原生 xVLA）保存引导配置。
+    guided_rtc_config: Any | None = field(default=None, init=False)
     # 每条 episode 的真实预测次数和限幅清队列次数，用于解释动作块复用率。
     prediction_count: int = field(default=0, init=False)
     queue_clear_count: int = field(default=0, init=False)
@@ -262,14 +264,21 @@ class LeRobotRuntime:
         state_dim = int(state_feature.shape[0]) if state_feature is not None else 13
         use_history = bool(getattr(config, "use_state_history", False))
         offsets = list(getattr(config, "state_history_offsets_s", ())) if use_history else None
+        external_guided = (
+            not callable(getattr(self.policy, "init_rtc_processor", None))
+            and getattr(config, "type", self.spec.policy_type) == "xvla"
+        )
         return {
             "policy_type": str(getattr(config, "type", self.spec.policy_type)),
             "device": self.device,
             "inference_dtype": self.inference_dtype,
             "chunk_size": int(getattr(config, "chunk_size", 30)),
             "n_action_steps": int(getattr(config, "n_action_steps", 8)),
-            "rtc_supported": callable(getattr(self.policy, "init_rtc_processor", None))
-            and getattr(config, "action_head", "flow_matching") != "l1",
+            "rtc_supported": external_guided
+            or (
+                callable(getattr(self.policy, "init_rtc_processor", None))
+                and getattr(config, "action_head", "flow_matching") != "l1"
+            ),
             "rtc_training_max_delay": getattr(config, "rtc_training_max_delay", 0),
             "image_max_side": image_max_side,
             "camera_names": camera_names or ["global", "wrist"],
@@ -357,10 +366,21 @@ class LeRobotRuntime:
                 getattr(config, "rtc_training_max_delay", 0),
             )
         init_rtc = getattr(self.policy, "init_rtc_processor", None)
+        external_guided = (
+            not callable(init_rtc) and getattr(config, "type", self.spec.policy_type) == "xvla"
+        )
+        self.guided_rtc_config = None
         if callable(init_rtc):
             config.rtc_config = None if trained else rtc_config
             init_rtc()
-        if enabled and not trained and getattr(self.policy, "rtc_processor", None) is None:
+        elif external_guided and enabled and not trained:
+            self.guided_rtc_config = rtc_config
+        if (
+            enabled
+            and not trained
+            and getattr(self.policy, "rtc_processor", None) is None
+            and self.guided_rtc_config is None
+        ):
             raise ValueError(f"当前策略 {config.type} 不支持 RTC 推理")
         self.trained_rtc = trained
 
@@ -438,7 +458,21 @@ class LeRobotRuntime:
         # 引导模式在 enable_grad 下计算梯度，外层使用 no_grad 保留其能力。
         with torch.no_grad():
             with self.autocast_context():
-                actions = self.policy.predict_action_chunk(processed, **rtc_kwargs)
+                if not self.trained_rtc and self.guided_rtc_config is not None:
+                    from welding_path_vla.policies.xvla.modeling_xvla_rtc import (
+                        predict_xvla_guided_chunk,
+                    )
+
+                    actions = predict_xvla_guided_chunk(
+                        self.policy,
+                        processed,
+                        rtc_config=self.guided_rtc_config,
+                        prev_chunk_left_over=prev_left_over,
+                        inference_delay=inference_delay,
+                        execution_horizon=execution_horizon,
+                    )
+                else:
+                    actions = self.policy.predict_action_chunk(processed, **rtc_kwargs)
             original = actions[0].detach().to(torch.float32).cpu()
             absolute = self.postprocessor(actions)[0].detach().to(torch.float64).cpu()
         return original, absolute

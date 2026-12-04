@@ -11,8 +11,6 @@ from typing import Any
 import numpy as np
 from common import cli, output_json
 from draccus.parsers.decoding import decode
-from lerobot.configs import RTCAttentionSchedule
-from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.robots.config import RobotConfig
 from lerobot.utils.feature_utils import hw_to_dataset_features
 from lerobot_robot_welding import BlackCamera, ElfinWelding
@@ -26,6 +24,12 @@ from welding_path_vla.core.geometry import (
 )
 from welding_path_vla.dataset.actions import ABSOLUTE_ACTION_NAMES
 from welding_path_vla.policies.base import Observation
+from welding_path_vla.policies.rtc import (
+    ResolvedRTCPlan,
+    configure_runtime_rtc,
+    resolve_rtc_plan,
+    warn_legacy_rtc_flag,
+)
 from welding_path_vla.robot.cps_servo import SERVO_LOOKAHEAD_S
 
 
@@ -42,11 +46,12 @@ class ElfinControlConfig:
         execute: 是否真正启动 ServoP 下发运动；``False`` 仅做只读与推理演练。
         duration_s: 计划执行的总动作时长（秒）。
         task: 可选任务指令文本，覆盖 ``record_config`` 中的 ``dataset.single_task``。
-        rtc: 是否启用 Real-Time Chunking 后台异步推理与 SE(3) 前缀引导。
-        execution_horizon: RTC 前缀引导窗口长度（步数），需满足延迟步数小于该值。
-        max_guidance_weight: RTC 引导梯度权重上限。
-        prefix_attention_schedule: RTC 前缀衰减策略（``EXP``/``LINEAR``/``ZEROS``/``ONES``）。
-        queue_threshold: 队列剩余动作数不大于该阈值时触发下一次 RTC 异步预测。
+        rtc: 兼容旧版开关，``True`` 且未指定 ``rtc_mode`` 时启用 ``guided``（IT-RTC）。
+        rtc_mode: 可选 RTC 模式（``off``/``guided``/``trained``），留空沿用 ``deployment.rtc``。
+        execution_horizon: 可选覆盖的 RTC 前缀窗口步数（默认沿用 YAML 或 ``12``）。
+        max_guidance_weight: 可选覆盖的 ``guided`` 引导权重上限（默认沿用 YAML 或 ``10.0``）。
+        prefix_attention_schedule: 可选覆盖的 ``guided`` 衰减策略（默认沿用 YAML 或 ``EXP``）。
+        queue_threshold: 可选覆盖的队列余量触发阈值（默认沿用 YAML 或 ``30``）。
         use_torch_compile: 是否启用 ``torch.compile`` 加速推理并在运动前同步预热。
         compile_mode: ``torch.compile`` 编译模式，RTX 4060 Laptop 推荐使用 ``default``。
         compile_warmup_inferences: RTC 编译预热推理次数（至少执行 2 次覆盖无前缀与带前缀图）。
@@ -61,10 +66,11 @@ class ElfinControlConfig:
     duration_s: float = 26.0
     task: str | None = None
     rtc: bool = False
-    execution_horizon: int = 12
-    max_guidance_weight: float = 10.0
-    prefix_attention_schedule: str = "EXP"
-    queue_threshold: int = 30
+    rtc_mode: str | None = None
+    execution_horizon: int | None = None
+    max_guidance_weight: float | None = None
+    prefix_attention_schedule: str | None = None
+    queue_threshold: int | None = None
     use_torch_compile: bool = False
     compile_mode: str = "default"
     compile_warmup_inferences: int = 3
@@ -127,38 +133,25 @@ def build_rtc_engine(
     task: str,
     action_hz: float,
     config: ElfinControlConfig,
+    rtc_plan: ResolvedRTCPlan,
     shutdown_event: Event,
 ) -> WeldingRTCInferenceEngine:
-    """初始化策略的 RTC 处理器并构造共享的焊接异步 RTC 推理引擎。
+    """按统一 RTC 方案校验并初始化本地或远端策略，构造焊接异步 RTC 引擎。
 
     Args:
-        runtime: 已加载好的项目 ``LeRobotRuntime``。
+        runtime: 已加载好的本地（PyTorch/JAX）或远端代理运行时。
         robot: 已连接的 ``ElfinWelding`` 实例。
         task: 任务自然语言指令。
         action_hz: 目标动作下发频率（Hz）。
         config: 命令行控制配置。
+        rtc_plan: 由 :func:`resolve_rtc_plan` 解析的统一 RTC 运行方案。
         shutdown_event: 后台线程发生致命异常时用于中止主循环的事件。
 
     Returns:
         就绪的 ``WeldingRTCInferenceEngine`` 实例。
-
-    Raises:
-        ValueError: 当前策略不支持 RTC 推理或衰减策略名称非法。
     """
-    schedule_name = config.prefix_attention_schedule.upper()
-    if schedule_name not in RTCAttentionSchedule.__members__:
-        raise ValueError(f"不支持的 RTC 衰减策略: {config.prefix_attention_schedule}")
-    rtc_config = RTCConfig(
-        enabled=True,
-        prefix_attention_schedule=RTCAttentionSchedule[schedule_name],
-        max_guidance_weight=config.max_guidance_weight,
-        execution_horizon=config.execution_horizon,
-    )
-    configure_rtc = getattr(runtime, "configure_rtc", None)
-    if not callable(configure_rtc):
-        policy_type = runtime.runtime_info().get("policy_type", "unknown")
-        raise ValueError(f"当前策略 {policy_type} 不支持 RTC 推理")
-    configure_rtc(rtc_config)
+    assert rtc_plan.rtc_config is not None
+    configure_runtime_rtc(runtime, rtc_plan)
 
     hw_features = hw_to_dataset_features(robot.observation_features, "observation")
     action_keys = list(robot.action_features.keys())
@@ -168,9 +161,9 @@ def build_rtc_engine(
         robot=robot,
         hw_features=hw_features,
         keys=action_keys,
-        rtc_config=rtc_config,
+        rtc_config=rtc_plan.rtc_config,
         fps=action_hz,
-        queue_threshold=config.queue_threshold,
+        queue_threshold=rtc_plan.queue_threshold,
         use_torch_compile=config.use_torch_compile,
         compile_warmup_inferences=config.compile_warmup_inferences,
         shutdown_event=shutdown_event,
@@ -281,7 +274,22 @@ def main(config: ElfinControlConfig) -> None:
     steps = round(config.duration_s * action_hz)
     checkpoint = config.checkpoint or app.policy.checkpoint
     remote_url = config.remote_url or app.deployment.remote_url
-    if config.rtc and not checkpoint and not remote_url:
+    rtc_plan = resolve_rtc_plan(
+        app.deployment.rtc,
+        mode=config.rtc_mode,
+        rtc=config.rtc,
+        execution_horizon=config.execution_horizon,
+        queue_threshold=config.queue_threshold,
+        max_guidance_weight=config.max_guidance_weight,
+        prefix_attention_schedule=config.prefix_attention_schedule,
+    )
+    warn_legacy_rtc_flag(
+        rtc_plan,
+        rtc=config.rtc,
+        mode=config.rtc_mode,
+        has_yaml_rtc=app.deployment.rtc is not None,
+    )
+    if rtc_plan.enabled and not checkpoint and not remote_url:
         raise ValueError(
             "RTC 模式需要提供 --checkpoint、--remote_url 或在 app_config 中配置对应项"
         )
@@ -321,10 +329,12 @@ def main(config: ElfinControlConfig) -> None:
     try:
         with robot:
             initial = robot.policy_observation(task)
-            if config.rtc:
+            if rtc_plan.enabled:
                 assert runtime is not None
                 shutdown_event = Event()
-                engine = build_rtc_engine(runtime, robot, task, action_hz, config, shutdown_event)
+                engine = build_rtc_engine(
+                    runtime, robot, task, action_hz, config, rtc_plan, shutdown_event
+                )
                 chunks = run_rtc_rollout(robot, engine, config, action_hz, steps, shutdown_event)
             else:
                 if runtime is not None and not remote_url and config.use_torch_compile:
@@ -343,7 +353,8 @@ def main(config: ElfinControlConfig) -> None:
             report: dict[str, Any] = {
                 "host": robot.config.host,
                 "execute": config.execute,
-                "rtc": config.rtc,
+                "rtc": rtc_plan.enabled,
+                "rtc_mode": rtc_plan.mode,
                 "cameras": {
                     name: "black" if isinstance(camera, BlackCamera) else "device"
                     for name, camera in robot.cameras.items()
@@ -357,9 +368,9 @@ def main(config: ElfinControlConfig) -> None:
                 "action_horizon": horizon,
                 "action_steps": app.policy.action_steps,
             }
-            if config.rtc:
-                report["execution_horizon"] = config.execution_horizon
-                report["queue_threshold"] = config.queue_threshold
+            if rtc_plan.enabled and rtc_plan.rtc_config is not None:
+                report["execution_horizon"] = rtc_plan.rtc_config.execution_horizon
+                report["queue_threshold"] = rtc_plan.queue_threshold
             if remote_url and runtime is not None:
                 report["last_rtt_ms"] = round(runtime.last_rtt_ms, 2)
                 report["last_server_ms"] = round(runtime.last_server_ms, 2)

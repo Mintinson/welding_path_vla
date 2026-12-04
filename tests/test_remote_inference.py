@@ -376,6 +376,79 @@ def test_remote_sla_trained_rtc_reanchors_world_prefix(monkeypatch):
         server.shutdown()
 
 
+def test_remote_sla_guided_it_rtc_reanchors_prefix_and_builds_weights(monkeypatch):
+    """验证真实 SLARuntime 在远端 IT-RTC（guided）下完成重锚定、权重构造与动作掩码。"""
+    runtime = SLARuntime(
+        model=SimpleNamespace(action_dim=32),
+        assets={
+            "policy": {"action_horizon": 5, "parameters": {"rtc_training_max_delay": 0}},
+            "stats": {"action": {"q01": [-1.0] * 9, "q99": [1.0] * 9}},
+        },
+        tokenizer=None,
+        device="cpu",
+        action_steps=2,
+        inference_steps=2,
+        rng=None,
+    )
+    observation = make_sample_observation()
+    world_prefix = torch.tensor(
+        [
+            [0.36, 0, 0.4, 1, 0, 0, 0, 1, 0],
+            [0.37, 0, 0.4, 1, 0, 0, 0, 1, 0],
+            [0.38, 0, 0.4, 1, 0, 0, 0, 1, 0],
+        ],
+        dtype=torch.float64,
+    )
+    seen = {}
+
+    def sample(batch, *, guided_prefix=None, guided_weights=None, max_guidance_weight=None):
+        seen["guided_prefix"] = guided_prefix
+        seen["guided_weights"] = guided_weights
+        seen["max_guidance_weight"] = max_guidance_weight
+        if guided_prefix is None:
+            identity = np.array([0, 0, 0, 1, 0, 0, 0, 1, 0], dtype=np.float32)
+            return np.broadcast_to(identity, (1, 5, 9)).copy()
+        result = guided_prefix[..., :9].copy()
+        result[0, 3:] = result[0, 2]
+        return result
+
+    monkeypatch.setattr(runtime, "predict_normalized", sample)
+    server = PolicyInferenceServer(runtime, host="127.0.0.1", port=0)
+    server.start_in_thread()
+    client = RemoteLeRobotRuntime(f"http://127.0.0.1:{server.bound_port}", timeout_s=3.0)
+    try:
+        assert client.rtc_supported is True
+        client.configure_rtc(
+            RTCConfig(
+                enabled=True,
+                execution_horizon=3,
+                max_guidance_weight=7.5,
+                prefix_attention_schedule=RTCAttentionSchedule.EXP,
+            )
+        )
+        # 首块无前缀时退化为无引导前向
+        orig0, abs0 = client.predict_rtc_chunk(observation, inference_delay=0, execution_horizon=3)
+        assert orig0.shape == abs0.shape == (5, 9)
+        assert seen["guided_prefix"] is None
+
+        # 带上一块世界系前缀时构造对齐前缀与掩码权重（padding 维 9..31 权重为 0）
+        orig1, abs1 = client.predict_rtc_chunk(
+            observation, prev_abs=world_prefix, inference_delay=2, execution_horizon=3
+        )
+        assert orig1.shape == abs1.shape == (5, 9)
+        assert seen["guided_prefix"].shape == (1, 5, 32)
+        assert seen["guided_weights"].shape == (1, 5, 32)
+        assert seen["max_guidance_weight"] == pytest.approx(7.5)
+        np.testing.assert_allclose(seen["guided_prefix"][0, :3, 0], [0.01, 0.02, 0.03], atol=1e-6)
+        assert np.all(seen["guided_weights"][0, :2, :9] == 1.0)
+        assert np.all(seen["guided_weights"][0, 3:, :] == 0.0)
+        assert np.all(seen["guided_weights"][0, :, 9:] == 0.0)
+        torch.testing.assert_close(abs1[:3], world_prefix, atol=1e-6, rtol=0)
+    finally:
+        client.close()
+        server.shutdown()
+
+
 def test_remote_runtime_forwards_state_history_for_traj_vla() -> None:
     """启用短时状态历史的策略在远端同步复用期间应把中间状态补录回服务端。"""
     hist_runtime = DummyStateHistoryRuntime()
@@ -415,7 +488,7 @@ def test_all_policy_pipelines_expose_load_runtime_and_sla_runtime_info() -> None
     assert info["chunk_size"] == 30
     assert info["n_action_steps"] == 8
     assert info["image_max_side"] == 224
-    assert info["rtc_supported"] is False
+    assert info["rtc_supported"] is True
 
 
 def test_welding_rtc_engine_works_transparently_with_remote_runtime() -> None:

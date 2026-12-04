@@ -32,7 +32,11 @@ import torch.nn.functional as F
 from lerobot.utils.device_utils import get_safe_dtype
 from torch import Tensor, nn
 
-from welding_path_vla.policies.rtc import TrainedRTCPrefix, rtc_training_time
+from welding_path_vla.policies.rtc import (
+    TrainedRTCPrefix,
+    guided_flow_velocity,
+    rtc_training_time,
+)
 
 
 @dataclass(slots=True)
@@ -824,6 +828,10 @@ class TrajectoryFlowModel(nn.Module):
         noise: Tensor | None = None,
         on_step: Callable[[DenoisingState], None] | None = None,
         rtc_prefix: TrainedRTCPrefix | None = None,
+        rtc_processor: Any | None = None,
+        inference_delay: int | None = None,
+        prev_chunk_left_over: Tensor | None = None,
+        execution_horizon: int | None = None,
     ) -> Tensor:
         """用 Euler 法从高斯噪声积分得到完整动作轨迹。
 
@@ -843,6 +851,10 @@ class TrajectoryFlowModel(nn.Module):
             noise: 可选固定噪声，用于可复现实验。
             on_step: 每一步完成后调用的诊断或干预回调。
             rtc_prefix: TT-RTC 中每轮积分都固定的干净动作前缀。
+            rtc_processor: 可选 IT-RTC 处理器，启用时施加伪逆前缀引导。
+            inference_delay: IT-RTC 估计的推理延迟步数。
+            prev_chunk_left_over: 上一块重锚定后的剩余动作前缀。
+            execution_horizon: IT-RTC 前缀引导窗口步数。
 
         Returns:
             ``[B, chunk_size, max_action_dim]`` 动作轨迹。
@@ -865,30 +877,52 @@ class TrajectoryFlowModel(nn.Module):
         cache = self.cache_context(context)
         # 时间从 1 反向走到 0，每步步长为 -1/num_steps
         step_size = -1.0 / self.config.num_steps
+        rtc_config = getattr(rtc_processor, "rtc_config", None)
         actions = noise if rtc_prefix is None else rtc_prefix.freeze(noise)
         for step in range(self.config.num_steps):
             # 当前积分时刻：1.0, 1-1/N, ..., 1/N（最后一次更新后到达 0）
+            time_value = 1.0 + step * step_size
             time = torch.full(
                 (batch_size,),
-                1.0 + step * step_size,
+                time_value,
                 dtype=torch.float32,
                 device=state.device,
             )
             if rtc_prefix is not None:
                 time = rtc_prefix.time(time)
-            if cache is None:
-                # 禁用 KV cache 时仍需让每个去噪步骤读取完整上下文。
-                velocity = self.predict_velocity(
-                    context,
-                    self.encode_action_tokens(actions, time),
+
+            def base_velocity(current_actions: Tensor, current_time: Tensor = time) -> Tensor:
+                if cache is None:
+                    # 禁用 KV cache 时仍需让每个去噪步骤读取完整上下文。
+                    return self.predict_velocity(
+                        context,
+                        self.encode_action_tokens(current_actions, current_time),
+                    )
+                if context.action_condition is None:
+                    return self.denoise_step(
+                        context.padding_mask, cache, current_actions, current_time
+                    )
+                return self.denoise_step(
+                    context.padding_mask,
+                    cache,
+                    current_actions,
+                    current_time,
+                    context.action_condition,
+                )
+
+            if rtc_prefix is None and rtc_config is not None and rtc_config.enabled:
+                velocity = guided_flow_velocity(
+                    actions,
+                    time_value,
+                    base_velocity,
+                    rtc_config,
+                    prev_chunk_left_over,
+                    inference_delay,
+                    execution_horizon,
+                    rtc_processor=rtc_processor,
                 )
             else:
-                if context.action_condition is None:
-                    velocity = self.denoise_step(context.padding_mask, cache, actions, time)
-                else:
-                    velocity = self.denoise_step(
-                        context.padding_mask, cache, actions, time, context.action_condition
-                    )
+                velocity = base_velocity(actions)
             # 显式 Euler 更新：沿速度场方向走一步
             actions = actions + step_size * velocity
             if rtc_prefix is not None:

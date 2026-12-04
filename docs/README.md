@@ -26,7 +26,7 @@
 | 仿真任务 | [工件与焊缝任务](simulation/workpieces.md) | L 型、管底、管口、曲线平板和三面角工件 |
 | 场景布局 | [真实照片对齐布局](simulation/photo-layout.md) | 桌面、机器人、相机和坐标近似 |
 | 仿真部署 | [闭环 Rollout](simulation-deployment.md) | checkpoint、动作处理、安全门、终止、输出与排错 |
-| Elfin 策略控制 | [ServoP 部署](elfin-policy-deployment.md) | LeRobot 动作块、独立伺服循环、华沿虚拟控制器和 RTC 接口 |
+| Elfin 策略控制 | [ServoP 本地与远程部署](elfin-policy-deployment.md) | `test_elfin_control`、`lerobot-rollout` 本地/RTC 部署与 GPU 服务端远程分离部署 |
 | ACT | [ACT 基线](act-pipeline.md) | 数据契约、训练、离线评估和仿真部署 |
 | SmolVLA | [SmolVLA 基线](smolvla-pipeline.md) | 官方模型接入、恢复训练和多任务部署 |
 | π0 / π0.5 | [π0 系列](pi-pipeline.md) | LoRA、A100 配置、训练和部署 |

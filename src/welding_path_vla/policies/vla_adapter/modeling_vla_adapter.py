@@ -20,7 +20,12 @@ from lerobot.utils.constants import (
 )
 from torch import Tensor, nn
 
-from welding_path_vla.policies.rtc import TrainedRTCPrefix, rtc_training_time
+from welding_path_vla.policies.rtc import (
+    TrainedRTCPrefix,
+    guided_flow_velocity,
+    init_guided_rtc_processor,
+    rtc_training_time,
+)
 from welding_path_vla.policies.traj_vla_qwen.prismatic import (
     PrismaticProjector,
     PrismaticVisionEncoder,
@@ -447,15 +452,17 @@ class VLAAdapterModel(nn.Module):
                 time = rtc_prefix.time(time)
                 velocity = self.predict_velocity(context, actions, time)
             elif rtc_enabled and rtc_processor is not None:
-                velocity = rtc_processor.denoise_step(
-                    x_t=actions,
-                    prev_chunk_left_over=prev_chunk_left_over,
-                    inference_delay=inference_delay,
-                    time=time_value,
-                    original_denoise_step_partial=lambda current_x, current_time=time: (
-                        self.predict_velocity(context, current_x, current_time)
+                velocity = guided_flow_velocity(
+                    actions,
+                    time_value,
+                    lambda current_x, current_time=time: self.predict_velocity(
+                        context, current_x, current_time
                     ),
-                    execution_horizon=execution_horizon,
+                    rtc_processor.rtc_config,
+                    prev_chunk_left_over,
+                    inference_delay,
+                    execution_horizon,
+                    rtc_processor=rtc_processor,
                 )
             else:
                 velocity = self.predict_velocity(context, actions, time)
@@ -493,12 +500,9 @@ class VLAAdapterPolicy(PreTrainedPolicy):
         Raises:
             ValueError: L1 回归动作头启用了 RTC。
         """
-        self.rtc_processor = None
-        if self.config.rtc_config is None:
-            return
-        if self.config.action_head != "flow_matching":
+        if self.config.rtc_config is not None and self.config.action_head != "flow_matching":
             raise ValueError("VLA-Adapter 仅 flow_matching 动作头支持 RTC 推理")
-        self.rtc_processor = RTCProcessor(self.config.rtc_config)
+        init_guided_rtc_processor(self)
 
     @classmethod
     def from_pretrained(

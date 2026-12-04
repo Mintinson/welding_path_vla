@@ -14,7 +14,11 @@ from welding_path_vla.core.geometry import (
     absolute_ee_actions_from_relative,
     relative_ee_actions_from_absolute,
 )
-from welding_path_vla.core.rtc import validate_trained_rtc, validate_trained_rtc_prefix
+from welding_path_vla.core.rtc import (
+    rtc_prefix_weights,
+    validate_trained_rtc,
+    validate_trained_rtc_prefix,
+)
 from welding_path_vla.dataset.task_parameters import (
     DIRECTION_CODES,
     TASK_DIRECTION,
@@ -37,7 +41,9 @@ class SLARuntime:
     rng: Any
     action_queue: deque = field(default_factory=deque)
     sample_actions: Any = field(default=None, init=False)
+    guided_sample_actions: Any = field(default=None, init=False)
     trained_rtc: bool = field(default=False, init=False)
+    guided_rtc_config: Any | None = field(default=None, init=False)
     # 整次部署加载耗时（秒），与 LeRobotRuntime 保持一致。
     model_load_s: float = field(default=0.0, init=False)
 
@@ -96,7 +102,7 @@ class SLARuntime:
             "inference_dtype": None,
             "chunk_size": int(policy["action_horizon"]),
             "n_action_steps": int(self.action_steps),
-            "rtc_supported": False,
+            "rtc_supported": True,
             "rtc_training_max_delay": self.rtc_training_max_delay,
             "image_max_side": 224,
             "camera_names": ["global", "wrist"],
@@ -110,17 +116,24 @@ class SLARuntime:
         return self.assets["policy"].get("parameters", {}).get("rtc_training_max_delay", 0)
 
     def configure_rtc(self, rtc_config: Any | None) -> None:
-        """配置远端服务的硬前缀模式并验证 checkpoint 能力。"""
+        """配置 SLA 的 IT-RTC（引导）或 TT-RTC（硬前缀）推理模式。"""
         enabled = rtc_config is not None and rtc_config.enabled
-        if enabled:
-            if getattr(rtc_config, "mode", "guided") != "trained":
-                raise ValueError("SLA supports only trained RTC")
+        self.trained_rtc = False
+        self.guided_rtc_config = None
+        if not enabled:
+            return
+        mode = getattr(rtc_config, "mode", "guided")
+        if mode == "trained":
             validate_trained_rtc(
                 rtc_config.execution_horizon,
                 self.assets["policy"]["action_horizon"],
                 self.rtc_training_max_delay,
             )
-        self.trained_rtc = enabled
+            self.trained_rtc = True
+        elif mode == "guided":
+            self.guided_rtc_config = rtc_config
+        else:
+            raise ValueError(f"Unsupported SLA RTC mode: {mode}")
 
     def predict_normalized(
         self,
@@ -128,16 +141,28 @@ class SLARuntime:
         *,
         action_prefix: np.ndarray | None = None,
         action_prefix_mask: np.ndarray | None = None,
+        guided_prefix: np.ndarray | None = None,
+        guided_weights: np.ndarray | None = None,
+        max_guidance_weight: float | None = None,
     ) -> np.ndarray:
         """预测 [B, H, 9] 真实动作维度，供部署和离线评估共同使用。"""
         import jax
 
         from welding_path_vla.policies.sla.core.shared.nnx_utils import module_jit
 
-        if self.sample_actions is None:
-            self.sample_actions = module_jit(
-                self.model.sample_actions, static_argnames=("num_steps",)
-            )
+        use_guided = guided_prefix is not None and guided_weights is not None
+        if use_guided:
+            if self.guided_sample_actions is None:
+                self.guided_sample_actions = module_jit(
+                    self.model.sample_actions, static_argnames=("num_steps",)
+                )
+            sampler = self.guided_sample_actions
+        else:
+            if self.sample_actions is None:
+                self.sample_actions = module_jit(
+                    self.model.sample_actions, static_argnames=("num_steps",)
+                )
+            sampler = self.sample_actions
 
         observation, _, _ = prepare_batch(
             batch,
@@ -148,13 +173,22 @@ class SLARuntime:
         self.rng, key = jax.random.split(self.rng)
         with jax.default_device(self.device):
             observation = jax.device_put(observation, self.device)
-            prefix = {}
+            extra: dict[str, Any] = {}
             if action_prefix is not None:
-                prefix = {
+                extra = {
                     "action_prefix": jax.device_put(action_prefix, self.device),
                     "action_prefix_mask": jax.device_put(action_prefix_mask, self.device),
                 }
-            actions = self.sample_actions(key, observation, num_steps=self.inference_steps, **prefix)
+            elif use_guided:
+                extra = {
+                    "guided_prefix": jax.device_put(guided_prefix, self.device),
+                    "guided_weights": jax.device_put(guided_weights, self.device),
+                    "max_guidance_weight": jax.device_put(
+                        np.float32(10.0 if max_guidance_weight is None else max_guidance_weight),
+                        self.device,
+                    ),
+                }
+            actions = sampler(key, observation, num_steps=self.inference_steps, **extra)
         return np.asarray(actions)[..., :9]
 
     def observation_sample(self, observation: Observation) -> dict[str, Any]:
@@ -189,6 +223,22 @@ class SLARuntime:
         absolute = absolute_ee_actions_from_relative(relative, state[6:9], state[9:13])
         return absolute.astype(np.float64)
 
+    def reanchor_prefix(
+        self,
+        observation: Observation,
+        prev_abs: Any | None,
+        prev_orig: Any | None,
+        steps: int,
+    ) -> np.ndarray:
+        """将上一块世界系绝对动作重锚定到当前 TCP 并归一化，无绝对动作时复用原空间前缀。"""
+        source = prev_abs if prev_abs is not None else prev_orig
+        previous = np.asarray(source[:steps], dtype=np.float32)
+        if prev_abs is not None:
+            state = np.asarray(observation.state, dtype=np.float32)
+            previous = relative_ee_actions_from_absolute(previous, state[6:9], state[9:13])
+            previous = normalize(previous, self.assets["stats"]["action"])
+        return previous
+
     def predict_rtc_chunk(
         self,
         observation: Observation,
@@ -198,26 +248,41 @@ class SLARuntime:
         execution_horizon: int = 12,
         pad_to_horizon: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """对齐旧块世界系目标，返回远端 RTC 队列消费的完整动作块。"""
-        if not self.trained_rtc:
-            raise ValueError("SLA requires trained RTC mode for prefix inference")
+        """对齐旧块世界系目标，按 TT-RTC 或 IT-RTC 预测完整动作块。"""
+        if not self.trained_rtc and self.guided_rtc_config is None:
+            raise ValueError("SLA RTC is not configured; call configure_rtc first")
         prefix_source = prev_abs if prev_abs is not None else prev_orig
         available = 0 if prefix_source is None else min(len(prefix_source), execution_horizon)
-        validate_trained_rtc_prefix(inference_delay, self.rtc_training_max_delay, available)
-        kwargs = {}
-        if inference_delay:
-            previous = np.asarray(prefix_source[:inference_delay], dtype=np.float32)
-            if prev_abs is not None:
-                state = np.asarray(observation.state, dtype=np.float32)
-                previous = relative_ee_actions_from_absolute(previous, state[6:9], state[9:13])
-                previous = normalize(previous, self.assets["stats"]["action"])
-            # 前缀统一补到完整 H×D，JIT 图与延迟步数解耦。
-            horizon = self.assets["policy"]["action_horizon"]
-            prefix = np.zeros((1, horizon, self.model.action_dim), dtype=np.float32)
-            prefix[0, :inference_delay, : previous.shape[-1]] = previous
+        horizon = self.assets["policy"]["action_horizon"]
+        kwargs: dict[str, Any] = {}
+        if self.trained_rtc:
+            validate_trained_rtc_prefix(inference_delay, self.rtc_training_max_delay, available)
+            if inference_delay:
+                previous = self.reanchor_prefix(observation, prev_abs, prev_orig, inference_delay)
+                # 前缀统一补到完整 H×D，JIT 图与延迟步数解耦。
+                prefix = np.zeros((1, horizon, self.model.action_dim), dtype=np.float32)
+                prefix[0, :inference_delay, : previous.shape[-1]] = previous
+                kwargs = {
+                    "action_prefix": prefix,
+                    "action_prefix_mask": (np.arange(horizon) < inference_delay)[None],
+                }
+        elif available > 0:
+            previous = self.reanchor_prefix(observation, prev_abs, prev_orig, available)
+            prev_dim = min(previous.shape[-1], self.model.action_dim)
+            guided_prefix = np.zeros((1, horizon, self.model.action_dim), dtype=np.float32)
+            guided_prefix[0, :available, :prev_dim] = previous[:, :prev_dim]
+            weights_1d = rtc_prefix_weights(
+                inference_delay,
+                available,
+                horizon,
+                self.guided_rtc_config.prefix_attention_schedule.name,
+            )
+            guided_weights = np.zeros((1, horizon, self.model.action_dim), dtype=np.float32)
+            guided_weights[0, :, :prev_dim] = weights_1d[:, None]
             kwargs = {
-                "action_prefix": prefix,
-                "action_prefix_mask": (np.arange(horizon) < inference_delay)[None],
+                "guided_prefix": guided_prefix,
+                "guided_weights": guided_weights,
+                "max_guidance_weight": float(self.guided_rtc_config.max_guidance_weight),
             }
         normalized = self.predict_normalized(self.observation_sample(observation), **kwargs)[0]
         return normalized, self.decode_absolute_chunk(observation, normalized)

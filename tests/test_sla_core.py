@@ -80,6 +80,44 @@ def test_sla_trained_rtc_masks_loss_and_fixes_prefix(monkeypatch):
     np.testing.assert_array_equal(predicted[0, :, 0], [10, -1, -1])
 
 
+def test_sla_guided_it_rtc_pulls_prefix_via_vjp(monkeypatch):
+    """验证 SLA 的 JAX IT-RTC 通过 VJP 引导将前缀拉向目标动作。"""
+    monkeypatch.setattr(model, "preprocess_observation", lambda rng, obs, **kwargs: obs)
+    tokens = jnp.zeros((1, 3, 4))
+    mask = jnp.ones((1, 3), dtype=bool)
+    attention = jnp.zeros((3,), dtype=bool)
+    stub = SimpleNamespace(
+        action_horizon=3,
+        action_dim=4,
+        rtc_training_max_delay=0,
+        embed_prefix=lambda obs: (tokens, mask, attention),
+        embed_suffix=lambda obs, actions, time: (actions, mask, attention, time),
+        PaliGemma=SimpleNamespace(llm=lambda inputs, **kwargs: (inputs, None)),
+        action_out_proj=lambda hidden: 0.25 * hidden,
+    )
+    rng = jax.random.key(0)
+    obs = SimpleNamespace(state=jnp.zeros((1, 4)))
+    noise = jnp.zeros((1, 3, 4))
+    target = jnp.full((1, 3, 4), 2.0)
+    weights = jnp.array([[[1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]])
+
+    plain = pi0.Pi0.sample_actions(stub, rng, obs, num_steps=4, noise=noise)
+    guided = pi0.Pi0.sample_actions(
+        stub,
+        rng,
+        obs,
+        num_steps=4,
+        noise=noise,
+        guided_prefix=target,
+        guided_weights=weights,
+        max_guidance_weight=5.0,
+    )
+    assert float(jnp.mean(jnp.abs(guided[0, :2, :2] - target[0, :2, :2]))) < float(
+        jnp.mean(jnp.abs(plain[0, :2, :2] - target[0, :2, :2]))
+    )
+    np.testing.assert_allclose(guided[0, :, 2:], plain[0, :, 2:], atol=1e-6)
+
+
 def test_sla_ada_rms_broadcast_preserves_checkpoint_weights():
     """同样的 Dense 参数同时支持整块与逐动作步调制。"""
     layer = gemma.RMSNorm()

@@ -1038,3 +1038,170 @@ def test_elfin_policy_loading_bf16_loads_full_checkpoint_on_cpu_first(monkeypatc
     assert observed_devices == ["cpu"]
     assert cfg.device == "cuda"
     assert policy.weight.dtype == torch.bfloat16
+
+
+def test_resolve_rtc_plan_unifies_yaml_and_cli_overrides():
+    """统一 RTC 解析器应遵循 CLI > YAML deployment.rtc > 默认值，并兼容 --rtc=true。"""
+    from welding_path_vla.core.config import RTCDeploymentConfig
+    from welding_path_vla.policies.rtc import TrainedRTCConfig, resolve_rtc_plan
+
+    yaml_trained = RTCDeploymentConfig(mode="trained", execution_horizon=10, queue_threshold=12)
+    plan_from_yaml = resolve_rtc_plan(yaml_trained)
+    assert plan_from_yaml.mode == "trained"
+    assert isinstance(plan_from_yaml.rtc_config, TrainedRTCConfig)
+    assert plan_from_yaml.rtc_config.execution_horizon == 10
+    assert plan_from_yaml.queue_threshold == 12
+
+    plan_cli_override = resolve_rtc_plan(
+        yaml_trained,
+        mode="guided",
+        execution_horizon=15,
+        queue_threshold=24,
+        prefix_attention_schedule="EXP",
+    )
+    assert plan_cli_override.mode == "guided"
+    assert not isinstance(plan_cli_override.rtc_config, TrainedRTCConfig)
+    assert plan_cli_override.rtc_config is not None
+    assert plan_cli_override.rtc_config.execution_horizon == 15
+    assert plan_cli_override.queue_threshold == 24
+
+    plan_off = resolve_rtc_plan(yaml_trained, mode="off")
+    assert not plan_off.enabled and plan_off.rtc_config is None
+
+    plan_legacy_bool = resolve_rtc_plan(None, rtc=True)
+    assert plan_legacy_bool.mode == "guided" and plan_legacy_bool.enabled
+
+
+def test_legacy_rtc_flag_emits_clear_deprecation_warning(caplog):
+    """使用旧版 --rtc=true 时应输出清晰警告并指明推荐命令。"""
+    import logging
+
+    from welding_path_vla.core.config import RTCDeploymentConfig
+    from welding_path_vla.policies.rtc import resolve_rtc_plan, warn_legacy_rtc_flag
+
+    with caplog.at_level(logging.WARNING, logger="welding_path_vla.policies.rtc"):
+        plan_default = resolve_rtc_plan(None, rtc=True)
+        msg1 = warn_legacy_rtc_flag(plan_default, rtc=True, mode=None, has_yaml_rtc=False)
+        assert msg1 is not None and "deprecated" in msg1 and "--rtc_mode=guided" in msg1
+        assert "--rtc_mode=trained" in msg1
+
+        yaml_trained = RTCDeploymentConfig(mode="trained", execution_horizon=10, queue_threshold=12)
+        plan_yaml = resolve_rtc_plan(yaml_trained, rtc=True)
+        msg2 = warn_legacy_rtc_flag(plan_yaml, rtc=True, mode=None, has_yaml_rtc=True)
+        assert msg2 is not None and "deployment.rtc.mode=trained" in msg2
+
+        plan_explicit = resolve_rtc_plan(None, mode="trained", rtc=True)
+        msg3 = warn_legacy_rtc_flag(plan_explicit, rtc=True, mode="trained", has_yaml_rtc=False)
+        assert msg3 is not None and "--rtc_mode=trained" in msg3
+
+        assert warn_legacy_rtc_flag(plan_explicit, rtc=False, mode="trained") is None
+    assert len(caplog.records) == 3
+
+
+@pytest.mark.parametrize("via_yaml", [True, False])
+def test_checkpoint_cli_supports_trained_rtc_without_guided_processor(
+    monkeypatch, capsys, devices, tmp_path, via_yaml
+):
+    """test_elfin_control 应支持通过 YAML 或 --rtc_mode=trained 跑通 TT-RTC 硬前缀策略。"""
+    import torch
+
+    from welding_path_vla.policies.rtc import TrainedRTCConfig
+
+    monkeypatch.syspath_prepend("scripts")
+    command = import_module("test_elfin_control")
+    factory_module = import_module("welding_path_vla.policies.factory")
+    cps, _ = devices
+
+    configured = []
+    predict_calls = []
+
+    class FakeTrainedRTCRuntime:
+        """模拟无 guided rtc_processor、仅支持 TT-RTC 硬前缀的策略（如 SLA/xVLA/TrajVLA）。"""
+
+        def runtime_info(self):
+            return {
+                "policy_type": "sla",
+                "device": "cpu",
+                "inference_dtype": None,
+                "chunk_size": 30,
+                "n_action_steps": 8,
+                "rtc_supported": False,
+                "rtc_training_max_delay": 6,
+                "image_max_side": 224,
+                "camera_names": ["global", "wrist"],
+                "state_dim": 13,
+                "state_history_offsets_s": None,
+            }
+
+        def reset(self):
+            pass
+
+        def configure_rtc(self, rtc_config):
+            assert isinstance(rtc_config, TrainedRTCConfig)
+            configured.append(rtc_config)
+
+        def predict_rtc_chunk(
+            self,
+            observation,
+            prev_abs=None,
+            prev_orig=None,
+            inference_delay=0,
+            execution_horizon=12,
+            pad_to_horizon=False,
+        ):
+            del observation, prev_orig, pad_to_horizon
+            predict_calls.append(
+                {
+                    "delay": inference_delay,
+                    "horizon": execution_horizon,
+                    "has_prev": prev_abs is not None,
+                }
+            )
+            original = torch.zeros((30, 9), dtype=torch.float32)
+            absolute = torch.tensor([0.3, 0.0, 0.4, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).repeat(30, 1)
+            return original, absolute.to(torch.float64)
+
+    monkeypatch.setattr(
+        factory_module,
+        "get_policy_pipeline",
+        lambda family: SimpleNamespace(load_runtime=lambda *a, **kw: FakeTrainedRTCRuntime()),
+    )
+
+    rtc_yaml = (
+        "deployment:\n"
+        "  rtc:\n"
+        "    mode: trained\n"
+        "    execution_horizon: 10\n"
+        "    queue_threshold: 12\n"
+        if via_yaml
+        else ""
+    )
+    app_yaml = tmp_path / "trained_rtc.yaml"
+    app_yaml.write_text(
+        f"includes: [{Path('configs/base.yaml').resolve()}]\n"
+        f"policy: {{family: sla, checkpoint: fake_sla_ckpt, action_steps: 8}}\n"
+        f"{rtc_yaml}"
+        "task: {direction: reverse}\n",
+        encoding="utf-8",
+    )
+
+    argv = [
+        "test_elfin_control.py",
+        "--record_config=configs/real_record_vm_smoke.yaml",
+        f"--app_config={app_yaml}",
+        "--duration_s=0.12",
+        "--execute=false",
+    ]
+    if not via_yaml:
+        argv.extend(["--rtc_mode=trained", "--execution_horizon=10", "--queue_threshold=12"])
+    monkeypatch.setattr(sys, "argv", argv)
+
+    command.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["rtc"] is True
+    assert report["rtc_mode"] == "trained"
+    assert report["execution_horizon"] == 10
+    assert report["queue_threshold"] == 12
+    assert len(configured) == 1
+    assert len(predict_calls) >= 1
+    assert cps.calls == ["disconnect"]

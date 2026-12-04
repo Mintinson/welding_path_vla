@@ -209,3 +209,64 @@ def test_trained_rtc_preserves_prefix_and_masks_policy_loss(policy_class, monkey
     for step in steps:
         assert step.time[0, 0] == 0
         assert torch.equal(step.actions[0, 0], torch.tensor([1.0, 1.0, 0.0, 0.0]))
+
+
+@pytest.mark.parametrize("policy_class", [TrajectoryVLAPolicy, TrajVLAQwenPolicy])
+def test_guided_it_rtc_pulls_prefix_for_trajectory_and_qwen(policy_class, monkeypatch):
+    """Trajectory-VLA 与 TrajVLA-Qwen 均应复用公共 IT-RTC 引导并拉近前缀。"""
+    from lerobot.configs import RTCAttentionSchedule
+    from lerobot.policies.rtc.configuration_rtc import RTCConfig
+
+    class DifferentiableTinyTrajectory(TrajectoryFlowModel):
+        def __init__(self, config):
+            torch.nn.Module.__init__(self)
+            self.config = config
+            self.vlm_with_expert = SimpleNamespace(expert_hidden_size=4)
+            self.action_in_proj = torch.nn.Linear(4, 4)
+            self.action_out_proj = torch.nn.Linear(4, 4)
+            self.action_time_mlp_in = torch.nn.Linear(8, 4)
+            self.action_time_mlp_out = torch.nn.Linear(4, 4)
+
+        def encode_context(self, *args):
+            return TokenSequence(torch.zeros(1, 1, 4), torch.ones(1, 1), torch.zeros(1, 1))
+
+        def cache_context(self, context):
+            return None
+
+        def predict_velocity_output(self, context, action_tokens):
+            return VelocityPrediction(self.action_out_proj(action_tokens.embeddings))
+
+    config = policy_class.config_class(
+        device="cpu",
+        chunk_size=4,
+        n_action_steps=2,
+        max_action_dim=4,
+        num_steps=4,
+        input_features={"observation.images.global": PolicyFeature(FeatureType.VISUAL, (3, 4, 4))},
+        output_features={"action": PolicyFeature(FeatureType.ACTION, (2,))},
+    )
+    monkeypatch.setattr(policy_class, "flow_model_class", DifferentiableTinyTrajectory)
+    monkeypatch.setattr(
+        policy_class, "model_inputs", lambda self, batch: ([], [], None, None, torch.zeros(1, 4))
+    )
+    policy = policy_class(config).eval()
+    noise = torch.zeros(1, 4, 4)
+    target_prefix = torch.full((3, 2), 2.5)
+
+    plain = policy.predict_action_chunk({}, noise=noise)
+    policy.config.rtc_config = RTCConfig(
+        enabled=True,
+        execution_horizon=3,
+        max_guidance_weight=5.0,
+        prefix_attention_schedule=RTCAttentionSchedule.EXP,
+    )
+    policy.init_rtc_processor()
+    assert policy.rtc_processor is not None
+    guided = policy.predict_action_chunk(
+        {}, noise=noise, inference_delay=2, prev_chunk_left_over=target_prefix
+    )
+    assert guided.shape == plain.shape == (1, 4, 2)
+    assert torch.isfinite(guided).all()
+    assert (guided[0, :2] - target_prefix[:2]).abs().mean() < (
+        plain[0, :2] - target_prefix[:2]
+    ).abs().mean()

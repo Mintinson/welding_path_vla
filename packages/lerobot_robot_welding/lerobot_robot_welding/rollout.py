@@ -31,7 +31,10 @@ from welding_path_vla.policies.action_processors import (
 )
 from welding_path_vla.policies.base import Observation
 from welding_path_vla.policies.remote import RemoteLeRobotRuntime
-from welding_path_vla.policies.rtc import make_rtc_config, validate_trained_rtc
+from welding_path_vla.policies.rtc import (
+    resolve_rtc_plan,
+    validate_trained_rtc,
+)
 from welding_path_vla.policies.runtime import LeRobotRuntime, apply_inference_overrides
 from welding_path_vla.policies.smolvla import configuration_smolvla_rtc  # noqa: F401
 from welding_path_vla.policies.spec import POLICY_SPECS, LeRobotPolicySpec
@@ -556,17 +559,12 @@ def build_elfin_rollout_context(config, shutdown_event):
     inference = config.inference
     rtc_settings = deployment.rtc
     if rtc_settings is not None:
-        inference = SyncInferenceConfig()
-        if rtc_settings.mode != "off":
-            inference = RTCInferenceConfig(
-                rtc=make_rtc_config(
-                    rtc_settings.mode,
-                    rtc_settings.execution_horizon,
-                    rtc_settings.max_guidance_weight,
-                    rtc_settings.prefix_attention_schedule,
-                ),
-                queue_threshold=rtc_settings.queue_threshold,
-            )
+        rtc_plan = resolve_rtc_plan(rtc_settings)
+        inference = (
+            RTCInferenceConfig(rtc=rtc_plan.rtc_config, queue_threshold=rtc_plan.queue_threshold)
+            if rtc_plan.enabled and rtc_plan.rtc_config is not None
+            else SyncInferenceConfig()
+        )
     trained_rtc = isinstance(inference, RTCInferenceConfig) and getattr(
         inference.rtc, "mode", "guided"
     ) == "trained"

@@ -5,8 +5,78 @@ from lerobot.policies.xvla.modeling_xvla import XVLAPolicy
 from lerobot.policies.xvla.soft_transformer import timestep_embedding
 from lerobot.utils.constants import ACTION
 
-from welding_path_vla.policies.rtc import TrainedRTCPrefix, rtc_training_time
+from welding_path_vla.policies.rtc import (
+    TrainedRTCPrefix,
+    guided_flow_velocity,
+    init_guided_rtc_processor,
+    rtc_training_time,
+)
 from welding_path_vla.policies.xvla.configuration_xvla_rtc import XVLARTCConfig
+
+
+@torch.no_grad()
+def predict_xvla_guided_chunk(
+    policy: XVLAPolicy,
+    batch,
+    noise=None,
+    *,
+    rtc_config,
+    prev_chunk_left_over=None,
+    inference_delay: int = 0,
+    execution_horizon: int | None = None,
+    rtc_processor=None,
+):
+    """为原生 ``XVLAPolicy`` 与 ``XVLARTCPolicy`` 统一执行 IT-RTC 引导去噪。
+
+    xVLA 动作头直接预测干净动作 ``x0_hat``，与直线 Flow Matching 速度场等价关系为
+    ``v_t = (x_t - x0_hat) / t``；借此复用公共 :func:`guided_flow_velocity`。
+    """
+    policy.eval()
+    inputs = policy._build_model_inputs(batch)
+    dtype = policy.model._get_target_dtype()
+    domain_id = inputs["domain_id"]
+    proprio = inputs["proprio"].to(dtype)
+    encoded = policy.model.forward_vlm(
+        inputs["input_ids"], inputs["image_input"].to(dtype), inputs["image_mask"]
+    )
+    batch_size = proprio.shape[0]
+    if noise is None:
+        actions = torch.randn(
+            (batch_size, policy.config.chunk_size, policy.model.dim_action),
+            device=proprio.device,
+            dtype=proprio.dtype,
+        )
+    else:
+        actions = noise.to(device=proprio.device, dtype=proprio.dtype)
+    steps = max(1, int(policy.config.num_denoising_steps))
+    step_size = -1.0 / steps
+    for step in range(steps, 0, -1):
+        time_value = step / steps
+        time_batch = actions.new_full((batch_size,), time_value)
+
+        def velocity_fn(current, current_time=time_batch, scalar=time_value):
+            proprio_m, noisy_m = policy.model.action_space.preprocess(proprio, current)
+            clean = policy.model.transformer(
+                domain_id=domain_id,
+                action_with_noise=noisy_m,
+                proprio=proprio_m,
+                t=current_time,
+                **encoded,
+            )
+            return (current - clean) / scalar
+
+        velocity = guided_flow_velocity(
+            actions,
+            time_value,
+            velocity_fn,
+            rtc_config,
+            prev_chunk_left_over,
+            inference_delay,
+            execution_horizon,
+            rtc_processor=rtc_processor,
+        )
+        actions = actions + step_size * velocity
+    return policy.model.action_space.postprocess(actions).float()
 
 
 def predict_clean_actions(
@@ -56,10 +126,19 @@ def masked_action_losses(action_space, predicted, target, valid):
 
 
 class XVLARTCPolicy(XVLAPolicy):
-    """将 xVLA 的干净动作预测接入训练期与推理期硬前缀。"""
+    """将 xVLA 的干净动作预测接入训练期硬前缀（TT-RTC）与推理期引导（IT-RTC）。"""
 
     config_class = XVLARTCConfig
     name = "xvla_rtc"
+
+    def __init__(self, config: XVLARTCConfig, **kwargs):
+        super().__init__(config, **kwargs)
+        self.rtc_processor = None
+        self.init_rtc_processor()
+
+    def init_rtc_processor(self) -> None:
+        """按策略配置初始化或清空标准 IT-RTC 处理器。"""
+        init_guided_rtc_processor(self)
 
     def rtc_context(self, batch):
         """按原生精度编码观测，并保留后续动作空间预处理的输入。"""
@@ -115,10 +194,27 @@ class XVLARTCPolicy(XVLAPolicy):
 
     @torch.no_grad()
     def predict_action_chunk(
-        self, batch, noise=None, *, rtc_prefix: TrainedRTCPrefix | None = None
+        self,
+        batch,
+        noise=None,
+        *,
+        rtc_prefix: TrainedRTCPrefix | None = None,
+        **kwargs,
     ):
-        """在每次原生插值和预测后固定已承诺的动作。"""
+        """支持 TT-RTC 硬前缀、IT-RTC 引导去噪以及原生同步预测。"""
         if rtc_prefix is None:
+            processor = getattr(self, "rtc_processor", None)
+            if processor is not None and processor.rtc_config.enabled:
+                return predict_xvla_guided_chunk(
+                    self,
+                    batch,
+                    noise=noise,
+                    rtc_config=processor.rtc_config,
+                    prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
+                    inference_delay=int(kwargs.get("inference_delay") or 0),
+                    execution_horizon=kwargs.get("execution_horizon"),
+                    rtc_processor=processor,
+                )
             return super().predict_action_chunk(batch, noise=noise)
         self.eval()
         domain_id, proprio, encoded = self.rtc_context(batch)
