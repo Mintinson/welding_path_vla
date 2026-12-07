@@ -180,7 +180,9 @@ class PolicyInferenceServer:
         mode = str(rtc_header.get("mode", "guided"))
         info = self.runtime.runtime_info()
         supported = (
-            info.get("rtc_training_max_delay", 0) if mode == "trained" else info.get("rtc_supported")
+            info.get("rtc_training_max_delay", 0)
+            if mode == "trained"
+            else info.get("rtc_supported")
         )
         if not callable(configure_rtc) or not supported:
             policy_type = info.get("policy_type", "unknown")
@@ -199,6 +201,7 @@ class PolicyInferenceServer:
 
     def handle_predict(self, payload: bytes) -> bytes:
         """解包远端观测请求并执行同步或 RTC 动作块推理（同步路径零 PyTorch 依赖）。"""
+        request_started = perf_counter()
         header, blobs = unpack_binary_message(payload)
         camera_names: list[str] = header["camera_names"]
         images = {
@@ -233,9 +236,12 @@ class PolicyInferenceServer:
                 prev_orig = torch.from_numpy(
                     bytes_to_array(blobs[blob_cursor], rtc_header["prev_orig_shape"], np.float32)
                 )
+        server_decode_ms = (perf_counter() - request_started) * 1000.0
 
-        started = perf_counter()
+        lock_started = perf_counter()
         with self.inference_lock:
+            infer_started = perf_counter()
+            server_lock_wait_ms = (infer_started - lock_started) * 1000.0
             if history_entries:
                 replay = getattr(self.runtime, "replay_state_history", None)
                 if callable(replay):
@@ -255,19 +261,27 @@ class PolicyInferenceServer:
                     execution_horizon=int(rtc_header["execution_horizon"]),
                     pad_to_horizon=bool(rtc_header.get("pad_to_horizon", False)),
                 )
+                infer_finished = perf_counter()
                 orig_shape, orig_bytes = tensor_to_bytes(original, np.float32)
                 abs_shape, abs_bytes = tensor_to_bytes(absolute, np.float64)
                 response_blobs = [orig_bytes, abs_bytes]
             else:
                 absolute = self.runtime.predict_absolute_chunk(observation)
+                infer_finished = perf_counter()
                 orig_shape = None
                 abs_shape, abs_bytes = tensor_to_bytes(absolute, np.float64)
                 response_blobs = [abs_bytes]
-        server_infer_ms = (perf_counter() - started) * 1000.0
+        server_infer_ms = (infer_finished - infer_started) * 1000.0
+        server_pack_ms = (perf_counter() - infer_finished) * 1000.0
+        server_total_ms = (perf_counter() - request_started) * 1000.0
         response_header = {
             "original_shape": orig_shape,
             "absolute_shape": abs_shape,
-            "server_infer_ms": round(server_infer_ms, 2),
+            "server_decode_ms": round(server_decode_ms, 3),
+            "server_lock_wait_ms": round(server_lock_wait_ms, 3),
+            "server_infer_ms": round(server_infer_ms, 3),
+            "server_pack_ms": round(server_pack_ms, 3),
+            "server_total_ms": round(server_total_ms, 3),
         }
         return pack_binary_message(response_header, response_blobs)
 
@@ -386,6 +400,8 @@ class RemoteLeRobotRuntime:
     last_server_ms: float = field(default=0.0, init=False)
     last_rtt_ms: float = field(default=0.0, init=False)
     last_payload_bytes: int = field(default=0, init=False)
+    # 最近一次远端推理的细粒度分阶段耗时（毫秒）与收发载荷字节数。
+    last_timing: dict[str, float] = field(default_factory=dict, init=False)
     # 持久 HTTP/1.1 连接与线程锁。
     parsed_host: str = field(default="", init=False)
     parsed_port: int = field(default=80, init=False)
@@ -563,17 +579,68 @@ class RemoteLeRobotRuntime:
         self.pending_state_history = []
         return pack_binary_message(header, blobs)
 
+    def record_remote_timing(
+        self,
+        *,
+        client_encode_ms: float,
+        http_rtt_ms: float,
+        client_decode_ms: float,
+        request_bytes: int,
+        response_bytes: int,
+        header: dict[str, Any],
+    ) -> None:
+        """汇总单次远端推理的客户端编码、网络传输、服务端处理与解包耗时。"""
+        server_infer_ms = float(header.get("server_infer_ms", 0.0))
+        server_decode_ms = float(header.get("server_decode_ms", 0.0))
+        server_lock_wait_ms = float(header.get("server_lock_wait_ms", 0.0))
+        server_pack_ms = float(header.get("server_pack_ms", 0.0))
+        server_total_ms = float(
+            header.get(
+                "server_total_ms",
+                server_decode_ms + server_lock_wait_ms + server_infer_ms + server_pack_ms,
+            )
+        )
+        network_ms = max(0.0, http_rtt_ms - server_total_ms)
+        total_e2e_ms = client_encode_ms + http_rtt_ms + client_decode_ms
+        self.last_server_ms = server_infer_ms
+        self.last_rtt_ms = http_rtt_ms
+        self.last_payload_bytes = request_bytes
+        self.last_timing = {
+            "client_encode_ms": client_encode_ms,
+            "network_ms": network_ms,
+            "http_rtt_ms": http_rtt_ms,
+            "server_decode_ms": server_decode_ms,
+            "server_lock_wait_ms": server_lock_wait_ms,
+            "server_infer_ms": server_infer_ms,
+            "server_pack_ms": server_pack_ms,
+            "server_total_ms": server_total_ms,
+            "client_decode_ms": client_decode_ms,
+            "total_e2e_ms": total_e2e_ms,
+            "request_bytes": float(request_bytes),
+            "response_bytes": float(response_bytes),
+        }
+
     def predict_absolute_chunk(self, observation: Observation) -> np.ndarray:
         """同步请求远端推理，返回前 ``n_action_steps`` 个世界系 9D 目标。"""
         self.prediction_count += 1
+        encode_started = perf_counter()
         payload = self.build_predict_payload(observation)
-        self.last_payload_bytes = len(payload)
-        started = perf_counter()
+        client_encode_ms = (perf_counter() - encode_started) * 1000.0
+        http_started = perf_counter()
         raw_response = self.send_http("POST", "/predict", payload)
-        self.last_rtt_ms = (perf_counter() - started) * 1000.0
+        http_rtt_ms = (perf_counter() - http_started) * 1000.0
+        decode_started = perf_counter()
         header, blobs = unpack_binary_message(raw_response)
-        self.last_server_ms = float(header.get("server_infer_ms", 0.0))
         absolute = bytes_to_array(blobs[0], header["absolute_shape"], np.float64)
+        client_decode_ms = (perf_counter() - decode_started) * 1000.0
+        self.record_remote_timing(
+            client_encode_ms=client_encode_ms,
+            http_rtt_ms=http_rtt_ms,
+            client_decode_ms=client_decode_ms,
+            request_bytes=len(payload),
+            response_bytes=len(raw_response),
+            header=header,
+        )
         return absolute[: self.n_action_steps]
 
     def select_action(self, observation: Observation) -> np.ndarray:
@@ -625,17 +692,27 @@ class RemoteLeRobotRuntime:
             "prev_abs_shape": prev_abs_shape,
             "prev_orig_shape": prev_orig_shape,
         }
+        encode_started = perf_counter()
         payload = self.build_predict_payload(
             observation, rtc_header=rtc_header, extra_blobs=extra_blobs
         )
-        self.last_payload_bytes = len(payload)
-        started = perf_counter()
+        client_encode_ms = (perf_counter() - encode_started) * 1000.0
+        http_started = perf_counter()
         raw_response = self.send_http("POST", "/predict", payload)
-        self.last_rtt_ms = (perf_counter() - started) * 1000.0
+        http_rtt_ms = (perf_counter() - http_started) * 1000.0
+        decode_started = perf_counter()
         header, blobs = unpack_binary_message(raw_response)
-        self.last_server_ms = float(header.get("server_infer_ms", 0.0))
         original = torch.from_numpy(bytes_to_array(blobs[0], header["original_shape"], np.float32))
         absolute = torch.from_numpy(bytes_to_array(blobs[1], header["absolute_shape"], np.float64))
+        client_decode_ms = (perf_counter() - decode_started) * 1000.0
+        self.record_remote_timing(
+            client_encode_ms=client_encode_ms,
+            http_rtt_ms=http_rtt_ms,
+            client_decode_ms=client_decode_ms,
+            request_bytes=len(payload),
+            response_bytes=len(raw_response),
+            header=header,
+        )
         return original, absolute
 
 
