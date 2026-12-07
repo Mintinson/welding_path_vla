@@ -361,6 +361,7 @@ def guided_flow_velocity(
     if rtc_processor is not None and rtc_processor.is_debug_enabled():
         rtc_processor.track(
             time=time_scalar,
+            v_t=velocity.detach(),
             x1_t=clean_estimate.detach(),
             correction=correction.detach(),
             err=error.detach(),
