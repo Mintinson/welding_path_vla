@@ -51,6 +51,19 @@ cps-client = { path = "packages/cps_client", editable = true }
 lerobot-robot-welding = { path = "packages/lerobot_robot_welding", editable = true }
 basedpyright = ">=1.31,<2"
 deepdiff = ">=7.0.1,<9"
+# SLA 原生 JAX 推理与评测依赖，复用 PyTorch 2.11 的 CUDA 13 运行库。
+jax = { version = ">=0.12.1,<0.13", extras = ["cuda13"] }
+flax = ">=0.12.12,<0.13"
+orbax-checkpoint = ">=0.12.8,<0.13"
+optax = ">=0.2.9,<0.3"
+chex = ">=0.1.92,<0.2"
+jaxtyping = ">=0.3.11,<0.4"
+sentencepiece = ">=0.2.3,<0.3"
+augmax = ">=0.4.1,<0.5"
+etils = ">=1.12,<2"
+treescope = ">=0.1.11,<0.2"
+beartype = ">=0.23.1,<0.24"
+ml-collections = ">=1.1.0,<2"
 
 [tool.pixi.tasks]
 format = "ruff format ."

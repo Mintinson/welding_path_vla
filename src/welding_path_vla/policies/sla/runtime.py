@@ -25,7 +25,38 @@ from welding_path_vla.dataset.task_parameters import (
     TASK_PARAMETERS,
 )
 from welding_path_vla.policies.base import Observation
-from welding_path_vla.policies.sla.data import make_tokenizer, normalize, prepare_batch, unnormalize
+from welding_path_vla.policies.sla.data import (
+    make_tokenizer,
+    normalize,
+    prepare_batch,
+    resolve_tokenizer,
+    unnormalize,
+)
+
+
+def select_jax_device(device: str) -> Any:
+    """按 ``cuda[:idx]`` / ``gpu[:idx]`` / ``cpu`` 规格选择单个 JAX 设备。"""
+    import jax
+
+    backend = "gpu" if device.startswith(("cuda", "gpu")) else "cpu"
+    index = int(device.split(":")[-1]) if ":" in device else 0
+    return jax.devices(backend)[index]
+
+
+def move_model_to_device(model: Any, selected: Any) -> Any:
+    """将 NNX 模型参数一次性迁移到目标 JAX 设备并等待就绪，避免测速混入首次拷贝。"""
+    import jax
+    from flax import nnx
+
+    if not isinstance(model, nnx.Module):
+        model.eval()
+        return model
+    graphdef, state = nnx.split(model)
+    state = jax.device_put(state, selected)
+    jax.block_until_ready(state)
+    moved = nnx.merge(graphdef, state)
+    moved.eval()
+    return moved
 
 
 @dataclass
@@ -39,6 +70,7 @@ class SLARuntime:
     action_steps: int
     inference_steps: int
     rng: Any
+    inference_dtype: str | None = None
     action_queue: deque = field(default_factory=deque)
     sample_actions: Any = field(default=None, init=False)
     guided_sample_actions: Any = field(default=None, init=False)
@@ -54,6 +86,7 @@ class SLARuntime:
         device: str = "cuda",
         action_steps: int | None = None,
         inference_steps: int | None = None,
+        inference_dtype: str | None = None,
     ) -> SLARuntime:
         """加载完整 SLA checkpoint，并应用部署专用覆盖。
 
@@ -62,6 +95,7 @@ class SLARuntime:
             device: cuda/gpu 或 cpu 设备选择。
             action_steps: 每个预测块实际执行的步数。
             inference_steps: Flow Matching 去噪步数。
+            inference_dtype: 可选推理精度覆盖（如 ``bfloat16`` 或 ``float32``）。
 
         Returns:
             持有模型和训练预处理资产的运行时。
@@ -72,12 +106,17 @@ class SLARuntime:
         configure_jax()
         import jax
 
-        from welding_path_vla.policies.sla.checkpoint import load_model
+        from welding_path_vla.policies.sla.checkpoint import load_model, resolve_jax_dtype
 
-        backend = "gpu" if device.startswith(("cuda", "gpu")) else "cpu"
-        selected = jax.devices(backend)[int(device.split(":")[-1]) if ":" in device else 0]
+        dtype_name, _ = resolve_jax_dtype(inference_dtype)
+        selected = select_jax_device(device)
         with jax.default_device(selected):
-            model, assets = load_model(path)
+            model, assets = (
+                load_model(path)
+                if dtype_name is None
+                else load_model(path, inference_dtype=dtype_name)
+            )
+            model = move_model_to_device(model, selected)
         config = assets["policy"]
         steps = config["action_steps"] if action_steps is None else action_steps
         count = (
@@ -88,8 +127,93 @@ class SLARuntime:
         if not 1 <= steps <= config["action_horizon"] or count < 1:
             raise ValueError("Invalid action_steps or num_inference_steps")
         tokenizer = make_tokenizer(assets["tokenizer_path"])
-        model.eval()
-        runtime = cls(model, assets, tokenizer, selected, steps, count, jax.random.key(0))
+        runtime = cls(
+            model,
+            assets,
+            tokenizer,
+            selected,
+            steps,
+            count,
+            jax.random.key(0),
+            inference_dtype=dtype_name,
+        )
+        runtime.model_load_s = perf_counter() - load_started
+        return runtime
+
+    @classmethod
+    def from_untrained(
+        cls,
+        policy: dict[str, Any],
+        *,
+        device: str = "cuda",
+        checkpoint: str | Path | None = None,
+        action_steps: int | None = None,
+        inference_steps: int | None = None,
+        inference_dtype: str | None = "bfloat16",
+        seed: int = 0,
+    ) -> SLARuntime:
+        """构造免微调 checkpoint 的 SLA 测速运行时，支持随机权重或上游 ``SLA_base`` 裸权重。
+
+        Args:
+            policy: 项目策略配置字典（含 ``action_horizon``、``action_steps`` 与 ``parameters``）。
+            device: 目标设备（如 ``cuda:0`` 或 ``cpu``）。
+            checkpoint: 可选上游裸权重目录（如 ``checkpoints/SLA_base``）；留空时生成随机权重。
+            action_steps: 每个预测块实际执行的步数。
+            inference_steps: Flow Matching 去噪步数。
+            inference_dtype: 权重与计算精度，默认 ``bfloat16`` 以适配 16GB 显存主机。
+            seed: 随机权重初始化种子。
+
+        Returns:
+            可直接用于端到端延迟与显存测量的运行时。
+        """
+        from welding_path_vla.policies.sla.training import configure_jax
+
+        load_started = perf_counter()
+        configure_jax()
+        import jax
+
+        from welding_path_vla.policies.sla.checkpoint import (
+            create_random_model,
+            default_synthetic_stats,
+            load_pretrained_model,
+            resolve_jax_dtype,
+        )
+
+        dtype_name, _ = resolve_jax_dtype(inference_dtype or "bfloat16")
+        selected = select_jax_device(device)
+        with jax.default_device(selected):
+            if checkpoint is not None:
+                model = load_pretrained_model(
+                    checkpoint, policy, inference_dtype=dtype_name, seed=seed
+                )
+            else:
+                model = create_random_model(policy, inference_dtype=dtype_name, seed=seed)
+            model = move_model_to_device(model, selected)
+        steps = policy["action_steps"] if action_steps is None else action_steps
+        count = (
+            policy.get("parameters", {}).get("num_inference_steps", 10)
+            if inference_steps is None
+            else inference_steps
+        )
+        if not 1 <= steps <= policy["action_horizon"] or count < 1:
+            raise ValueError("Invalid action_steps or num_inference_steps")
+        tokenizer_path = policy.get("parameters", {}).get("tokenizer_path")
+        tokenizer = resolve_tokenizer(tokenizer_path)
+        assets = {
+            "policy": policy,
+            "stats": default_synthetic_stats(),
+            "tokenizer_path": str(tokenizer_path) if tokenizer_path else None,
+        }
+        runtime = cls(
+            model,
+            assets,
+            tokenizer,
+            selected,
+            steps,
+            count,
+            jax.random.key(seed),
+            inference_dtype=dtype_name,
+        )
         runtime.model_load_s = perf_counter() - load_started
         return runtime
 
@@ -99,7 +223,7 @@ class SLARuntime:
         return {
             "policy_type": "sla",
             "device": str(self.device),
-            "inference_dtype": None,
+            "inference_dtype": self.inference_dtype,
             "chunk_size": int(policy["action_horizon"]),
             "n_action_steps": int(self.action_steps),
             "rtc_supported": True,

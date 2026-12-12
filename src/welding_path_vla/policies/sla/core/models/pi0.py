@@ -329,7 +329,7 @@ class Pi0(_model.BaseModel):
                     velocity = predict_velocity(current_x)
                     return current_x - time * velocity, velocity
 
-                (clean_estimate, v_t), vjp_fn = jax.vjp(clean_prediction, x_t, has_aux=True)
+                clean_estimate, vjp_fn, v_t = jax.vjp(clean_prediction, x_t, has_aux=True)
                 error = (guided_prefix - clean_estimate) * guided_weights
                 correction = vjp_fn(error)[0]
                 tau = 1.0 - time

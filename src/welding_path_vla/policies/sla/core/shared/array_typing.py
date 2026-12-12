@@ -27,22 +27,25 @@ from jaxtyping import (
 # the problem is that custom PyTree nodes are sometimes initialized with arbitrary types (e.g., `jax.ShapeDtypeStruct`,
 # `jax.Sharding`, or even <object>) due to JAX tracing operations. this patch skips typechecking when the stack trace
 # contains `jax._src.tree_util`, which should only be the case during tree unflattening.
-_original_check_dataclass_annotations = jaxtyping._decorator._check_dataclass_annotations
 # 核心仅接受 JAX 数组；数据适配层负责转换 NumPy 输入。
 Array = jax.Array
 
+# 仅在旧版 jaxtyping 仍暴露该私有钩子时应用补丁；新版本已内置修复。
+_original_check_dataclass_annotations = getattr(
+    jaxtyping._decorator, "_check_dataclass_annotations", None
+)
+if _original_check_dataclass_annotations is not None:
 
-def _check_dataclass_annotations(self, typechecker):
-    if not any(
-        frame.frame.f_globals.get("__name__")
-        in {"jax._src.tree_util", "flax.nnx.transforms.compilation"}
-        for frame in inspect.stack()
-    ):
-        return _original_check_dataclass_annotations(self, typechecker)
-    return None
+    def _check_dataclass_annotations(self, typechecker):
+        if not any(
+            frame.frame.f_globals.get("__name__")
+            in {"jax._src.tree_util", "flax.nnx.transforms.compilation"}
+            for frame in inspect.stack()
+        ):
+            return _original_check_dataclass_annotations(self, typechecker)
+        return None
 
-
-jaxtyping._decorator._check_dataclass_annotations = _check_dataclass_annotations
+    jaxtyping._decorator._check_dataclass_annotations = _check_dataclass_annotations
 
 KeyArrayLike: TypeAlias = jax.typing.ArrayLike
 Params: TypeAlias = PyTree[Float[ArrayLike, "..."]]

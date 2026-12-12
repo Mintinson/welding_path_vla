@@ -26,7 +26,8 @@ class BenchmarkInferenceConfig:
 
     Attributes:
         app_config: 部署 YAML 配置文件，提供策略家族、默认 checkpoint 与推理精度覆盖。
-        checkpoint: 可选本地模型目录，显式传入时覆盖 ``app_config`` 中的 ``policy.checkpoint``。
+        checkpoint: 本地模型目录，覆盖 ``policy.checkpoint``；SLA 也支持上游 ``SLA_base`` 目录。
+        random_weights: 免 checkpoint 随机权重裸测开关（仅用于延迟与显存测速，当前支持 SLA）。
         remote_url: 可选远端推理服务地址（如 ``http://127.0.0.1:8765``）；设置后测远端分解延迟。
         device: 本地模型推理设备（如 ``cuda``、``cuda:0``、``cpu``）。
         inference_dtype: 可选推理精度覆盖（如 ``bfloat16`` 或 ``float32``）。
@@ -61,6 +62,7 @@ class BenchmarkInferenceConfig:
 
     app_config: Path = Path("configs/real_deploy_vla_adapter_pipe_top.yaml")
     checkpoint: str | None = None
+    random_weights: bool = False
     remote_url: str | None = None
     device: str | None = None
     inference_dtype: str | None = None
@@ -129,10 +131,29 @@ def load_benchmark_runtime(config: BenchmarkInferenceConfig, app: AppConfig) -> 
             action_steps=config.action_steps or app.policy.action_steps,
         )
 
+    if config.random_weights:
+        if app.policy.family != "sla":
+            raise ValueError(f"--random_weights=true only supports sla, got: {app.policy.family}")
+        from welding_path_vla.policies.sla.pipeline import SLAPipeline
+
+        return SLAPipeline().load_runtime(
+            app,
+            None,
+            device=config.device,
+            action_steps=config.action_steps or app.policy.action_steps,
+            inference_steps=config.inference_steps,
+            inference_dtype=config.inference_dtype,
+            random_weights=True,
+        )
+
+    pipeline = get_policy_pipeline(app.policy.family)
+
     checkpoint = config.checkpoint or app.policy.checkpoint
     if not checkpoint:
-        raise ValueError("必须提供 --checkpoint、--remote_url 或在 app_config 中配置对应项")
-    runtime = get_policy_pipeline(app.policy.family).load_runtime(
+        raise ValueError(
+            "必须提供 --checkpoint、--remote_url、--random_weights=true 或配置 policy.checkpoint"
+        )
+    runtime = pipeline.load_runtime(
         app,
         checkpoint,
         device=config.device,

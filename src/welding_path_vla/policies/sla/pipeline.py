@@ -60,22 +60,40 @@ class SLAPipeline:
         inference_dtype=None,
         flow_noise_scale=None,
         flow_num_samples=None,
+        random_weights=False,
     ):
-        """按统一部署配置加载原生 JAX SLA 运行时。"""
-        del inference_dtype, flow_noise_scale, flow_num_samples
+        """按统一部署配置加载原生 JAX SLA 运行时，支持推理精度覆盖与免 checkpoint 测速。"""
+        del flow_noise_scale, flow_num_samples
+        from .checkpoint import is_raw_pretrained_dir
         from .runtime import SLARuntime
 
+        resolved_device = device or config.policy.device
+        resolved_steps = (
+            action_steps if action_steps is not None else config.deployment.action_steps
+        )
+        resolved_infer_steps = (
+            inference_steps if inference_steps is not None else config.deployment.inference_steps
+        )
+        resolved_dtype = (
+            inference_dtype if inference_dtype is not None else config.deployment.inference_dtype
+        )
+        if random_weights or (checkpoint is not None and is_raw_pretrained_dir(checkpoint)):
+            return SLARuntime.from_untrained(
+                asdict(config.policy),
+                device=resolved_device,
+                checkpoint=None if random_weights else checkpoint,
+                action_steps=resolved_steps,
+                inference_steps=resolved_infer_steps,
+                inference_dtype=resolved_dtype or "bfloat16",
+            )
+        if checkpoint is None:
+            raise ValueError("SLA checkpoint is required unless random_weights=True")
         return SLARuntime.from_pretrained(
             checkpoint,
-            device or config.policy.device,
-            action_steps=(
-                action_steps if action_steps is not None else config.deployment.action_steps
-            ),
-            inference_steps=(
-                inference_steps
-                if inference_steps is not None
-                else config.deployment.inference_steps
-            ),
+            resolved_device,
+            action_steps=resolved_steps,
+            inference_steps=resolved_infer_steps,
+            inference_dtype=resolved_dtype,
         )
 
     def evaluate(self, config, checkpoint):

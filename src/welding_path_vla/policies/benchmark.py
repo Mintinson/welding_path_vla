@@ -137,8 +137,17 @@ def summarize_series(values: list[float]) -> LatencySummary:
     )
 
 
+def is_jax_runtime(runtime: Any) -> bool:
+    """判断本地运行时是否运行在 JAX 设备上，避免混入 PyTorch CUDA 初始化与统计。"""
+    device = getattr(runtime, "device", None)
+    return device is not None and callable(getattr(device, "memory_stats", None))
+
+
 def sync_accelerator(runtime: Any) -> None:
     """在本地 PyTorch CUDA 推理前后同步 GPU，避免异步派发低估真实耗时。"""
+    if is_jax_runtime(runtime):
+        # JAX SLA 运行时在返回 NumPy 动作时已阻塞同步主机，无需触发 PyTorch CUDA。
+        return
     device = str(getattr(runtime, "device", ""))
     if not device.startswith("cuda"):
         return
@@ -149,7 +158,12 @@ def sync_accelerator(runtime: Any) -> None:
 
 
 def read_peak_vram_mb(runtime: Any) -> float | None:
-    """读取本地 CUDA 设备的峰值显存占用（MB）；非 CUDA 或远端返回 ``None``。"""
+    """读取本地 CUDA/JAX 设备的峰值显存占用（MB）；非 GPU 或远端返回 ``None``。"""
+    if is_jax_runtime(runtime):
+        stats = runtime.device.memory_stats()
+        if not stats or "peak_bytes_in_use" not in stats:
+            return None
+        return float(stats["peak_bytes_in_use"]) / (1024.0 * 1024.0)
     device = str(getattr(runtime, "device", ""))
     if not device.startswith("cuda"):
         return None
@@ -211,8 +225,6 @@ def load_dataset_observations(
     """从本地 LeRobot 数据集读取连续帧观测与世界系真值动作 ``[T, 9]``。"""
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-    from welding_path_vla.policies.data import episode_row_ranges
-
     repo_id = dataset_repo_id or dataset_root.name
     dataset = LeRobotDataset(
         repo_id=repo_id,
@@ -220,12 +232,10 @@ def load_dataset_observations(
         episodes=[episode],
         video_backend=video_backend,
     )
-    ranges = episode_row_ranges(dataset)
-    start, stop = ranges[episode]
-    end = min(stop, start + max_frames)
+    end = min(len(dataset), max_frames)
     observations: list[Observation] = []
     gt_actions: list[np.ndarray] = []
-    for row_index in range(start, end):
+    for row_index in range(end):
         sample = dataset[row_index]
         observations.append(
             build_dataset_observation(
@@ -543,18 +553,20 @@ def run_benchmark(
     max_delay = int(info.get("rtc_training_max_delay", 0))
     rtc_supported = bool(info.get("rtc_supported", False))
 
+    jax_local = not is_remote and is_jax_runtime(runtime)
     if seed is not None:
         seed_fn = getattr(runtime, "seed_inference", None)
         if callable(seed_fn):
             seed_fn(seed)
-        try:
-            import torch
+        if not jax_local:
+            try:
+                import torch
 
-            torch.manual_seed(seed)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(seed)
-        except ImportError:
-            pass
+                torch.manual_seed(seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(seed)
+            except ImportError:
+                pass
 
     plan = resolve_rtc_plan(
         None,
@@ -577,9 +589,9 @@ def run_benchmark(
     runtime.reset()
     health_ping = measure_health_ping(runtime) if is_remote else None
 
-    # 重置 CUDA 峰值显存统计，仅统计稳定推理阶段峰值。
+    # 重置 PyTorch CUDA 峰值显存统计；JAX 路径直接读取设备级峰值，避免额外创建 Torch 上下文。
     device_name = str(info.get("device", getattr(runtime, "device", "unknown")))
-    if not is_remote and device_name.startswith("cuda"):
+    if not is_remote and not jax_local and device_name.startswith("cuda"):
         import torch
 
         if torch.cuda.is_available():

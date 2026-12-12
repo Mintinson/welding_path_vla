@@ -256,3 +256,150 @@ def test_remote_benchmark_breaks_down_stages_and_cli_sweep_runs(
     finally:
         client.close()
         server.shutdown()
+
+
+def test_jax_runtime_benchmark_reads_jax_vram_and_skips_torch_cuda(monkeypatch) -> None:
+    """JAX 运行时测速应读取设备 memory_stats 峰值显存，且不触发 PyTorch CUDA 初始化。"""
+
+    class FakeJaxDevice:
+        def __str__(self) -> str:
+            return "cuda:0"
+
+        def memory_stats(self) -> dict[str, int]:
+            return {"peak_bytes_in_use": 512 * 1024 * 1024}
+
+    class FakeJaxRuntime(FakeGuidedRuntime):
+        def __init__(self) -> None:
+            super().__init__(sleep_s=0.001)
+            self.device = FakeJaxDevice()
+            self.seeded: list[int] = []
+
+        def seed_inference(self, seed: int) -> None:
+            self.seeded.append(seed)
+
+        def runtime_info(self) -> dict:
+            info = super().runtime_info()
+            info["policy_type"] = "sla"
+            info["device"] = str(self.device)
+            return info
+
+    def forbid_torch_cuda(*args, **kwargs):
+        raise AssertionError("JAX benchmark 不应触发 torch.cuda 调用")
+
+    monkeypatch.setattr(torch.cuda, "is_available", forbid_torch_cuda)
+    monkeypatch.setattr(torch.cuda, "synchronize", forbid_torch_cuda)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", forbid_torch_cuda)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", forbid_torch_cuda)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", forbid_torch_cuda)
+
+    runtime = FakeJaxRuntime()
+    observations = make_synthetic_observations(
+        runtime.runtime_info(), TaskConfig(), count=6, fps=30.0
+    )
+    result = run_benchmark(
+        runtime,
+        observations,
+        rtc_mode="off",
+        fps=30.0,
+        warmup_iters=1,
+        num_iters=3,
+        seed=7,
+    )
+    assert runtime.seeded == [7]
+    assert result.peak_vram_mb == pytest.approx(512.0, abs=1e-4)
+    assert "峰值显存     : 512.0 MB" in format_benchmark_report(result)
+
+
+def test_sla_bfloat16_random_weights_and_raw_pretrained_benchmark(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """验证 SLA 的 bfloat16 精度加载、免 checkpoint 随机权重裸测及裸 params 目录测速。"""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    nnx = pytest.importorskip("flax.nnx")
+    ocp = pytest.importorskip("orbax.checkpoint")
+
+    from welding_path_vla.core.config import AppConfig
+    from welding_path_vla.policies.sla import checkpoint as sla_checkpoint
+    from welding_path_vla.policies.sla.core.models import pi0_config
+    from welding_path_vla.policies.sla.pipeline import SLAPipeline
+    from welding_path_vla.policies.sla.runtime import SLARuntime
+
+    def tiny_model_config(policy, *, dtype=None):
+        """使用 dummy 变体验证真实 Pi0 模型图与 bfloat16 推理，不占用大显存。"""
+        return pi0_config.Pi0Config(
+            dtype=dtype or "bfloat16",
+            pi05=True,
+            paligemma_variant="dummy",
+            action_expert_variant="dummy",
+            action_dim=32,
+            action_horizon=policy["action_horizon"],
+            max_token_len=200,
+        )
+
+    monkeypatch.setattr(sla_checkpoint, "model_config", tiny_model_config)
+    device = "cuda:0" if any(d.platform == "gpu" for d in jax.devices()) else "cpu"
+
+    policy = {
+        "family": "sla",
+        "action_horizon": 12,
+        "action_steps": 4,
+        "welding_prompt_fields": ["direction"],
+        "parameters": {"finetune_mode": "full", "num_inference_steps": 2},
+    }
+    runtime = SLARuntime.from_untrained(
+        policy,
+        device=device,
+        inference_dtype="bfloat16",
+        inference_steps=2,
+        seed=0,
+    )
+    assert runtime.runtime_info()["inference_dtype"] == "bfloat16"
+    _, state = nnx.split(runtime.model)
+    floating_dtypes = {
+        leaf.dtype
+        for leaf in jax.tree.leaves(state.to_pure_dict())
+        if jnp.issubdtype(leaf.dtype, jnp.floating)
+    }
+    assert floating_dtypes == {jnp.dtype(jnp.bfloat16)}
+
+    # 验证同步与 IT-RTC (guided) 两条推理路径都能在 bfloat16 下跑通。
+    observations = make_synthetic_observations(
+        runtime.runtime_info(), TaskConfig(), count=4, fps=30.0
+    )
+    off_res = run_benchmark(
+        runtime, observations, rtc_mode="off", warmup_iters=1, num_iters=2, fps=30.0
+    )
+    guided_res = run_benchmark(
+        runtime,
+        observations,
+        rtc_mode="guided",
+        execution_horizon=6,
+        warmup_iters=1,
+        num_iters=2,
+        fps=30.0,
+    )
+    assert off_res.e2e_ms.count == 2 and guided_res.e2e_ms.count == 2
+    if device.startswith("cuda"):
+        assert off_res.peak_vram_mb is not None and off_res.peak_vram_mb > 0.0
+
+    # 模拟上游 SLA_base 裸权重目录（含 params/ 与多余的 align_projector，无 assets/sla.json）。
+    raw_dir = tmp_path / "SLA_base"
+    pure = state.to_pure_dict()
+    pure["align_projector"] = {"w": np.ones((2, 2), dtype=np.float32)}
+    ocp.PyTreeCheckpointer().save(raw_dir / "params", {"params": jax.device_get(pure)})
+    assert sla_checkpoint.is_raw_pretrained_dir(raw_dir)
+
+    app = AppConfig.load(Path("configs/sla.yaml"))
+    app.policy.action_horizon = 12
+    app.policy.action_steps = 4
+    app.policy.parameters["finetune_mode"] = "full"
+    raw_runtime = SLAPipeline().load_runtime(
+        app,
+        str(raw_dir),
+        device=device,
+        inference_steps=2,
+        inference_dtype="bfloat16",
+    )
+    chunk = raw_runtime.predict_absolute_chunk(observations[0])
+    assert chunk.shape == (4, 9) and np.all(np.isfinite(chunk))
