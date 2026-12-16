@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """运行一圈八字或 LeRobot checkpoint（支持同步与 RTC），复用同一 ServoP 链路。"""
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -55,6 +56,7 @@ class ElfinControlConfig:
         use_torch_compile: 是否启用 ``torch.compile`` 加速推理并在运动前同步预热。
         compile_mode: ``torch.compile`` 编译模式，RTX 4060 Laptop 推荐使用 ``default``。
         compile_warmup_inferences: RTC 编译预热推理次数（至少执行 2 次覆盖无前缀与带前缀图）。
+        rtc_log_chunks: 是否在 stderr 逐块打印 RTC 伺服滞后、排队深度与交接跳变遥测。
     """
 
     record_config: Path = Path("configs/real_record.yaml")
@@ -74,6 +76,7 @@ class ElfinControlConfig:
     use_torch_compile: bool = False
     compile_mode: str = "default"
     compile_warmup_inferences: int = 3
+    rtc_log_chunks: bool = False
 
 
 def figure_eight_offsets(steps: int) -> np.ndarray:
@@ -194,9 +197,9 @@ def run_rtc_rollout(
     Raises:
         RuntimeError: 后台 RTC 推理线程发生不可恢复错误。
     """
-    if config.use_torch_compile:
-        engine.warmup_compile(robot.get_observation())
-        refresh_cameras_after_warmup(robot)
+    # 进入伺服控制循环前先同步预热无前缀与带前缀路径，避免冷启动耗时污染 RTC 延迟估计。
+    engine.warmup_compile(robot.get_observation())
+    refresh_cameras_after_warmup(robot)
     if config.execute:
         robot.start_servo(action_hz)
 
@@ -274,6 +277,11 @@ def main(config: ElfinControlConfig) -> None:
     steps = round(config.duration_s * action_hz)
     checkpoint = config.checkpoint or app.policy.checkpoint
     remote_url = config.remote_url or app.deployment.remote_url
+    if config.rtc_log_chunks:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        )
     rtc_plan = resolve_rtc_plan(
         app.deployment.rtc,
         mode=config.rtc_mode,
@@ -290,9 +298,7 @@ def main(config: ElfinControlConfig) -> None:
         has_yaml_rtc=app.deployment.rtc is not None,
     )
     if rtc_plan.enabled and not checkpoint and not remote_url:
-        raise ValueError(
-            "RTC 模式需要提供 --checkpoint、--remote_url 或在 app_config 中配置对应项"
-        )
+        raise ValueError("RTC 模式需要提供 --checkpoint、--remote_url 或在 app_config 中配置对应项")
 
     horizon = app.policy.action_horizon
     runtime: Any = None
@@ -329,6 +335,7 @@ def main(config: ElfinControlConfig) -> None:
     try:
         with robot:
             initial = robot.policy_observation(task)
+            rtc_telemetry: dict[str, Any] | None = None
             if rtc_plan.enabled:
                 assert runtime is not None
                 shutdown_event = Event()
@@ -336,6 +343,7 @@ def main(config: ElfinControlConfig) -> None:
                     runtime, robot, task, action_hz, config, rtc_plan, shutdown_event
                 )
                 chunks = run_rtc_rollout(robot, engine, config, action_hz, steps, shutdown_event)
+                rtc_telemetry = engine.telemetry_summary()
             else:
                 if runtime is not None and not remote_url and config.use_torch_compile:
                     runtime.predict_absolute_chunk(initial)
@@ -343,11 +351,10 @@ def main(config: ElfinControlConfig) -> None:
                     refresh_cameras_after_warmup(robot)
                 position, quaternion = initial.state[6:9], initial.state[9:13]
                 start = np.r_[position, rotation_to_6d_rows(quaternion_to_matrix(quaternion))]
-                predict = (
-                    runtime.predict_absolute_chunk
-                    if runtime is not None
-                    else figure_eight_policy(start, steps, app.policy)
-                )
+                if runtime is not None:
+                    predict = runtime.predict_absolute_chunk
+                else:
+                    predict = figure_eight_policy(start, steps, app.policy)
                 chunks = run_sync_rollout(robot, predict, task, config, action_hz, steps)
 
             report: dict[str, Any] = {
@@ -371,6 +378,8 @@ def main(config: ElfinControlConfig) -> None:
             if rtc_plan.enabled and rtc_plan.rtc_config is not None:
                 report["execution_horizon"] = rtc_plan.rtc_config.execution_horizon
                 report["queue_threshold"] = rtc_plan.queue_threshold
+                if rtc_telemetry is not None:
+                    report["rtc_telemetry"] = rtc_telemetry
             if remote_url and runtime is not None:
                 report["last_rtt_ms"] = round(runtime.last_rtt_ms, 2)
                 report["last_server_ms"] = round(runtime.last_server_ms, 2)

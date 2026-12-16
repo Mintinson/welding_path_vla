@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from inspect import getattr_static
 from time import perf_counter
 from typing import Any
 
@@ -54,9 +55,19 @@ class CPSStateReader:
         self.connected = False
 
     def check(self, code: int, operation: str) -> None:
-        """保留 SDK 原始错误码，失败时停止采集。"""
+        """保留 SDK 原始错误码与控制器文字说明，失败时停止采集。"""
         if code:
-            raise RuntimeError(f"{operation} failed: CPS error {code}")
+            description = ""
+            if getattr_static(self.client, "HRIF_GetErrorCodeStr", None) is not None:
+                details: list[str] = []
+                try:
+                    ret = self.client.HRIF_GetErrorCodeStr(self.box_id, code, details)
+                    if ret == 0 and details:
+                        description = str(details[0])
+                except Exception:
+                    description = ""
+            suffix = f" ({description})" if description else ""
+            raise RuntimeError(f"{operation} failed: CPS error {code}{suffix}")
 
     def connect(self, host: str, port: int) -> None:
         """连接到已经由外部控制的机械臂，不改变控制模式或标定。"""
@@ -84,7 +95,11 @@ class CPSStateReader:
             np.allclose(tcp, self.tcp, rtol=0, atol=1e-6)
             and np.allclose(ucs, self.ucs, rtol=0, atol=1e-6)
         ):
-            raise RuntimeError("采集会话内 TCP/UCS 已改变, 请结束采集后重新启动")
+            raise RuntimeError(
+                "采集会话内 TCP/UCS 已改变, 请结束采集后重新启动 "
+                f"(tcp: {self.tcp.round(3).tolist()} -> {tcp.round(3).tolist()}, "
+                f"ucs: {self.ucs.round(3).tolist()} -> {ucs.round(3).tolist()})"
+            )
         rotation = self.base_rotation @ quaternion_to_matrix(
             rpy_degrees_to_quaternion(*base_pose[3:])
         )
