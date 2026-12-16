@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from draccus.argparsing import parse
@@ -16,6 +17,7 @@ from draccus.options import config_type
 from lerobot.configs import PreTrainedConfig
 from lerobot.utils.device_utils import auto_select_torch_device, is_torch_device_available
 
+from welding_path_vla.core.geometry import relative_ee_actions_from_absolute
 from welding_path_vla.dataset.task_parameters import (
     DIRECTION_CODES,
     TASK_DIRECTION,
@@ -28,9 +30,15 @@ from welding_path_vla.policies.action_processors import (
 )
 from welding_path_vla.policies.base import Observation
 from welding_path_vla.policies.checkpoint import resolve_checkpoint
+from welding_path_vla.policies.rl_features import predict_with_features
 from welding_path_vla.policies.rtc import make_trained_rtc_prefix, validate_trained_rtc
 from welding_path_vla.policies.spec import POLICY_SPECS, RTC_POLICY_SPECS, LeRobotPolicySpec
 from welding_path_vla.policies.state_history import RobotStateHistory
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+logger = logging.getLogger(__name__)
 
 
 def load_policy_config(
@@ -107,6 +115,54 @@ def apply_inference_overrides(
         config.flow_num_samples = flow_num_samples
 
 
+@dataclass(frozen=True, slots=True)
+class RLReferencePacket:
+    """冻结 VLA 单帧推理产生的 FlexRLT 状态与参考动作包。
+
+    Attributes:
+        z_rl: 冻结基座池化得到的紧凑视觉-语言表征向量，形状 ``(z_dim,)``。
+        proprio: 归一化本体状态与方向标量拼接向量，形状 ``(state_dim + 1,)``。
+        ref_chunk: 归一化相对动作空间中的参考动作块，形状 ``(chunk_size, 9)``。
+        anchor_position: 观测时刻世界系 TCP 位置锚点，形状 ``(3,)``。
+        anchor_quaternion_wxyz: 观测时刻世界系 TCP 四元数锚点，形状 ``(4,)``。
+    """
+
+    z_rl: np.ndarray
+    proprio: np.ndarray
+    ref_chunk: np.ndarray
+    anchor_position: np.ndarray
+    anchor_quaternion_wxyz: np.ndarray
+
+
+def direction_scalar(direction: str | None) -> float:
+    """将焊接方向标签映射为对称标量，供轻量 RL 网络显式感知方向条件。"""
+    if direction == "forward":
+        return -1.0
+    if direction == "reverse":
+        return 1.0
+    return 0.0
+
+
+def collate_processed_batches(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """将逐帧预处理后的单样本字典沿 batch 维拼接为批量前向输入。"""
+    import torch
+
+    collated: dict[str, Any] = {}
+    for key in items[0]:
+        values = [item[key] for item in items]
+        first = values[0]
+        if isinstance(first, torch.Tensor):
+            collated[key] = torch.cat(values, dim=0)
+        elif isinstance(first, list):
+            merged: list[Any] = []
+            for value in values:
+                merged.extend(value)
+            collated[key] = merged
+        else:
+            collated[key] = values
+    return collated
+
+
 @dataclass(slots=True)
 class LeRobotRuntime:
     """把项目统一观测送入任意已注册 LeRobot 策略。
@@ -166,7 +222,7 @@ class LeRobotRuntime:
         config = load_policy_config(path, config_class)
         if not isinstance(config, config_class):
             raise ValueError(f"checkpoint policy is not {spec.display_name}: {path}")
-        rtc_spec = RTC_POLICY_SPECS.get(spec.family)
+        rtc_spec = RTC_POLICY_SPECS.get(getattr(spec, "family", None))
         if rtc_spec is not None and config.type == rtc_spec.policy_type:
             spec = rtc_spec
         policy_class = spec.policy_class()
@@ -250,9 +306,7 @@ class LeRobotRuntime:
             config, "image_resolution", None
         )
         image_max_side = (
-            int(max(resize_shape))
-            if resize_shape is not None and len(resize_shape) == 2
-            else None
+            int(max(resize_shape)) if resize_shape is not None and len(resize_shape) == 2 else None
         )
         input_features = getattr(config, "input_features", None) or {}
         camera_names = [
@@ -408,39 +462,10 @@ class LeRobotRuntime:
             ``absolute`` 为解码后的世界系绝对 9D 目标 ``(T, 9)``（CPU float64）。
         """
         import torch
-        from lerobot.processor import NormalizerProcessorStep
 
         self.prediction_count += 1
-        device = torch.device(self.device)
         processed = self.preprocessor(self.observation_sample(observation))
-        relative_step = next(
-            (
-                step
-                for step in self.preprocessor.steps
-                if isinstance(step, RelativeEEActionsProcessorStep)
-            ),
-            None,
-        )
-        normalizer_step = next(
-            (
-                step
-                for step in self.preprocessor.steps
-                if isinstance(step, NormalizerProcessorStep)
-            ),
-            None,
-        )
-        prev_left_over = None
-        if prev_abs is not None and prev_abs.numel() > 0 and relative_step is not None:
-            prev_left_over = reanchor_rtc_prefix(
-                prev_abs,
-                relative_step,
-                normalizer_step,
-                device,
-                execution_horizon,
-                pad_to_horizon=pad_to_horizon and not self.trained_rtc,
-            )
-        elif prev_orig is not None and prev_orig.numel() > 0:
-            prev_left_over = prev_orig[:execution_horizon].to(device)
+        prev_left_over = self.rtc_left_over(prev_abs, prev_orig, execution_horizon, pad_to_horizon)
 
         if self.trained_rtc:
             prefix = make_trained_rtc_prefix(
@@ -477,6 +502,80 @@ class LeRobotRuntime:
             absolute = self.postprocessor(actions)[0].detach().to(torch.float64).cpu()
         return original, absolute
 
+    def rtc_left_over(
+        self,
+        prev_abs: Tensor | None,
+        prev_orig: Tensor | None,
+        execution_horizon: int,
+        pad_to_horizon: bool = False,
+    ) -> Tensor | None:
+        """预处理更新当前锚点后，将未消费的世界系前缀重锚定并归一化。"""
+        import torch
+
+        relative_step, normalizer_step = self.relative_action_steps()
+        device = torch.device(self.device)
+        if prev_abs is not None and prev_abs.numel() > 0 and relative_step is not None:
+            return reanchor_rtc_prefix(
+                prev_abs,
+                relative_step,
+                normalizer_step,
+                device,
+                execution_horizon,
+                pad_to_horizon=pad_to_horizon and not self.trained_rtc,
+            )
+        if prev_orig is not None and prev_orig.numel() > 0:
+            return prev_orig[:execution_horizon].to(device)
+        return None
+
+    def extract_rtc_rl_inputs(
+        self,
+        observation: Observation,
+        prev_abs: Tensor | None = None,
+        prev_orig: Tensor | None = None,
+        inference_delay: int = 0,
+        execution_horizon: int = 16,
+        feature_mode: str = "auto",
+    ) -> tuple[RLReferencePacket, Tensor, Tensor]:
+        """同一次 guided RTC 前向返回 RL 表征、归一化参考块和世界系参考动作。"""
+        import torch
+
+        self.prediction_count += 1
+        processed = self.preprocessor(self.observation_sample(observation))
+        prefix = self.rtc_left_over(prev_abs, prev_orig, execution_horizon)
+        # 引导积分内部需要 enable_grad，不能包装在 inference_mode 中。
+        with torch.no_grad():
+            with self.autocast_context():
+                if self.guided_rtc_config is not None:
+                    # 外部引导策略必须沿用部署的专用积分器，不能退化为无引导采样。
+                    from welding_path_vla.policies.xvla.modeling_xvla_rtc import (
+                        predict_xvla_guided_chunk,
+                    )
+
+                    if feature_mode != "action_chunk":
+                        raise ValueError("External guided RTC requires feature_mode=action_chunk")
+                    actions = predict_xvla_guided_chunk(
+                        self.policy,
+                        processed,
+                        rtc_config=self.guided_rtc_config,
+                        prev_chunk_left_over=prefix,
+                        inference_delay=inference_delay,
+                        execution_horizon=execution_horizon,
+                    )
+                    features = actions.flatten(1)
+                else:
+                    actions, features = predict_with_features(
+                        self.policy,
+                        processed,
+                        feature_mode=feature_mode,
+                        prev_chunk_left_over=prefix,
+                        inference_delay=inference_delay,
+                        execution_horizon=execution_horizon,
+                    )
+            original = actions.detach().to(device="cpu", dtype=torch.float32, copy=True)
+            absolute = self.postprocessor(actions)[0].detach().to(torch.float64).cpu()
+        packet = self.rl_reference_packets([observation], processed, original, features)[0]
+        return packet, original[0], absolute
+
     def predict_absolute_chunk(self, observation: Observation) -> np.ndarray:
         """预测相对动作块，用本次观测 TCP 一次解码为世界系目标。"""
         import torch
@@ -499,5 +598,209 @@ class LeRobotRuntime:
             self.action_queue.extend(self.predict_absolute_chunk(observation))
         return self.action_queue.popleft()
 
+    def relative_action_steps(self) -> tuple[RelativeEEActionsProcessorStep | None, Any]:
+        """查找预处理器中的相对动作锚点步与统计归一化步。"""
+        from lerobot.processor import NormalizerProcessorStep
 
-__all__ = ["LeRobotRuntime", "apply_inference_overrides", "load_policy_config"]
+        relative_step = next(
+            (
+                step
+                for step in self.preprocessor.steps
+                if isinstance(step, RelativeEEActionsProcessorStep)
+            ),
+            None,
+        )
+        normalizer_step = next(
+            (step for step in self.preprocessor.steps if isinstance(step, NormalizerProcessorStep)),
+            None,
+        )
+        return relative_step, normalizer_step
+
+    def extract_rl_inputs(
+        self,
+        observation: Observation,
+        feature_mode: str = "auto",
+    ) -> RLReferencePacket:
+        """对单帧观测运行冻结基座，返回 FlexRLT 所需的表征与归一化参考块。"""
+        return self.extract_rl_inputs_batch(
+            [observation],
+            batch_size=1,
+            feature_mode=feature_mode,
+        )[0]
+
+    def extract_rl_inputs_batch(
+        self,
+        observations: list[Observation],
+        batch_size: int = 32,
+        feature_mode: str = "auto",
+    ) -> list[RLReferencePacket]:
+        """批量提取冻结基座表征与归一化参考块，供在线推理与回合末子采样复用。
+
+        Args:
+            observations: 待编码的统一观测列表。
+            batch_size: GPU 批量前向大小。
+            feature_mode: auto 按策略选特征，action_chunk 只使用动作块。
+
+        Returns:
+            与 ``observations`` 一一对应的 :class:`RLReferencePacket` 列表。
+
+        Raises:
+            ValueError: 当前加载的策略不支持特征提取接口。
+            torch.cuda.OutOfMemoryError: 单帧提取仍超出 CUDA 显存容量。
+        """
+        import torch
+
+        if not observations:
+            return []
+        packets: list[RLReferencePacket] = []
+        start, working_size = 0, max(1, batch_size)
+        while start < len(observations):
+            window = observations[start : start + working_size]
+            window_size = len(window)
+            processed_items = batched = ref_chunks = features = None
+            try:
+                processed_items = [
+                    self.preprocessor(self.observation_sample(obs)) for obs in window
+                ]
+                batched = collate_processed_batches(processed_items)
+                with torch.inference_mode(), self.autocast_context():
+                    ref_chunks, features = predict_with_features(
+                        self.policy, batched, feature_mode=feature_mode
+                    )
+                window_packets = self.rl_reference_packets(window, batched, ref_chunks, features)
+            except torch.cuda.OutOfMemoryError:
+                if window_size == 1:
+                    raise
+            else:
+                packets.extend(window_packets)
+                start += window_size
+                continue
+            finally:
+                del processed_items, batched, ref_chunks, features
+
+            # 退出异常处理后再清缓存，避免异常栈仍引用失败前向的张量。
+            torch.cuda.empty_cache()
+            working_size = window_size // 2
+            logger.warning(
+                "CUDA out of memory extracting RL features. Retrying with batch size %d (was %d).",
+                working_size,
+                window_size,
+            )
+        return packets
+
+    @staticmethod
+    def rl_reference_packets(
+        observations: list[Observation],
+        processed: dict[str, Any],
+        actions: Tensor,
+        features: Tensor,
+    ) -> list[RLReferencePacket]:
+        """同步批量入库与在线 RTC 共享特征、本体状态和 TCP 锚点表示。"""
+        import torch
+
+        ref_np = actions.detach().to(torch.float32).cpu().numpy()
+        feat_np = features.detach().to(torch.float32).cpu().numpy()
+        norm_states = processed["observation.state"].detach().to(torch.float32).cpu().numpy()
+        if norm_states.ndim > 2:
+            norm_states = norm_states[:, -1, :]
+        packets = []
+        for obs, reference, feature, norm_state in zip(
+            observations,
+            ref_np,
+            feat_np,
+            norm_states,
+            strict=True,
+        ):
+            state = np.asarray(obs.state, dtype=np.float32)
+            proprio = np.concatenate(
+                (norm_state.reshape(-1), np.asarray([direction_scalar(obs.direction)], np.float32))
+            )
+            packets.append(
+                RLReferencePacket(
+                    feature.copy(),
+                    proprio,
+                    reference.copy(),
+                    state[6:9].copy(),
+                    state[9:13].copy(),
+                )
+            )
+        return packets
+
+    def decode_normalized_chunk(
+        self,
+        normalized_chunk: np.ndarray,
+        anchor_position: np.ndarray,
+        anchor_quaternion_wxyz: np.ndarray,
+    ) -> np.ndarray:
+        """将归一化相对动作块绑定到指定 TCP 锚点，解码为世界系绝对 9D 目标。
+
+        Args:
+            normalized_chunk: 形状 ``(C, 9)`` 的归一化相对动作块。
+            anchor_position: 块首帧世界系 TCP 位置 ``(3,)``。
+            anchor_quaternion_wxyz: 块首帧世界系 TCP 四元数 ``(4,)``。
+
+        Returns:
+            形状 ``(C, 9)`` 的世界系绝对末端目标（FP64）。
+        """
+        import torch
+
+        relative_step, _ = self.relative_action_steps()
+        if relative_step is None:
+            raise RuntimeError("当前运行时缺少 RelativeEEActionsProcessorStep, 无法解码相对动作")
+        device = torch.device(self.device)
+        relative_step.anchor_positions = torch.as_tensor(
+            anchor_position, dtype=torch.float32, device=device
+        ).reshape(1, 3)
+        relative_step.anchor_quaternions = torch.as_tensor(
+            anchor_quaternion_wxyz, dtype=torch.float32, device=device
+        ).reshape(1, 4)
+        chunk_tensor = torch.as_tensor(
+            normalized_chunk, dtype=torch.float32, device=device
+        ).unsqueeze(0)
+        with torch.inference_mode():
+            absolute_chunk: torch.Tensor = self.postprocessor(chunk_tensor)
+        return absolute_chunk[0].detach().to(torch.float64).cpu().numpy()
+
+    def encode_absolute_chunk(
+        self,
+        absolute_chunk: np.ndarray,
+        anchor_position: np.ndarray,
+        anchor_quaternion_wxyz: np.ndarray,
+    ) -> np.ndarray:
+        """将世界系绝对 9D 轨迹重锚定到指定 TCP 并归一化，供跨步子采样复用。
+
+        Args:
+            absolute_chunk: 形状 ``(C, 9)`` 的世界系绝对末端目标序列。
+            anchor_position: 目标子采样帧的世界系 TCP 位置 ``(3,)``。
+            anchor_quaternion_wxyz: 目标子采样帧的世界系 TCP 四元数 ``(4,)``。
+
+        Returns:
+            与策略输出同尺度的归一化相对动作块 ``(C, 9)``（FP32）。
+        """
+        import torch
+        from lerobot.processor.converters import TransitionKey, create_transition
+
+        _, normalizer_step = self.relative_action_steps()
+        device = torch.device(self.device)
+        abs_tensor = torch.as_tensor(absolute_chunk, dtype=torch.float32, device=device).unsqueeze(
+            0
+        )
+        anchor_pos = torch.as_tensor(anchor_position, dtype=torch.float32, device=device).reshape(
+            1, 3
+        )
+        anchor_quat = torch.as_tensor(
+            anchor_quaternion_wxyz, dtype=torch.float32, device=device
+        ).reshape(1, 4)
+        relative = relative_ee_actions_from_absolute(abs_tensor, anchor_pos, anchor_quat)[0]
+        if normalizer_step is not None:
+            relative = normalizer_step(create_transition(action=relative))[TransitionKey.ACTION]
+        return relative.detach().to(torch.float32).cpu().numpy()
+
+
+__all__ = [
+    "LeRobotRuntime",
+    "RLReferencePacket",
+    "apply_inference_overrides",
+    "direction_scalar",
+    "load_policy_config",
+]
