@@ -86,6 +86,14 @@ class ResolvedRTCPlan:
         return self.mode == "trained" and self.rtc_config is not None
 
 
+def normalize_rtc_mode(mode: str | bool) -> str:
+    """规范化 RTC 模式字符串，兼容 YAML/draccus 将无引号 ``off`` 解析为 ``False``。"""
+    if isinstance(mode, bool):
+        return "off" if not mode else "true"
+    normalized = mode.strip().lower()
+    return "off" if normalized == "false" else normalized
+
+
 def resolve_rtc_plan(
     rtc_settings: Any | None = None,
     *,
@@ -120,9 +128,9 @@ def resolve_rtc_plan(
     """
     explicit = mode is not None or rtc_settings is not None
     if mode is not None:
-        resolved_mode = mode.lower()
+        resolved_mode = normalize_rtc_mode(mode)
     elif rtc_settings is not None:
-        resolved_mode = rtc_settings.mode.lower()
+        resolved_mode = normalize_rtc_mode(rtc_settings.mode)
         if resolved_mode == "off" and rtc:
             resolved_mode = "guided"
             explicit = True

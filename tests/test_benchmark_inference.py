@@ -403,3 +403,16 @@ def test_sla_bfloat16_random_weights_and_raw_pretrained_benchmark(
     )
     chunk = raw_runtime.predict_absolute_chunk(observations[0])
     assert chunk.shape == (4, 9) and np.all(np.isfinite(chunk))
+
+
+def test_benchmark_cli_accepts_draccus_rtc_mode_off(monkeypatch) -> None:
+    """验证 draccus 将 ``--rtc_mode=off`` 解析为 ``False`` 时仍正确落为 ``off``。"""
+    import draccus
+
+    from welding_path_vla.policies.rtc import resolve_rtc_plan
+
+    monkeypatch.syspath_prepend("scripts")
+    cli_mod = import_module("benchmark_inference")
+    parsed = draccus.parse(cli_mod.BenchmarkInferenceConfig, args=["--rtc_mode=off"])
+    plan = resolve_rtc_plan(None, mode=parsed.rtc_mode)
+    assert plan.mode == "off" and not plan.enabled
