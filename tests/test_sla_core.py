@@ -233,7 +233,11 @@ def test_real_checkpoint_shapes_match_vendored_model(mode):
     state = nnx.state(shape_model)
     expected = traverse_util.flatten_dict(state.to_pure_dict(), sep="/")
     with ocp.PyTreeCheckpointer() as checkpointer:
-        metadata = checkpointer.metadata(source)["params"]
+        raw_metadata = checkpointer.metadata(source)
+        tree = (
+            raw_metadata.item_metadata if hasattr(raw_metadata, "item_metadata") else raw_metadata
+        )
+        metadata = tree["params"]
     loaded = {
         key.removesuffix("/value"): value
         for key, value in traverse_util.flatten_dict(metadata, sep="/").items()
