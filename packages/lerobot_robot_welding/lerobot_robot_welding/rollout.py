@@ -366,6 +366,9 @@ class WeldingRTCInferenceEngine(InferenceEngine):
     ``notify_observation`` 投递最新观测，并通过 ``get_action`` 无阻塞取点下发。
     """
 
+    # 允许交互式会话降低常规块日志级别，逐块遥测和异常警告始终保留。
+    chunk_log_level = logging.INFO
+
     def __init__(
         self,
         runtime: LeRobotRuntime,
@@ -549,7 +552,7 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         if entry.discarded or pos_pullback or rot_pullback or rot_spike or entry.servo_backlog > 2:
             logger.warning(summary)
         else:
-            logger.info(summary)
+            logger.log(self.chunk_log_level, summary)
 
     def telemetry_summary(self) -> dict[str, Any]:
         """汇总整次 rollout 的平移/姿态滞后与交接回拉统计，便于直接输出到 JSON 报告。"""
@@ -688,6 +691,14 @@ class WeldingRTCInferenceEngine(InferenceEngine):
             observation = self.build_observation(latest_obs)
         return check_trained_recovery_guard(actions, servo.last_submitted_target, observation)
 
+    def propose_chunk(self, observation, **options):
+        """允许派生引擎在同一次基座前向上精修动作，沿用统一调度与遥测。"""
+        return self.runtime.predict_rtc_chunk(observation, **options)
+
+    def accept_chunk(self, raw_obs, real_delay: int, length: int) -> bool:
+        """在队列锁内核对决策版本，并同步维护逐点来源。"""
+        return True
+
     def infer_once(
         self,
         raw_obs: dict[str, Any],
@@ -739,7 +750,7 @@ class WeldingRTCInferenceEngine(InferenceEngine):
             backlog, servo_lag_mm, interp_lag_mm, queue_gap_mm, prefix_lag_mm, rot_lag_deg = (
                 self.read_servo_snapshot(observation, prev_abs if has_prev else None)
             )
-            original, absolute = self.runtime.predict_rtc_chunk(
+            original, absolute = self.propose_chunk(
                 observation,
                 prev_abs=prev_abs if has_prev else None,
                 prev_orig=prev_orig if has_prev else None,
@@ -800,6 +811,8 @@ class WeldingRTCInferenceEngine(InferenceEngine):
                         discarded = True
                         discard_reason = f"recovery_guard:{recovery_reason}"
                         logger.warning("Rejected TT-RTC recovery chunk (%s)", recovery_reason)
+                if not discarded and not self.accept_chunk(raw_obs, real_delay, len(absolute)):
+                    discarded, discard_reason = True, "stale_or_empty"
                 if not discarded:
                     queue.merge(original, absolute, real_delay, idx_before)
                     self.inference_count += 1

@@ -4,6 +4,8 @@ from welding_path_vla.rl.buffer import ChunkReplayBuffer, EpisodeFrame, ingest_e
 from welding_path_vla.rl.config import FlexRLTConfig, FlexRLTRealConfig, FlexRLTRewardConfig
 from welding_path_vla.rl.networks import FlexRLTActor, FlexRLTAgent, RLStateEncoder, TwinQCritic
 from welding_path_vla.rl.policy import FlexRLTPolicyAdapter
+from welding_path_vla.rl.real_env import RealPhase, RealWeldingChunkEnv, TerminalKeyMonitor
+from welding_path_vla.rl.reference_seam import RealReferenceSeam
 from welding_path_vla.rl.reward import StepRewardInput, WeldingRewardFunction
 
 
@@ -27,7 +29,11 @@ __all__ = [
     "FlexRLTRealConfig",
     "FlexRLTRewardConfig",
     "RLStateEncoder",
+    "RealPhase",
+    "RealReferenceSeam",
+    "RealWeldingChunkEnv",
     "StepRewardInput",
+    "TerminalKeyMonitor",
     "TwinQCritic",
     "WeldingChunkRLEnv",
     "WeldingRewardFunction",

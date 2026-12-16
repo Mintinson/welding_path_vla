@@ -42,6 +42,7 @@ class ElfinControlConfig:
         record_config: 真机录制配置文件，提供控制器地址、相机配置与默认任务文本。
         app_config: 部署配置文件，提供策略类型、checkpoint 路径及结构化任务条件。
         checkpoint: 可选模型目录，显式传入时覆盖 ``app_config`` 中的配置。
+        flexrlt_checkpoint: 可选真机 Actor 推理包，复用训练时的推理设置。
         remote_url: 可选远端推理服务地址（如 ``http://127.0.0.1:8765``）；设置后跳过本地加载模型。
         host: 可选控制器 IP，显式传入时覆盖 ``record_config`` 中的地址。
         execute: 是否真正启动 ServoP 下发运动；``False`` 仅做只读与推理演练。
@@ -59,9 +60,12 @@ class ElfinControlConfig:
         rtc_log_chunks: 是否在 stderr 逐块打印 RTC 伺服滞后、排队深度与交接跳变遥测。
     """
 
-    record_config: Path = Path("configs/real_record.yaml")
+    record_config: Path | None = None
     app_config: Path | None = None
     checkpoint: str | None = None
+    flexrlt_checkpoint: str | None = None
+    workcell_path: str = ""
+    device: str = "cuda"
     remote_url: str | None = None
     host: str | None = None
     execute: bool = False
@@ -267,7 +271,33 @@ def run_sync_rollout(
 @cli
 def main(config: ElfinControlConfig) -> None:
     """从录制配置连接设备，从项目配置选择动作块节拍和策略。"""
-    settings = compose_config(config.record_config)
+    # Draccus 通过 YAML 解析 CLI 值，未加内层引号的 off 会被转换成 False。
+    mode = config.rtc_mode.lower() if config.rtc_mode else None
+    if mode == "false":
+        mode = "off"
+    if config.flexrlt_checkpoint:
+        from welding_path_vla.rl.networks import FlexRLTAgent
+        from welding_path_vla.rl.real_run import run_inference
+
+        if config.remote_url or config.checkpoint or config.app_config or config.task:
+            raise ValueError("Use the local base, task and processors bound to the Actor")
+        agent = FlexRLTAgent.load_actor(config.flexrlt_checkpoint, config.device)
+        if (mode and mode != agent.config.rtc_mode) or (
+            config.rtc and agent.config.rtc_mode != "guided"
+        ):
+            raise ValueError("RTC mode conflicts with the exported Actor")
+        cfg = replace(
+            agent.config,
+            execute=config.execute,
+            confirm_before_episode=True,
+            host=config.host,
+            workcell_path=config.workcell_path,
+            duration_s=config.duration_s,
+            record_config=str(config.record_config or agent.config.record_config),
+        )
+        run_inference(cfg, agent)
+        return
+    settings = compose_config(config.record_config or "configs/real_record.yaml")
     recorded = decode(RobotConfig, settings["robot"])
     app = AppConfig.load(config.app_config or recorded.scene_config)
     robot = ElfinWelding(replace(recorded, host=config.host or recorded.host, active=True))
@@ -284,7 +314,7 @@ def main(config: ElfinControlConfig) -> None:
         )
     rtc_plan = resolve_rtc_plan(
         app.deployment.rtc,
-        mode=config.rtc_mode,
+        mode=mode,
         rtc=config.rtc,
         execution_horizon=config.execution_horizon,
         queue_threshold=config.queue_threshold,
@@ -294,7 +324,7 @@ def main(config: ElfinControlConfig) -> None:
     warn_legacy_rtc_flag(
         rtc_plan,
         rtc=config.rtc,
-        mode=config.rtc_mode,
+        mode=mode,
         has_yaml_rtc=app.deployment.rtc is not None,
     )
     if rtc_plan.enabled and not checkpoint and not remote_url:

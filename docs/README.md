@@ -27,6 +27,8 @@
 | 场景布局 | [真实照片对齐布局](simulation/photo-layout.md) | 桌面、机器人、相机和坐标近似 |
 | 仿真部署 | [闭环 Rollout](simulation-deployment.md) | checkpoint、动作处理、安全门、终止、输出与排错 |
 | Elfin 策略控制 | [ServoP 本地与远程部署](elfin-policy-deployment.md) | `test_elfin_control`、`lerobot-rollout` 本地/RTC 部署与 GPU 服务端远程分离部署 |
+| 真机强化学习 V1 | [pipe_top 真机 FlexRLT 定稿](flexrlt-real-v1.md) | 当前首版的范围、统一推理、回放归属与真机验收条件 |
+| 真机强化学习扩展 | [多任务 FlexRLT 扩展设计](flexrlt-real-implementation.md) | 结构化动作、多任务联合训练与后续扩展 |
 | ACT | [ACT 基线](act-pipeline.md) | 数据契约、训练、离线评估和仿真部署 |
 | SmolVLA | [SmolVLA 基线](smolvla-pipeline.md) | 官方模型接入、恢复训练和多任务部署 |
 | π0 / π0.5 | [π0 系列](pi-pipeline.md) | LoRA、A100 配置、训练和部署 |
