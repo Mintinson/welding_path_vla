@@ -240,11 +240,8 @@ def test_wrist_camera_table_brightness_remains_readable() -> None:
             [1.914891, 0.429071, 2.304289, -0.651702, 0.621532, 1.219920]
         )
         simulation.set_joint_position(reference_joint_position)
-        image = simulation.robosuite_sim.render(
-            camera_name=config.camera.wrist_name,
-            width=config.camera.width,
-            height=config.camera.height,
-        )[::-1]
+        # 通过采集入口切换光心，确保计算的是该腕部姿态对应的反光。
+        image = simulation.observe()["wrist_image"]
         segmentation = simulation.robosuite_sim.render(
             camera_name=config.camera.wrist_name,
             width=config.camera.width,
@@ -256,7 +253,11 @@ def test_wrist_camera_table_brightness_remains_readable() -> None:
             segmentation[..., 1] == table_id
         )
         luminance = image @ np.array([0.2126, 0.7152, 0.0722])
-        assert 90 <= float(luminance[table_mask].mean()) <= 150
+        # 实拍腕部 12 帧的桌面均值约 156，P95 约 218；保留亮带和孔沿的细节。
+        surface = luminance[table_mask]
+        assert 130 <= surface.mean() <= 180
+        assert 183 <= np.percentile(surface, 95) <= 245
+        assert np.mean(surface >= 250) < 0.04
     finally:
         simulation.close()
 
@@ -483,9 +484,13 @@ def test_pipe_task_randomization_is_bounded_and_reproducible() -> None:
     samples = [sample_task_config(config, np.random.default_rng(seed)) for seed in range(32)]
     directions = {sample.task.direction for sample in samples}
     geometric_starts = [
-        (sample.task.arc_start_deg
-        - (sample.task.arc_sweep_deg if sample.task.direction == "reverse" else 0)
-        + 180) % 360 - 180
+        (
+            sample.task.arc_start_deg
+            - (sample.task.arc_sweep_deg if sample.task.direction == "reverse" else 0)
+            + 180
+        )
+        % 360
+        - 180
         for sample in samples
     ]
     forward = [sample for sample in samples if sample.task.direction == "forward"]
@@ -589,7 +594,12 @@ def test_workpiece_randomization_stays_on_table_and_uses_plausible_appearance(
         table_top = center[2] + half[2]
         assert position[2] + simulation.workpiece.bottom_offset[2] >= table_top - 1e-9
         colors = simulation.mj_model.geom_rgba[simulation.workpiece_visual_geom_ids, :3]
-        assert np.all((colors >= 0.18) & (colors <= 0.72))
+        if config.scene.pipe_top_calibrated:
+            # 实拍氧化管壁的蓝通道较暗，钢板应始终比圆管亮。
+            assert np.all((colors >= 0.075) & (colors <= 0.55))
+            assert colors[0].min() > colors[1:].max()
+        else:
+            assert np.all((colors >= 0.18) & (colors <= 0.72))
         assert simulation.scene_randomization_parameters["light_scale"] >= 0.75
         assert simulation.scene_randomization_parameters["light_scale"] <= 1.25
         assert 1 <= simulation.scene_randomization_parameters["light_count"] <= 2
@@ -882,7 +892,7 @@ def test_trihedral_horizontal_expert_tracks_both_lines_without_reapproach() -> N
     ("config_path", "seam_ids"),
     [
         ("configs/pipe_bottom.yaml", ("pipe_bottom", "pipe_top")),
-        ("configs/pipe_top.yaml", ("pipe_bottom", "pipe_top")),
+        ("configs/deploy/smolvla_pipe_top.yaml", ("pipe_bottom", "pipe_top")),
         (
             "configs/trihedral_horizontal.yaml",
             ("horizontal_pair", "vertical_corner"),
@@ -1175,8 +1185,8 @@ def test_pipe_top_reverse_group_has_continuous_plan() -> None:
     config = sample_episode_task_config(base, 0)
 
     assert config.task.direction == "reverse"
-    assert config.task.travel_angle_deg > 0
-    assert config.task.tool_roll_deg > 150
+    assert config.task.travel_angle_deg == 0
+    assert config.task.fixed_tcp_rpy_deg is not None
 
     simulation = WeldingEnv(config, camera_observations=False, ignore_done=True)
     try:

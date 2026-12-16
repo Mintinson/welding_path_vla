@@ -73,9 +73,9 @@ def test_pipe_bottom_keeps_bidirectional_low_speed_welding() -> None:
     assert config.task.speed_mps + config.randomization.speed_range_mps <= 0.005
 
 
-def test_pipe_top_keeps_bidirectional_moderate_speed_welding() -> None:
+def test_legacy_pipe_top_keeps_bidirectional_moderate_speed_welding() -> None:
     """上圆弧应均衡采集双向任务，并把焊接速度限制在 10–20 mm/s。"""
-    config = AppConfig.load("configs/pipe_top.yaml")
+    config = AppConfig.load("configs/deploy/smolvla_pipe_top.yaml")
 
     assert config.randomization.reverse_probability == pytest.approx(0.5)
     assert config.task.speed_mps == pytest.approx(0.015)
@@ -135,7 +135,8 @@ def test_collection_randomizes_only_welding_speed_and_keeps_full_orientation(pat
     assert config.randomization.approach_speed_range_mps == 0
     assert config.randomization.retreat_speed_range_mps == 0
     assert config.randomization.reverse_probability == pytest.approx(0.5)
-    assert config.randomization.xy_m == pytest.approx(0.2)
+    expected_xy = 0.255 if path == "configs/pipe_top.yaml" else 0.2
+    assert config.randomization.xy_m == pytest.approx(expected_xy)
 
 
 @pytest.mark.parametrize(

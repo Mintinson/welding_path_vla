@@ -309,6 +309,9 @@ class WorkpieceObject(MujocoObject):
         Args:
             body: 接收焊缝渲染 geom 的工件 body。
         """
+        if self.config.scene.pipe_top_calibrated:
+            # 真机采集为无弧示教，避免在图像里泄漏目标和进度。
+            return
         for task in self.visual_tasks():
             seam = self.seam(np.zeros(3), np.eye(3), task)
             progress_ranges = (
@@ -478,6 +481,11 @@ class WorkpieceObject(MujocoObject):
             else plate_half_height + workpiece.pipe_height_m
         )
         sweep = np.radians(abs(task.arc_sweep_deg))
+        start = np.radians(task.arc_start_deg)
+        if self.config.scene.pipe_top_calibrated:
+            # 真机标签 0 (forward) 从 +Z 俯视为顺时针，起点不随方板旋转。
+            sweep = -sweep
+            start -= np.arctan2(rotation[1, 0], rotation[0, 0])
         if task.direction == "reverse":
             sweep = -sweep
         return CircularSeamPath(
@@ -486,7 +494,7 @@ class WorkpieceObject(MujocoObject):
             rotation,
             workpiece.pipe_outer_radius_m,
             height,
-            np.radians(task.arc_start_deg),
+            start,
             sweep,
             work_angle,
             task.tcp_clearance_m,
