@@ -416,3 +416,60 @@ def test_benchmark_cli_accepts_draccus_rtc_mode_off(monkeypatch) -> None:
     parsed = draccus.parse(cli_mod.BenchmarkInferenceConfig, args=["--rtc_mode=off"])
     plan = resolve_rtc_plan(None, mode=parsed.rtc_mode)
     assert plan.mode == "off" and not plan.enabled
+
+
+def test_real_replay_stops_before_wrap_and_keeps_raw_timings() -> None:
+    """一条轨迹只测完整的步幅，不能把末帧接回首帧后继续算真值误差。"""
+    runtime = FakeGuidedRuntime(sleep_s=0)
+    observations = make_synthetic_observations(runtime.runtime_info(), TaskConfig(), 13, 30)
+    result = run_benchmark(
+        runtime, observations, num_iters=10, warmup_iters=2, gt_actions=np.zeros((13, 3)), seed=None
+    )
+    assert result.num_iters == result.e2e_ms.count == len(result.samples_ms) == 2
+    assert len(result.warmup_ms) == 2
+    assert result.e2e_ms.p95 == pytest.approx(np.percentile(result.samples_ms, 95))
+    assert result.tuning.chunks == 2
+
+
+def test_benchmark_rejects_nonfinite_actions(monkeypatch) -> None:
+    """模型产生 NaN 时不能报告一次有效推理。"""
+    runtime = FakeGuidedRuntime(sleep_s=0)
+    observations = make_synthetic_observations(runtime.runtime_info(), TaskConfig(), 8, 30)
+    monkeypatch.setattr(runtime, "predict_absolute_chunk", lambda obs: np.full((6, 9), np.nan))
+    with pytest.raises(ValueError, match="Non-finite"):
+        run_benchmark(runtime, observations, num_iters=1, warmup_iters=0, seed=None)
+
+
+def test_benchmark_rejects_unavailable_precision(monkeypatch) -> None:
+    """原生部署精度参数不应让 float16 静默回落到默认参数类型。"""
+    monkeypatch.syspath_prepend("scripts")
+    cli = import_module("benchmark_inference")
+    config = cli.BenchmarkInferenceConfig(inference_dtype="float16")
+    app = cli.AppConfig.load(Path("configs/real_deploy_pipe_top.yaml"))
+    with pytest.raises(ValueError, match="float32 or bfloat16"):
+        cli.load_benchmark_runtime(config, app)
+
+
+def test_guided_warmup_matches_explicit_delay(monkeypatch) -> None:
+    """预热与正式采样应使用相同的显式延迟，首块均无历史。"""
+    runtime = FakeGuidedRuntime(sleep_s=0)
+    observations = make_synthetic_observations(runtime.runtime_info(), TaskConfig(), 8, 30)
+    delays = []
+    original = runtime.predict_rtc_chunk
+
+    def record_delay(obs, **kwargs):
+        delays.append(kwargs["inference_delay"])
+        return original(obs, **kwargs)
+
+    monkeypatch.setattr(runtime, "predict_rtc_chunk", record_delay)
+    run_benchmark(
+        runtime,
+        observations,
+        rtc_mode="guided",
+        warmup_iters=3,
+        num_iters=2,
+        execution_horizon=6,
+        simulated_delay=3,
+        seed=None,
+    )
+    assert delays == [0, 3, 3, 0, 3]

@@ -37,6 +37,7 @@ class BenchmarkInferenceConfig:
         flow_num_samples: 可选 Flow 多样本平均份数覆盖。
         use_torch_compile: 本地部署时是否对模型应用 ``torch.compile``。
         compile_mode: ``torch.compile`` 模式（RTX 4060 推荐 ``default``）。
+        track_rtc_debug: 记录引导梯度诊断，会影响计时，默认关闭。
         rtc_mode: RTC 模式（``off``/``guided``/``trained``）；留空沿用 YAML ``deployment.rtc``。
         rtc: 兼容旧版开关，传 ``--rtc=true`` 会触发废弃警告并默认落到 ``guided``。
         execution_horizon: RTC 前缀引导窗口长度（步数）。
@@ -46,7 +47,7 @@ class BenchmarkInferenceConfig:
         sweep_schedules: 逗号分隔的衰减策略扫描列表（如 ``"EXP,LINEAR,ONES,ZEROS"``）。
         fps: 目标控制频率（Hz），用于把毫秒延迟换算为延迟步数并推导推荐参数。
         warmup_iters: 预热轮次（不计入统计）。
-        num_iters: 正式采样轮次（建议 15~30 轮获得稳定 P95）。
+        num_iters: 正式采样轮次上限；短回合仅保留完整步幅，尾部延迟宜多次长测。
         simulated_delay: 可选固定模拟延迟步数；留空时自动取预热中位延迟对应步数。
         stride: 可选相邻两次预测之间推进的动作步数；留空自动按 ``n_action_steps`` 确定。
         dataset_root: 可选本地 LeRobot 数据集目录；提供后用真实帧评测并输出真值跟踪误差。
@@ -72,6 +73,7 @@ class BenchmarkInferenceConfig:
     flow_num_samples: int | None = None
     use_torch_compile: bool = False
     compile_mode: str = "default"
+    track_rtc_debug: bool = False
     rtc_mode: str | None = None
     rtc: bool = False
     execution_horizon: int | None = None
@@ -112,6 +114,8 @@ def parse_csv_strings(raw: str | None, fallback: str) -> list[str]:
 def load_benchmark_runtime(config: BenchmarkInferenceConfig, app: AppConfig) -> Any:
     """按参数加载本地运行时（含可选 ``torch.compile``）或远端代理客户端。"""
     remote_url = config.remote_url or app.deployment.remote_url
+    if config.use_torch_compile and (remote_url or app.policy.family == "sla"):
+        raise ValueError("torch.compile requires a local PyTorch policy")
     if remote_url:
         from welding_path_vla.policies.remote import RemoteLeRobotRuntime
 
@@ -146,6 +150,9 @@ def load_benchmark_runtime(config: BenchmarkInferenceConfig, app: AppConfig) -> 
             random_weights=True,
         )
 
+    # 共享的 LeRobot 运行时只对 bfloat16 做降精度。拒绝静默回落到 FP32。
+    if app.policy.family != "sla" and config.inference_dtype not in (None, "float32", "bfloat16"):
+        raise ValueError("Use float32 or bfloat16 here. For SmolVLA FP16 use benchmark_smolvla.py")
     pipeline = get_policy_pipeline(app.policy.family)
 
     checkpoint = config.checkpoint or app.policy.checkpoint
@@ -163,6 +170,9 @@ def load_benchmark_runtime(config: BenchmarkInferenceConfig, app: AppConfig) -> 
         flow_noise_scale=config.flow_noise_scale,
         flow_num_samples=config.flow_num_samples,
     )
+    if config.inference_dtype == "float32" and app.policy.family == "smolvla":
+        # SmolVLM 初始化可能保留 BF16 参数，显式 FP32 对照必须转换整个策略。
+        runtime.policy.float()
     if config.use_torch_compile and hasattr(runtime, "policy"):
         import torch
 
@@ -179,6 +189,8 @@ def load_benchmark_runtime(config: BenchmarkInferenceConfig, app: AppConfig) -> 
 @cli
 def main(config: BenchmarkInferenceConfig) -> None:
     """加载策略或远端连接，执行单组或扫描基准评测并打印易读报告。"""
+    if config.num_iters < 1 or (config.stride is not None and config.stride < 1):
+        raise ValueError("num_iters and stride must be positive")
     app = AppConfig.load(config.app_config)
     rtc_plan = resolve_rtc_plan(
         app.deployment.rtc,
@@ -217,7 +229,9 @@ def main(config: BenchmarkInferenceConfig) -> None:
     runtime = load_benchmark_runtime(config, app)
     try:
         info = runtime.runtime_info()
-        frame_budget = max(config.warmup_iters + config.num_iters * int(info["chunk_size"]), 64)
+        # 真实回放按换块间隔推进，只需为最后一个预测保留一个动作块的标签。
+        stride = config.stride or int(info["n_action_steps"])
+        frame_budget = (config.num_iters - 1) * stride + int(info["chunk_size"])
         gt_actions = None
         if config.dataset_root is not None:
             observations, gt_actions = load_dataset_observations(
@@ -241,14 +255,8 @@ def main(config: BenchmarkInferenceConfig) -> None:
             source_label = "synthetic"
 
         sweep_results: list[BenchmarkResult] = []
-        for idx, schedule in enumerate(schedules):
-            for w_idx, weight in enumerate(weights):
-                # Sweep 后续组合可减少预热轮次，加快对比速度。
-                warmup = (
-                    config.warmup_iters
-                    if (idx == 0 and w_idx == 0)
-                    else min(1, config.warmup_iters)
-                )
+        for schedule in schedules:
+            for weight in weights:
                 sweep_results.append(
                     run_benchmark(
                         runtime,
@@ -258,7 +266,9 @@ def main(config: BenchmarkInferenceConfig) -> None:
                         max_guidance_weight=weight,
                         prefix_attention_schedule=schedule,
                         fps=config.fps,
-                        warmup_iters=warmup,
+                        warmup_iters=config.warmup_iters,
+                        track_rtc_debug=config.track_rtc_debug,
+                        compile_mode=config.compile_mode if config.use_torch_compile else None,
                         num_iters=config.num_iters,
                         simulated_delay=config.simulated_delay,
                         stride=config.stride,

@@ -105,6 +105,13 @@ class BenchmarkResult:
     num_iters: int
     throughput_hz: float
     e2e_ms: LatencySummary
+    # 预热与正式样本独立保存，便于核对首帧编译、偶发抖动和稳态分位数。
+    warmup_ms: list[float] = field(default_factory=list)
+    samples_ms: list[float] = field(default_factory=list)
+    inference_dtype: str | None = None
+    parameter_dtypes: list[str] = field(default_factory=list)
+    compile_mode: str | None = None
+    inference_steps: int | None = None
     remote_stages_ms: dict[str, LatencySummary] = field(default_factory=dict)
     health_ping_ms: LatencySummary | None = None
     request_kb_mean: float | None = None
@@ -318,7 +325,10 @@ def recommend_rtc_params(
             notes=notes,
         )
 
-    # guided 或 off 模式下同样给出 IT-RTC 推荐参数便于评估切换收益。
+    if rtc_mode == "off":
+        notes.append(
+            "RTC disabled. This estimate excludes guidance cost. Benchmark guided mode separately."
+        )
     feasible = delay_p95 < chunk_size - 2
     if feasible:
         rec_horizon = min(chunk_size - 2, max(delay_p95 + 6, delay_max + 2))
@@ -487,9 +497,7 @@ def compute_tuning_metrics(
         simulated_delay=simulated_delay,
         stride=stride,
         seam_pos_jump_mean_mm=seam_mean,
-        seam_pos_jump_p95_mm=(
-            float(np.percentile(seam_pos_jumps, 95)) if seam_pos_jumps else None
-        ),
+        seam_pos_jump_p95_mm=(float(np.percentile(seam_pos_jumps, 95)) if seam_pos_jumps else None),
         seam_pos_jump_max_mm=float(np.max(seam_pos_jumps)) if seam_pos_jumps else None,
         seam_rot_jump_mean_deg=float(np.mean(seam_rot_jumps)) if seam_rot_jumps else None,
         seam_rot_jump_max_deg=float(np.max(seam_rot_jumps)) if seam_rot_jumps else None,
@@ -543,9 +551,14 @@ def run_benchmark(
     gt_actions: np.ndarray | None = None,
     observation_source: str = "synthetic",
     track_rtc_debug: bool = True,
+    compile_mode: str | None = None,
     seed: int | None = 0,
 ) -> BenchmarkResult:
     """在本地或远端运行时上执行完整预热、分阶段计时采样与 RTC 调参指标采集。"""
+    if num_iters < 1 or warmup_iters < 0 or fps <= 0 or not observations:
+        raise ValueError(
+            "Require observations, positive num_iters and fps, and nonnegative warmup_iters"
+        )
     info = runtime.runtime_info()
     is_remote = hasattr(runtime, "last_timing")
     chunk_size = int(info.get("chunk_size", 30))
@@ -554,20 +567,6 @@ def run_benchmark(
     rtc_supported = bool(info.get("rtc_supported", False))
 
     jax_local = not is_remote and is_jax_runtime(runtime)
-    if seed is not None:
-        seed_fn = getattr(runtime, "seed_inference", None)
-        if callable(seed_fn):
-            seed_fn(seed)
-        if not jax_local:
-            try:
-                import torch
-
-                torch.manual_seed(seed)
-                if torch.cuda.is_available():
-                    torch.cuda.manual_seed_all(seed)
-            except ImportError:
-                pass
-
     plan = resolve_rtc_plan(
         None,
         mode=rtc_mode,
@@ -589,19 +588,16 @@ def run_benchmark(
     runtime.reset()
     health_ping = measure_health_ping(runtime) if is_remote else None
 
-    # 重置 PyTorch CUDA 峰值显存统计；JAX 路径直接读取设备级峰值，避免额外创建 Torch 上下文。
     device_name = str(info.get("device", getattr(runtime, "device", "unknown")))
-    if not is_remote and not jax_local and device_name.startswith("cuda"):
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats(torch.device(device_name))
 
     # 预热阶段同时覆盖无前缀与带前缀图，并用于估算默认 simulated_delay。
     warmup_latencies: list[float] = []
     warmup_prev_abs: Any = None
     warmup_prev_orig: Any = None
+    # 固定模拟延迟时，预热也使用正式值，避免按 Python 整数特化后在首个带前缀样本重编译。
     warmup_delay = 1 if (plan.enabled and (not plan.trained or max_delay >= 1)) else 0
+    if simulated_delay is not None:
+        warmup_delay = max(0, int(simulated_delay))
     for idx in range(max(0, warmup_iters)):
         obs = observations[idx % len(observations)]
         sync_accelerator(runtime)
@@ -620,6 +616,27 @@ def run_benchmark(
         sync_accelerator(runtime)
         warmup_latencies.append((perf_counter() - started) * 1000.0)
 
+    # 正式测量从干净的策略队列和历史开始，显存峰值不计入编译临时张量。
+    runtime.reset()
+    if seed is not None:
+        seed_fn = getattr(runtime, "seed_inference", None)
+        if callable(seed_fn):
+            seed_fn(seed)
+        if not jax_local:
+            try:
+                import torch
+
+                torch.manual_seed(seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(seed)
+            except ImportError:
+                pass
+
+    if not is_remote and not jax_local and device_name.startswith("cuda"):
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats(torch.device(device_name))
     # 清除预热期 debug tracker 数据，保证统计只来自正式测试轮次。
     policy = getattr(runtime, "policy", None)
     processor = getattr(policy, "rtc_processor", None)
@@ -629,7 +646,9 @@ def run_benchmark(
     if simulated_delay is not None:
         effective_delay = max(0, int(simulated_delay))
     elif plan.enabled and warmup_latencies:
-        estimated = max(1, math.ceil(float(np.median(warmup_latencies)) / 1000.0 * fps))
+        # 首次无前缀且可能触发编译，优先使用后续带前缀的耗时。
+        guided_times = warmup_latencies[1:] or warmup_latencies
+        estimated = max(1, math.ceil(float(np.median(guided_times)) / 1000.0 * fps))
         cap = max_delay if plan.trained else max(1, execution_horizon - 1)
         effective_delay = min(estimated, cap)
     else:
@@ -644,6 +663,18 @@ def run_benchmark(
             else n_action_steps
         )
     )
+
+    if not 1 <= effective_stride <= (chunk_size if plan.enabled else n_action_steps):
+        raise ValueError("stride exceeds available actions or is not positive")
+    if plan.enabled and (effective_delay < 0 or effective_stride + effective_delay > chunk_size):
+        raise ValueError("RTC stride and delay must fit in one chunk")
+    # 回放不能从末帧绕回首帧，否则换块跳变和真值误差会失去时间对齐。
+    if gt_actions is not None:
+        available = min(len(observations), len(gt_actions))
+        full_chunks = (available - (effective_delay if plan.enabled else 0)) // effective_stride
+        if full_chunks < 1:
+            raise ValueError("Episode too short for a complete benchmark stride")
+        num_iters = min(num_iters, full_chunks)
 
     e2e_samples: list[float] = []
     stage_buckets: dict[str, list[float]] = {
@@ -662,7 +693,7 @@ def run_benchmark(
     prev_abs: Any = None
     prev_orig: Any = None
     cursor = 0
-    for idx in range(max(1, num_iters)):
+    for idx in range(num_iters):
         obs = observations[cursor % len(observations)]
         sync_accelerator(runtime)
         started = perf_counter()
@@ -688,13 +719,15 @@ def run_benchmark(
                 prev_abs = abs_chunk[effective_stride:]
                 prev_orig = orig[effective_stride:]
             else:
-                prev_abs = abs_chunk
-                prev_orig = orig
+                prev_abs = None
+                prev_orig = None
         else:
             abs_chunk = runtime.predict_absolute_chunk(obs)
             sync_accelerator(runtime)
             elapsed_ms = (perf_counter() - started) * 1000.0
             predicted_chunks.append(np.asarray(abs_chunk, dtype=np.float64))
+        if not np.isfinite(predicted_chunks[-1]).all():
+            raise ValueError(f"Non-finite action in benchmark iteration {idx}")
         e2e_samples.append(elapsed_ms)
         if is_remote and runtime.last_timing:
             timing = runtime.last_timing
@@ -730,6 +763,10 @@ def run_benchmark(
         rtc_mode=plan.mode,
         rtc_training_max_delay=max_delay,
     )
+    # 区分用户请求的精度与权重实际类型，避免将混合权重误报为全 FP32。
+    parameters = getattr(policy, "parameters", None)
+    dtypes = sorted({str(p.dtype) for p in parameters()}) if callable(parameters) else []
+    policy_config = getattr(policy, "config", None)
     return BenchmarkResult(
         deployment="remote" if is_remote else "local",
         policy_type=str(info.get("policy_type", "unknown")),
@@ -748,6 +785,14 @@ def run_benchmark(
         num_iters=num_iters,
         throughput_hz=throughput,
         e2e_ms=e2e_summary,
+        warmup_ms=warmup_latencies,
+        samples_ms=e2e_samples,
+        inference_dtype=info.get("inference_dtype"),
+        parameter_dtypes=dtypes,
+        compile_mode=compile_mode,
+        inference_steps=getattr(
+            policy_config, "num_steps", getattr(policy_config, "num_inference_steps", None)
+        ),
         remote_stages_ms=remote_stages,
         health_ping_ms=health_ping,
         request_kb_mean=float(np.mean(req_bytes_list)) / 1024.0 if req_bytes_list else None,
@@ -787,6 +832,11 @@ def format_benchmark_report(
         f"  观测与采样   : source={result.observation_source}, "
         f"warmup={result.warmup_iters}, iters={result.num_iters}",
     ]
+    if result.parameter_dtypes:
+        lines.append(
+            f"  Parameters: {', '.join(result.parameter_dtypes)} | "
+            f"compile: {result.compile_mode or 'off'} | steps: {result.inference_steps}"
+        )
     if result.peak_vram_mb is not None:
         lines.append(f"  峰值显存     : {result.peak_vram_mb:.1f} MB")
 
@@ -839,10 +889,15 @@ def format_benchmark_report(
         )
         lines.append(f"  {thin}")
         lines.append(
-            f"  {'Local E2E (ms)':<20} {e2e.mean:8.2f} {e2e.std:8.2f} {e2e.min:8.2f} "
+            f"  {'Policy call (ms)':<20} {e2e.mean:8.2f} {e2e.std:8.2f} {e2e.min:8.2f} "
             f"{e2e.p50:8.2f} {e2e.p90:8.2f} {e2e.p95:8.2f} {e2e.p99:8.2f} {e2e.max:8.2f}"
         )
         lines.append(f"  吞吐量: {result.throughput_hz:.2f} chunks/s")
+        lines.append(
+            "  In-memory observation to CPU actions. Excludes video decoding and robot I/O."
+        )
+        if result.warmup_ms:
+            lines.append(f"  First warmup call: {result.warmup_ms[0]:.2f} ms")
 
     # 2. RTC 延迟步数与自动推荐配置
     rec = result.recommendation

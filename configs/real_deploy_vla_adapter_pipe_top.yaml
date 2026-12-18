@@ -2,7 +2,7 @@ includes:
   - deploy/vla_adapter_pipe_top.yaml
 
 policy:
-  checkpoint: outputs/train/vla_adapter_flow_real_pipe_top_full/025000/pretrained_model
+  checkpoint: outputs/train/vla_adapter_flow_real_pipe_top_full/040000/pretrained_model
   action_steps: 8
 
 deployment:
