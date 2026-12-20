@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import inspect
 import json
 import shutil
 import tempfile
@@ -252,10 +253,13 @@ def save_checkpoint(root, step, params, train_state, assets):
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
     # 保留设备分片供 Orbax 直接序列化，避免在主机拼接整棵参数树。
-    handler = ocp.PyTreeCheckpointHandler(save_concurrent_gb=4)
+    # Orbax 0.12.8 在处理器上配置锁页内存传输，旧版在单次保存参数中配置。
+    transfer = {"enable_pinned_host_transfer": True}
+    per_save = "enable_pinned_host_transfer" in inspect.signature(ocp.args.PyTreeSave).parameters
+    handler = ocp.PyTreeCheckpointHandler(save_concurrent_gb=4, **({} if per_save else transfer))
     with ocp.Checkpointer(handler) as checkpointer:
         args = ocp.args.PyTreeSave(
-            {"params": params.to_pure_dict()}, enable_pinned_host_transfer=True
+            {"params": params.to_pure_dict()}, **(transfer if per_save else {})
         )
         checkpointer.save(staging / "params", args=args)
         save_train_state(checkpointer, staging / "train_state", train_state)
