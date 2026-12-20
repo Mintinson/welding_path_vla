@@ -23,6 +23,8 @@ class Pi0Config(_model.BaseModelConfig):
     action_expert_variant: _gemma.Variant = "gemma_300m"
     # 解冻 SigLIP 参数；默认冻结以保留现有实验的训练配方。
     train_vision_encoder: bool = False
+    # 仅更新动作专家及动作和时间投影。
+    action_expert_only: bool = False
 
     # Set the model specific defaults.
     action_dim: int = 32
@@ -92,6 +94,11 @@ class Pi0Config(_model.BaseModelConfig):
         has_lora = False
         gemma_params_filter = nnx_utils.PathRegex(".*llm.*")
         action_expert_params_filter = nnx_utils.PathRegex(".*llm.*_1.*")
+        if self.action_expert_only:
+            # Gemma 中后缀 _1 标记动作专家，顶部投影负责动作及时间条件。
+            projections = nnx_utils.PathRegex("(action_.*|time_mlp_.*|state_proj)/.*")
+            return nnx.Not(nnx.Any(action_expert_params_filter, projections))
+
         if "lora" in self.paligemma_variant:
             filters.append(
                 gemma_params_filter,

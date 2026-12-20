@@ -32,14 +32,16 @@ def model_config(policy):
 
     parameters = policy.get("parameters", {})
     mode = parameters.get("finetune_mode", "lora")
-    if mode not in ("lora", "full"):
-        raise ValueError("SLA finetune_mode must be lora or full")
+    if mode not in ("lora", "full", "action_expert"):
+        raise ValueError("SLA finetune_mode must be lora, full or action_expert")
 
     return Pi0Config(
         pi05=True,
-        paligemma_variant="gemma_2b" if mode == "full" else "gemma_2b_lora",
+        paligemma_variant="gemma_2b_lora" if mode == "lora" else "gemma_2b",
         action_expert_variant="gemma_300m",
-        train_vision_encoder=mode == "full" or parameters.get("train_vision_encoder", False),
+        train_vision_encoder=mode == "full"
+        or (mode == "lora" and parameters.get("train_vision_encoder", False)),
+        action_expert_only=mode == "action_expert",
         action_dim=32,
         action_horizon=policy["action_horizon"],
         rtc_training_max_delay=parameters.get("rtc_training_max_delay", 0),

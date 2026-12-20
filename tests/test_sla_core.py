@@ -215,7 +215,7 @@ def test_local_tokenizer_uses_thirteen_state_values(tmp_path):
     assert not np.any(tokens[~valid])
 
 
-@pytest.mark.parametrize("mode", ["lora", "full"])
+@pytest.mark.parametrize("mode", ["lora", "full", "action_expert"])
 def test_real_checkpoint_shapes_match_vendored_model(mode):
     """仅 trace 完整 Pi0.5，用 Orbax 元数据核对真实权重，不分配大参数。"""
     from pathlib import Path
@@ -245,6 +245,16 @@ def test_real_checkpoint_shapes_match_vendored_model(mode):
         assert not missing
         assert not jax.tree.leaves(state.filter(config.get_freeze_filter()))
         assert sum(value.size for value in expected.values()) == 3_353_433_872
+    elif mode == "action_expert":
+        assert not missing
+        trainable = state.filter(nnx.All(nnx.Param, nnx.Not(config.get_freeze_filter())))
+        assert sum(value.size for value in jax.tree.leaves(trainable)) == 430_098_464
+        names = traverse_util.flatten_dict(trainable.to_pure_dict(), sep="/")
+        assert all(
+            (name.startswith("PaliGemma/llm/") and "_1/" in name)
+            or name.startswith(("action_in_proj/", "action_out_proj/", "time_mlp_"))
+            for name in names
+        )
     else:
         assert missing and all("lora" in key for key in missing)
     assert extra and all(key.startswith("align_projector/") for key in extra)
