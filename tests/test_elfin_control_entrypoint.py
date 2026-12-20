@@ -1444,3 +1444,70 @@ def test_trained_rtc_checks_recovery_after_rejecting_last_three_queued_actions()
     engine.infer_once(raw_observation(32, 3.4), queue, tracker, 1 / 30)
     assert queue.empty()
     assert engine.telemetry[-1].discard_reason.startswith("recovery_guard:measured_tcp:")
+
+
+def test_rtc_engine_accepts_numpy_chunks_from_sla_runtime():
+    """本地 SLA(JAX) 返回 NumPy 动作块时，RTC 预热与队列合并应自动转为 Tensor。"""
+    import numpy as np
+    from lerobot.policies.rtc import ActionQueue, LatencyTracker
+    from lerobot_robot_welding.rollout import WeldingRTCInferenceEngine
+
+    from welding_path_vla.core.config import TaskConfig
+    from welding_path_vla.policies.rtc import make_rtc_config
+
+    task = TaskConfig(task_id="pipe_top", direction="reverse")
+    rtc = make_rtc_config(
+        "guided", execution_horizon=15, max_guidance_weight=10.0, prefix_attention_schedule="EXP"
+    )
+    seen_prev: list[bool] = []
+
+    class NumpySLARuntime:
+        def runtime_info(self):
+            return {"policy_type": "sla", "chunk_size": 30, "rtc_training_max_delay": 0}
+
+        def reset(self):
+            pass
+
+        def predict_rtc_chunk(self, observation, *, prev_abs=None, prev_orig=None, **kwargs):
+            del observation, prev_orig, kwargs
+            seen_prev.append(prev_abs is not None)
+            orig = np.zeros((30, 9), dtype=np.float32)
+            abs_chunk = np.tile(
+                np.array([0.3, 0.0, 0.4, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float64),
+                (30, 1),
+            )
+            orig.setflags(write=False)
+            abs_chunk.setflags(write=False)
+            return orig, abs_chunk
+
+    robot = SimpleNamespace(cameras={}, task=task, servo=None)
+    keys = [f"{name}.pos" for name in ABSOLUTE_ACTION_NAMES]
+    hw_features = {
+        "observation.state": {
+            "dtype": "float32",
+            "shape": (13,),
+            "names": [f"s{i}" for i in range(13)],
+        }
+    }
+    raw_obs = {f"s{i}": 0.0 for i in range(13)}
+    raw_obs["s9"] = 1.0
+
+    engine = WeldingRTCInferenceEngine(
+        runtime=NumpySLARuntime(),
+        task=task.instruction,
+        robot=robot,
+        hw_features=hw_features,
+        keys=keys,
+        rtc_config=rtc,
+        fps=30.0,
+        queue_threshold=22,
+    )
+    engine.warmup_compile(raw_obs)
+    assert seen_prev == [False, True]
+
+    queue = ActionQueue(rtc)
+    engine.action_queue = queue
+    tracker = LatencyTracker()
+    engine.infer_once(raw_obs, queue, tracker, 1.0 / 30.0)
+    action = engine.get_action(None)
+    assert action is not None and action.shape == (9,)

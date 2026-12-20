@@ -758,6 +758,11 @@ class WeldingRTCInferenceEngine(InferenceEngine):
                 execution_horizon=self.rtc_config.execution_horizon,
                 pad_to_horizon=self.use_torch_compile,
             )
+            # 兼容 JAX（SLA）返回的只读 NumPy 数组，复制为可写 CPU Tensor 供队列与遥测使用。
+            if not isinstance(original, torch.Tensor):
+                original = torch.tensor(original, dtype=torch.float32)
+            if not isinstance(absolute, torch.Tensor):
+                absolute = torch.tensor(absolute, dtype=torch.float64)
             elapsed = perf_counter() - started
             if self.trained_rtc and delay > 0 and prev_abs is not None:
                 # 在交接安全检查与合并前先还原已承诺的世界系前缀，消除重锚定往返舍入误差。
