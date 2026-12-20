@@ -55,6 +55,8 @@ class TinyConfig:
 @pytest.mark.parametrize("mode", ["lora", "full"])
 def test_training_checkpoint_resume_matches_continuous(mode, tmp_path, monkeypatch):
     """间隔和末步 checkpoint 都可加载，恢复后与连续训练一致。"""
+    if mode == "full":
+        monkeypatch.setattr(checkpoint, "TRAIN_STATE_STREAM_BYTES", 12)
     monkeypatch.setattr(
         checkpoint, "model_config", lambda policy: TinyConfig(policy["parameters"]["finetune_mode"])
     )
@@ -118,8 +120,14 @@ def test_training_checkpoint_resume_matches_continuous(mode, tmp_path, monkeypat
     monkeypatch.setattr(checkpoint, "save_checkpoint", original_save)
     first = checkpoint.resolve_checkpoint(tmp_path / "resumed")
     assert first.name == "2"
-    state = ocp.PyTreeCheckpointer().restore(first / "train_state")
-    assert int(state["micro_batch"]) == 4
+    if mode == "full":
+        state_dir = first / "train_state"
+        assert len(list(state_dir.glob("*.npy"))) == json.loads(
+            (state_dir / "leaves.json").read_text()
+        )
+    else:
+        state = ocp.PyTreeCheckpointer().restore(first / "train_state")
+        assert int(state["micro_batch"]) == 4
     resumed = training.train(policy, replace(settings, resume=True))
     assert starts == [0, 4]
     resumed_masks = dropout_masks.copy()

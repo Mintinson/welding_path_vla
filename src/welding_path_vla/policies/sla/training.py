@@ -101,7 +101,6 @@ def train_model(policy, training):
     import jax.numpy as jnp
     import numpy as np
     import optax
-    import orbax.checkpoint as ocp
     from flax import nnx
 
     from .checkpoint import (
@@ -109,6 +108,7 @@ def train_model(policy, training):
         load_model,
         model_config,
         resolve_checkpoint,
+        restore_train_state,
         save_checkpoint,
         validate_checkpoint_storage,
     )
@@ -217,20 +217,11 @@ def train_model(policy, training):
     start, micro_batch = 0, 0
     if training.resume:
         template = {"optimizer": optimizer, "step": 0, "micro_batch": 0}
-        restore_args = jax.tree.map(
-            lambda value: (
-                ocp.ArrayRestoreArgs(sharding=value.sharding)
-                if isinstance(value, jax.Array)
-                else ocp.RestoreArgs()
-            ),
-            template,
-        )
         with phase("Restoring optimizer state, training step and data cursor"):
-            state = ocp.PyTreeCheckpointer().restore(
-                previous / "train_state", item=template, restore_args=restore_args
-            )
+            state = restore_train_state(previous / "train_state", template)
         optimizer, start = state["optimizer"], int(state["step"])
         micro_batch = int(state["micro_batch"])
+        del template, state
     tokenizer = make_tokenizer(assets["tokenizer_path"])
     iterator = batches(
         train_data, training.batch_size, training.num_workers, training.seed, micro_batch

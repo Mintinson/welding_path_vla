@@ -11,6 +11,8 @@ from pathlib import Path
 
 import numpy as np
 
+TRAIN_STATE_STREAM_BYTES = 2 * 2**30
+
 
 def validate_checkpoint_storage(root):
     """训练前检查 Orbax 所需文件锁，避免计算完成后才发现存储不兼容。"""
@@ -112,9 +114,88 @@ def initialize_model(policy, seed=0):
     return model, report
 
 
+def save_train_state(checkpointer, path, train_state):
+    """逐张量保存大型优化器状态，避免 Orbax 批量复制整棵树。"""
+    import jax
+
+    leaves = jax.tree.leaves(train_state)
+    if sum(getattr(leaf, "nbytes", 0) for leaf in leaves) <= TRAIN_STATE_STREAM_BYTES:
+        checkpointer.save(path, train_state)
+        return
+
+    path.mkdir()
+    # 直接读取 GPU 分片到同一块 CPU 缓冲，避免 JAX 为每个原数组保留主机副本。
+    gpu_leaves = [
+        leaf
+        for leaf in leaves
+        if isinstance(leaf, jax.Array)
+        and any(device.platform == "gpu" for device in leaf.devices())
+    ]
+    if gpu_leaves:
+        import torch
+
+        shard_bytes = max(
+            shard.data.nbytes for leaf in gpu_leaves for shard in leaf.addressable_shards
+        )
+        buffer = torch.empty(shard_bytes, dtype=torch.uint8, device="cpu")
+    gpu_ids = {id(leaf) for leaf in gpu_leaves}
+    for index, leaf in enumerate(leaves):
+        target = path / f"{index}.npy"
+        if id(leaf) in gpu_ids:
+            if not leaf.is_fully_addressable:
+                raise ValueError("SLA checkpoint streaming requires all optimizer shards locally")
+            mapped = np.lib.format.open_memmap(
+                target, mode="w+", dtype=np.uint8, shape=(leaf.nbytes,)
+            )
+            array = mapped.view(leaf.dtype).reshape(leaf.shape)
+            for shard in leaf.addressable_shards:
+                if shard.replica_id == 0:
+                    source = torch.from_dlpack(shard.data)
+                    staging = buffer[: shard.data.nbytes]
+                    staging.view(source.dtype).reshape(source.shape).copy_(source)
+                    array[shard.index] = staging.numpy().view(leaf.dtype).reshape(source.shape)
+            mapped.flush()
+            del array, mapped
+        elif isinstance(leaf, jax.Array):
+            # 按原始字节保存，保留完整精度和扩展 dtype。
+            np.save(target, np.asarray(leaf).reshape(-1).view(np.uint8), allow_pickle=False)
+        else:
+            np.save(target, leaf, allow_pickle=False)
+    (path / "leaves.json").write_text(json.dumps(len(leaves)))
+
+
+def restore_train_state(path, template):
+    """按优化器模板逐张量恢复，兼容既有 Orbax 状态。"""
+    import jax
+    import orbax.checkpoint as ocp
+
+    def restore_arg(value):
+        if isinstance(value, jax.Array):
+            return ocp.ArrayRestoreArgs(sharding=value.sharding)
+        return ocp.RestoreArgs()
+
+    manifest = path / "leaves.json"
+    if not manifest.is_file():
+        with ocp.PyTreeCheckpointer() as checkpointer:
+            restore_args = jax.tree.map(restore_arg, template)
+            return checkpointer.restore(path, item=template, restore_args=restore_args)
+
+    leaves, layout = jax.tree.flatten(template)
+    if json.loads(manifest.read_text()) != len(leaves):
+        raise ValueError("SLA checkpoint optimizer state does not match the template")
+    restored = []
+    for index, leaf in enumerate(leaves):
+        host = np.load(path / f"{index}.npy", mmap_mode="r", allow_pickle=False)
+        if isinstance(leaf, jax.Array):
+            value = host.view(leaf.dtype).reshape(leaf.shape)
+            restored.append(jax.device_put(value, leaf.sharding).block_until_ready())
+        else:
+            restored.append(host.item())
+    return jax.tree.unflatten(layout, restored)
+
+
 def save_checkpoint(root, step, params, train_state, assets):
     """原子提交当前步的 Orbax checkpoint，保留此前已保存的各步。"""
-    import jax
     import orbax.checkpoint as ocp
 
     target = Path(root).resolve() / str(step)
@@ -124,9 +205,14 @@ def save_checkpoint(root, step, params, train_state, assets):
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
-    checkpointer = ocp.PyTreeCheckpointer()
-    checkpointer.save(staging / "params", {"params": jax.device_get(params.to_pure_dict())})
-    checkpointer.save(staging / "train_state", jax.device_get(train_state))
+    # 保留设备分片供 Orbax 直接序列化，避免在主机拼接整棵参数树。
+    handler = ocp.PyTreeCheckpointHandler(save_concurrent_gb=4)
+    with ocp.Checkpointer(handler) as checkpointer:
+        args = ocp.args.PyTreeSave(
+            {"params": params.to_pure_dict()}, enable_pinned_host_transfer=True
+        )
+        checkpointer.save(staging / "params", args=args)
+        save_train_state(checkpointer, staging / "train_state", train_state)
     asset_dir = staging / "assets"
     asset_dir.mkdir()
     shutil.copyfile(assets["tokenizer_path"], asset_dir / "paligemma_tokenizer.model")
