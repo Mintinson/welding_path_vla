@@ -1,0 +1,60 @@
+# 基于冻结 VLA-Adapter 的 FlexRLT 仿真原型配置（默认面向 pipe_top，换任务只需改 app_config）。
+app_config: configs/deploy/vla_adapter_pipe_top.yaml
+base_checkpoint: outputs/train/vla_adapter_flow_real_pipe_top_full/040000/pretrained_model
+output_dir: outputs/flexrlt/vla_adapter_pipe_top_sim
+
+# 推理与特征提取设置（8 GB 显卡建议保持 bfloat16；flow_noise_scale=0.0 保证参考轨迹确定性平滑）。
+device: cuda
+inference_dtype: bfloat16
+inference_steps: 10
+flow_noise_scale: 0.0
+feature_mode: query_mean
+chunk_len: 10
+subsample_stride: 2
+feature_batch_size: 32
+critical_phase_only: false
+
+# 90D Chunk TD3+BC 网络与超参数（RL 头始终保持 FP32）。
+hidden_dims: [256, 256]
+z_proj_dim: 256
+gamma: 0.99
+tau: 0.005
+bc_weight: 1.0
+ref_dropout: 0.5
+explore_sigma: 0.08
+target_policy_noise: 0.05
+target_noise_clip: 0.15
+max_delta_std: 0.5
+action_clip_std: 8.0
+actor_lr: 1.0e-4
+critic_lr: 3.0e-4
+weight_decay: 1.0e-4
+grad_clip_norm: 10.0
+critic_actor_ratio: 2
+utd_ratio: 4
+batch_size: 256
+buffer_capacity: 100000
+
+# 纯在线 Warmup 与回合调度设置。
+warmup_episodes: 20
+warmup_critic_steps: 500
+total_episodes: 200
+max_steps_per_episode: null
+eval_interval: 25
+eval_episodes: 5
+eval_scene_bank: null
+save_interval: 25
+seed: 20260921
+
+# 单步焊接几何稠密奖励权重。
+reward:
+  progress_weight: 20.0
+  cte_weight: 50.0
+  cte_clip_m: 0.05
+  orientation_weight: 2.0
+  orientation_clip_rad: 0.5
+  speed_weight: 5.0
+  smoothness_weight: 2.0
+  clip_penalty: 0.2
+  completion_bonus: 10.0
+  failure_penalty: 10.0

@@ -70,6 +70,47 @@ def make_tokenizer(path: str | Path, max_len: int = 200) -> Any:
     return PaligemmaTokenizer(max_len=max_len, tokenizer_path=path)
 
 
+class SyntheticTokenizer:
+    """免词表文件的轻量占位 tokenizer，仅用于无 checkpoint 裸测延迟。
+
+    Args:
+        max_len: 提示词和离散状态的最大 token 数量。
+        vocab_size: 合法词表上限，保证生成的 token id 落在嵌入表范围内。
+    """
+
+    def __init__(self, max_len: int = 200, vocab_size: int = 256_000) -> None:
+        self.max_len = max_len
+        self.vocab_size = vocab_size
+
+    def tokenize(
+        self,
+        prompt: str,
+        state: np.ndarray | None = None,
+        *,
+        use_discrete_state_format: bool | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """将文本与离散状态稳定映射为与真实 prompt 长度相近的 token 序列。"""
+        del use_discrete_state_format
+        pieces = prompt.strip().split()
+        if state is not None:
+            discretized = np.digitize(state, bins=np.linspace(-1, 1, 257)[:-1]) - 1
+            pieces.extend(str(int(v)) for v in discretized)
+        ids = [2] + [1 + (sum(ord(ch) for ch in token) % (self.vocab_size - 2)) for token in pieces]
+        ids = ids[: self.max_len]
+        tokens = np.zeros(self.max_len, dtype=np.int32)
+        mask = np.zeros(self.max_len, dtype=bool)
+        tokens[: len(ids)] = ids
+        mask[: len(ids)] = True
+        return tokens, mask
+
+
+def resolve_tokenizer(path: str | Path | None, max_len: int = 200) -> Any:
+    """优先加载本地 SentencePiece 词表，缺失时回退到占位 tokenizer。"""
+    if path is not None and Path(path).is_file():
+        return make_tokenizer(path, max_len=max_len)
+    return SyntheticTokenizer(max_len=max_len)
+
+
 def resize_images_cpu(images, height=224, width=224):
     """在 CPU 使用等价的抗锯齿双线性缩放，返回 [B,C,H,W]、[0,1] 图像。"""
     import torch

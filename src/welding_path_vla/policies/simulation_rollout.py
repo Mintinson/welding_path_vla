@@ -508,6 +508,9 @@ def rollout_episode(
 
 def deployment_task_configs(config: AppConfig) -> tuple[AppConfig, ...]:
     """按 ``include_tasks`` 展开任务配置；空列表表示全部任务。"""
+    # 标定入口已包含完整任务，重复合并旧任务会覆盖实测起点和速度。
+    if config.scene.pipe_top_calibrated:
+        return (config,)
     task_ids = config.deployment.include_tasks or sorted(
         path.stem for path in TASK_CONFIG_DIR.glob("*.yaml")
     )

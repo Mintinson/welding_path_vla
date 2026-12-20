@@ -1,3 +1,83 @@
 includes:
   - base.yaml
   - tasks/pipe_top.yaml
+
+# elfin_welding_pipe_top_fix，世界系与 real_sessions 一致。相机参数为视频估计值。
+scene:
+  pipe_top_calibrated: true
+  table_center_m: [0.28, 0.0, 0.26]
+  table_half_size_m: [0.4, 0.6, 0.02]
+  workpiece_position_m: [0.36, 0.025, 0.2825]
+  global_camera_position_table_m: [0.592006, -0.054541, 0.804747]
+  global_camera_target_table_m: [0.467681, -0.062924, 0.648309]
+  global_camera_up_table: [-0.782567, -0.010362, 0.622480]
+
+camera:
+  render_gpu_device_id: 0
+  global_fovy_deg: 46.098
+  wrist_fovy_deg: 48.132
+  wrist_position_link6_m: [0.083770, -0.021195, 0.242076]
+  wrist_target_link6_m: [0.053606, -0.008385, 0.439373]
+  wrist_up_link6: [0.953370, -0.254466, 0.162275]
+
+robot:
+  model_id: elfin5pro_tcp_20261021
+  initial_joint_deg: [31.812, -7.073, 100.607, 36.865, 106.355, -133.406]
+  # 每个控制周期仅移动约 0.083 mm，避免沿用 0.5 mm 的 IK 死区。
+  ik_tolerance: 0.00001
+
+workpiece:
+  pipe_plate_size_m: [0.12, 0.12, 0.005]
+  pipe_outer_radius_m: 0.02825
+  pipe_wall_thickness_m: 0.00275
+  pipe_height_m: 0.0668
+  pipe_segments: 64
+
+task:
+  # 标称跟踪高度 353.8 mm，起点角和固定姿态均按世界系描述。
+  arc_start_deg: 91.0
+  tool_roll_deg: 0.0
+  fixed_tcp_rpy_deg: [0.0, 0.0, -47.41]
+  speed_mps: 0.01005
+  approach_speed_mps: 0.040
+  retreat_speed_mps: 0.030
+  staging_clearance_m: 0.047
+  approach_distance_m: 0.035
+  retreat_distance_m: 0.029
+
+randomization:
+  sample_pipe_top_profiles: true
+  xy_m: 0.255
+  x_range_m: [0.245, 0.460]
+  yaw_deg: 45.0
+  arc_start_range_deg: 9.0
+  work_angle_range_deg: 0.0
+  travel_angle_range_deg: 0.0
+  tool_roll_range_deg: 0.0
+  speed_range_mps: 0.0
+  # 扰动施加在真机六轴初态聚类中心附近。
+  joint_degs: [4, 3, 3, 4, 4, 5]
+  initial_joint1_range_deg: [8, 148]
+  initial_tcp_m: 0.01
+  recovery_probability: 0.0
+  task_group_size: 2
+  lighting_intensity_range: [0.95, 1.05]
+  lighting_count_range: [2, 2]
+  lighting_azimuth_range_deg: 5.0
+  lighting_elevation_range_deg: 3.0
+  background_color_jitter: 0.025
+  workpiece_color_jitter: 0.02
+  workpiece_finish_jitter: 0.008
+
+collection:
+  dataset_root: datasets/weldpath_pipe_top_calibrated_v2
+  workers: 1
+
+# 不加载旧的 100 mm 直径工件场景。
+deployment:
+  mode: random
+  include_tasks: [pipe_top]
+
+# 与真机 real_capture_contract 的 next_measured_tcp 对齐。
+policy:
+  action_source: executed

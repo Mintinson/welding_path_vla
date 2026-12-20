@@ -226,6 +226,7 @@ def collect_episode(config: AppConfig, episode_index: int, seed: int) -> Path:
                 "work_angle_deg": config.task.work_angle_deg,
                 "travel_angle_deg": config.task.travel_angle_deg,
                 "tool_roll_deg": config.task.tool_roll_deg,
+                "fixed_tcp_rpy_deg": config.task.fixed_tcp_rpy_deg,
                 "seam_length_m": config.task.seam_length_m,
             }
             | (

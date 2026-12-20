@@ -697,6 +697,54 @@ class VLAAdapterPolicy(PreTrainedPolicy):
         )
 
     @torch.no_grad()
+    def predict_action_chunk_with_features(
+        self,
+        batch: dict[str, Tensor],
+        noise: Tensor | None = None,
+        feature_mode: str = "query_mean",
+        **kwargs: Any,
+    ) -> tuple[Tensor, Tensor]:
+        """同时返回归一化参考动作块与面向 FlexRLT 的紧凑表征向量。
+
+        Args:
+            batch: 经过 preprocessor 预处理后的模型输入批次。
+            noise: 可选固定初始噪声；为 ``None`` 时按配置采样（推荐 ``flow_noise_scale=0.0``）。
+            feature_mode: 池化模式，支持 ``query_mean``（896D）或 ``query_and_raw``（1792D）。
+            **kwargs: 可选 RTC 延迟、重锚定的未执行前缀和引导窗口。
+
+        Returns:
+            ``(actions, z_rl)`` 元组：归一化动作块 ``(B, chunk_size, 9)`` 与表征 ``(B, z_dim)``。
+
+        Raises:
+            ValueError: 传入了不支持的 ``feature_mode``。
+        """
+        self.eval()
+        context = self.encode_context(batch)
+        if self.config.action_head == "l1":
+            actions = self.model.predict_l1(context)
+        else:
+            actions = self.model.sample_flow(
+                context,
+                noise,
+                rtc_processor=self.rtc_processor,
+                inference_delay=kwargs.get("inference_delay"),
+                prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
+                execution_horizon=kwargs.get("execution_horizon"),
+            )
+        query_token = context.query_layers[-1].float().mean(dim=1)
+        if feature_mode == "query_mean":
+            z_rl = query_token
+        elif feature_mode == "query_and_raw":
+            mask = context.raw_mask.unsqueeze(-1).float()
+            raw_token = (context.raw_layers[-1].float() * mask).sum(dim=1) / mask.sum(
+                dim=1
+            ).clamp_min(1.0)
+            z_rl = torch.cat((query_token, raw_token), dim=-1)
+        else:
+            raise ValueError(f"不支持的 FlexRLT 特征池化模式: {feature_mode}")
+        return actions.float(), z_rl
+
+    @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor:
         """按配置的执行长度从动作块队列逐步返回动作。"""
         self.eval()

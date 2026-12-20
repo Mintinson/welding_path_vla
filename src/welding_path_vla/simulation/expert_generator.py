@@ -48,6 +48,7 @@ class ExpertTrajectory:
         initial: Pose,
         seam: SeamPath,
         build_frames: bool = True,
+        rng: np.random.Generator | None = None,
     ) -> None:
         """构建抬升、转移、下降、跟踪和退出轨迹。
 
@@ -57,8 +58,10 @@ class ExpertTrajectory:
             seam: 当前工件提供的有向直线或圆弧焊缝，包含起点/终点局部标架和长度。
             build_frames: 是否立即离散完整轨迹；在 staging IK 只需要关键位姿时可设为
                 False，以节省计算开销。
+            rng: 采集时沿用每段独立的随机流，单独构建时使用配置种子。
         """
         self.config = config
+        self.rng = rng if rng is not None else np.random.default_rng(config.collection.seed)
         self.initial = initial
         self.seam = seam
 
@@ -137,6 +140,9 @@ class ExpertTrajectory:
         Returns:
             wxyz 顺序的 TCP 姿态四元数。
         """
+        fixed = self.config.task.fixed_tcp_rpy_deg
+        if fixed is not None:
+            return matrix_to_quaternion(Rotation.from_euler("xyz", fixed, degrees=True).as_matrix())
         z_axis = self.approach_direction(frame)
         x_axis = frame.tangent - np.dot(frame.tangent, z_axis) * z_axis
         x_axis /= np.linalg.norm(x_axis)
@@ -225,24 +231,41 @@ class ExpertTrajectory:
             不重复起点、包含终点的参考帧序列。
         """
         distance = float(np.linalg.norm(end - start))
-        count = max(
-            1,
-            int(np.ceil(distance * self.config.timing.policy_hz / speed_mps)),
-        )
+        hz = self.config.timing.policy_hz
+        if self.config.scene.pipe_top_calibrated:
+            exiting = phase == Phase.RETREAT
+            descending = not exiting and np.array_equal(end, self.seam_start)
+            # 真机接近时平移与姿态同时结束，转角较大时受平均角速度约束。
+            angle = 2 * np.arccos(np.clip(abs(start_quaternion @ end_quaternion), 0, 1))
+            rotation_time = angle / np.deg2rad(9.2)
+            duration = max(distance / speed_mps, rotation_time)
+            ramp = 0.37 if exiting else 0.4
+            progress = motion_progress(
+                self.rng,
+                hz,
+                duration,
+                0 if descending else ramp,
+                ramp if descending or exiting else 0,
+                phase,
+            )
+            # 姿态从静止平滑加速再减速，直线中段的角速度最高。
+            time = np.arange(1, len(progress) + 1) / len(progress)
+            rotation = (
+                progress if rotation_time == duration else time**3 * (10 + time * (-15 + 6 * time))
+            )
+        else:
+            count = max(1, int(np.ceil(distance * hz / speed_mps)))
+            progress = rotation = np.arange(1, count + 1) / count
         return [
             ReferenceFrame(
                 Pose(
-                    start + index / count * (end - start),
-                    interpolate_quaternion(
-                        start_quaternion,
-                        end_quaternion,
-                        index / count,
-                    ),
+                    start + t * (end - start),
+                    interpolate_quaternion(start_quaternion, end_quaternion, u),
                 ),
                 phase,
                 seam_progress,
             )
-            for index in range(1, count + 1)
+            for t, u in zip(progress, rotation, strict=True)
         ]
 
     def track_frames(self) -> list[ReferenceFrame]:
@@ -264,6 +287,25 @@ class ExpertTrajectory:
                 )
             ),
         )
+        if self.config.task.fixed_tcp_rpy_deg is not None:
+            progress = np.arange(1, count + 1) / count
+            if self.config.scene.pipe_top_calibrated:
+                progress = motion_progress(
+                    self.rng,
+                    self.config.timing.policy_hz,
+                    self.seam.length_m / self.config.task.speed_mps,
+                    0.09,
+                    0.09,
+                    Phase.TRACK,
+                )
+            return [
+                ReferenceFrame(
+                    Pose(self.seam.sample(t).position, self.fixed_welding_quaternion.copy()),
+                    Phase.TRACK,
+                    float(t),
+                )
+                for t in progress
+            ]
         frames: list[ReferenceFrame] = []
         previous_frame = self.start_frame
         previous_geometric = self.fixed_welding_quaternion
@@ -325,6 +367,63 @@ class ExpertTrajectory:
         start_quaternion = self.welding_quaternion
         track = self.track_frames()
         end_quaternion = track[-1].pose.quaternion_wxyz
+        descend = self.segment(
+            self.pre,
+            self.seam_start,
+            Phase.APPROACH,
+            start_quaternion,
+            start_quaternion,
+            0.0,
+            self.config.task.approach_speed_mps,
+        )
+        retreat = self.segment(
+            self.seam_end,
+            self.post,
+            Phase.RETREAT,
+            end_quaternion,
+            end_quaternion,
+            1.0,
+            self.config.task.retreat_speed_mps,
+        )
+        if self.config.scene.pipe_top_calibrated:
+            # 示范从随机初态直接插补至预接近点，不经过统一高度的水平转移。
+            approach = self.segment(
+                self.initial.position,
+                self.pre,
+                Phase.APPROACH,
+                initial_quaternion,
+                start_quaternion,
+                0.0,
+                self.config.task.approach_speed_mps,
+            )
+            # 在预备点两侧用二次 Bézier 过渡，避免直接切换两段速度方向。
+            half = min(
+                round(0.17 * self.config.timing.policy_hz), len(approach) - 1, len(descend) - 1
+            )
+            if half:
+                start = approach[-half - 1].pose.position
+                end = descend[half - 1].pose.position
+                for i, frame in enumerate(approach[-half:] + descend[: half - 1], 1):
+                    t = i / (2 * half)
+                    frame.pose.position[:] = (
+                        (1 - t) ** 2 * start + 2 * t * (1 - t) * self.pre + t**2 * end
+                    )
+            # 首尾停留时间按 100 段示教中低于 2 mm/s 的连续帧数拟合（中位数和对数标准差）。
+            hz = self.config.timing.policy_hz
+            before = round(hz * np.clip(self.rng.lognormal(np.log(23 / 30), 0.43), 0.3, 2.0))
+            after = round(hz * np.clip(self.rng.lognormal(np.log(14 / 30), 0.46), 0.13, 1.2))
+            return (
+                [ReferenceFrame(self.initial, Phase.APPROACH, 0.0)] * before
+                + approach
+                + descend
+                + [descend[-1]] * round(hz * self.rng.uniform(0.07, 0.19))
+                + track
+                + [ReferenceFrame(track[-1].pose, Phase.RETREAT, 1.0)]
+                * round(hz * self.rng.uniform(0.05, 0.15))
+                + retreat
+                + [retreat[-1]] * after
+            )
+
         lift = self.segment(
             self.initial.position,
             self.lift,
@@ -352,15 +451,6 @@ class ExpertTrajectory:
             0.0,
             self.config.task.approach_speed_mps,
         )
-        descend = self.segment(
-            self.pre,
-            self.seam_start,
-            Phase.APPROACH,
-            start_quaternion,
-            start_quaternion,
-            0.0,
-            self.config.task.approach_speed_mps,
-        )
         # 起焊点短暂停稳，让位置伺服消除下降段残余误差；这些帧仍属于接近阶段，
         # 不会把控制器的瞬态误差错误计入焊缝跟踪质量。
         settle = [
@@ -369,16 +459,43 @@ class ExpertTrajectory:
             )
             for _ in range(round(0.25 * self.config.timing.policy_hz))
         ]
-        retreat = self.segment(
-            self.seam_end,
-            self.post,
-            Phase.RETREAT,
-            end_quaternion,
-            end_quaternion,
-            1.0,
-            self.config.task.retreat_speed_mps,
-        )
         return lift + transfer + lower + descend + settle + track + retreat
+
+
+def motion_progress(
+    rng: np.random.Generator, hz: float, duration: float, rise: float, fall: float, phase: Phase
+) -> np.ndarray:
+    """按真机梯形速度曲线生成无量纲路程进度，精确落在终点。
+
+    Args:
+        rng: 本段采集的可复现随机流。
+        hz: 参考帧频率，单位 Hz。
+        duration: 按巡航速度走完整段所需秒数。
+        rise: 起步加速秒数，零表示承接上一段。
+        fall: 末端减速秒数，零表示与下一段衔接。
+        phase: 选择对应阶段的巡航速度波动模型。
+
+    Returns:
+        每个时间步结束时的累计进度。仅改变路径采样时刻，不修改观测。
+    """
+    count = max(1, round(hz * (duration + (rise + fall) / 2)))
+    time = (np.arange(count) + 0.5) / hz
+    speed = np.ones(count)
+    if rise:
+        speed = np.minimum(speed, time / rise)
+    if fall:
+        speed = np.minimum(speed, time[::-1] / fall)
+    # 各阶段的相对速度标准差和 7 点 FIR 滤波器。按真机 30 Hz 巡航段
+    # 前 6 阶自相关拟合，近似补偿仿真伺服约 7% 的上一帧残留。
+    variation, kernel = {
+        Phase.APPROACH: (0.032, [0.83, -0.21, 0.36, -0.14, 0.37, -0.07, 0.43]),
+        Phase.TRACK: (0.042, [0.90, 0.14, 0.36, -0.25, 0.08, -0.33, 0.13]),
+        Phase.RETREAT: (0.030, [1.02, -0.04, 0.21, -0.18, 0.09, -0.19, -0.04]),
+    }[phase]
+    noise = rng.standard_normal(count + len(kernel) - 1)
+    ripple = np.convolve(noise, kernel, mode="valid")
+    travel = np.cumsum(speed * (1 + variation * ripple))
+    return travel / travel[-1]
 
 
 def interpolate_quaternion(

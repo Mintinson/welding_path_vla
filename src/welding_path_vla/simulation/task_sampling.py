@@ -11,6 +11,7 @@ import numpy as np
 from welding_path_vla.core.config import AppConfig, maximum_seam_length
 from welding_path_vla.core.domain import Pose
 from welding_path_vla.simulation import ExpertTrajectory, WeldingEnv
+from welding_path_vla.simulation.pipe_top_replay import apply_wrist_calibration
 from welding_path_vla.simulation.tasks import SeamPath
 
 
@@ -119,7 +120,7 @@ def sample_task_config(
     task.speed_mps = sample_value(
         config.task.speed_mps,
         randomization.speed_range_mps,
-        3,
+        5 if sampled.scene.pipe_top_calibrated else 3,
         0.001,
     )
     task.retreat_speed_mps = config.task.retreat_speed_mps
@@ -189,7 +190,25 @@ def sample_task_config(
             3.0,
         )
         task.curve_kind = "cosine" if rng.random() < randomization.cosine_probability else "sine"
-    if task.direction == "reverse":
+    if sampled.scene.pipe_top_calibrated and randomization.sample_pipe_top_profiles:
+        # 每组只抽取一次示教批次，保持腕相机与固定 TCP 姿态的相关性。
+        episode = int(rng.integers(100))
+        apply_wrist_calibration(sampled, episode)
+        # 从管口至退出停稳点的实测距离约为 29 ± 7 mm。
+        task.retreat_distance_m = float(
+            np.clip(rng.normal(config.task.retreat_distance_m, 0.007), 0.016, 0.046)
+        )
+        for stop, rpy in (
+            (32, [0.0, 0.0, -47.41]),
+            (50, [0.0, 0.0, -39.49]),
+            (60, [-1.90, -3.12, -47.0]),
+            (80, [0.0, 0.0, -47.0]),
+            (100, [0.0, 0.0, -99.9]),
+        ):
+            if episode < stop:
+                task.fixed_tcp_rpy_deg = rpy
+                break
+    if task.direction == "reverse" and task.fixed_tcp_rpy_deg is None:
         # 有向切向反转后，同时补偿 work、travel 和 roll，才能让反向任务在
         # 每个几何点保持与正向完全相同的物理焊枪姿态。
         task.work_angle_deg = -task.work_angle_deg
@@ -254,10 +273,7 @@ def stage_for_task(
     if residual > 0.005:
         raise StagingPoseError(f"cannot solve collision-free staging pose: residual={residual:.6f}")
 
-    simulation.mj_data.qpos[simulation.qpos_ids] = solution
-    simulation.mj_data.qvel[:] = 0
-    simulation.mj_data.ctrl[simulation.motor_ids] = solution
-    mujoco.mj_forward(simulation.mj_model, simulation.mj_data)
+    simulation.set_joint_position(solution)
     if simulation.collision:
         raise StagingPoseError(f"staging pose collides: {simulation.collision_pairs}")
     return seam, residual
@@ -365,7 +381,7 @@ def sample_feasible_trajectory(
             tcp_offset, tcp_attempts, tcp_applied = sample_initial_tcp_offset(
                 simulation, config, rng
             )
-            expert = ExpertTrajectory(config, simulation.tcp_pose(), seam)
+            expert = ExpertTrajectory(config, simulation.tcp_pose(), seam, rng=rng)
             joint_trajectory, planning_residual = preflight_trajectory(simulation, expert)
         except RuntimeError as error:
             last_error = error

@@ -95,6 +95,7 @@ class RGBCamera:
 def test_cps_units_frames_and_calibration_changes():
     """独立检查毫米/度转换、world 外参和会话内标定固定要求。"""
     cps = ReadOnlyCPS()
+    cps.tcp[0], cps.ucs[0] = 10.12345, 200.23456
     reader = CPSStateReader(
         cps, SceneConfig(robot_base_position_m=[1, 2, 3], robot_base_yaw_deg=90)
     )
@@ -105,9 +106,14 @@ def test_cps_units_frames_and_calibration_changes():
     np.testing.assert_allclose(state.values[:2], [np.pi / 180, np.pi / 2])
     np.testing.assert_allclose(state.values[6:9], [0.8, 2.101, 3.3])
     np.testing.assert_allclose(state.values[9:13], [2**-0.5, 0, 0, 2**-0.5])
-    cps.tcp[0] += 1
-    with pytest.raises(RuntimeError, match="TCP/UCS"):
+    cps.tcp[0], cps.ucs[0] = 11.98765, 201.76543
+    with pytest.raises(RuntimeError, match="TCP/UCS") as error:
         reader.read()
+    assert str(error.value) == (
+        "采集会话内 TCP/UCS 已改变, 请结束采集后重新启动 "
+        "(tcp: [10.123, 20.0, 30.0, 0.0, 0.0, 0.0] -> [11.988, 20.0, 30.0, 0.0, 0.0, 0.0], "
+        "ucs: [200.235, 100.0, 50.0, 0.0, 0.0, 90.0] -> [201.765, 100.0, 50.0, 0.0, 0.0, 90.0])"
+    )
     reader.close()
     assert cps.calls[-1] == "disconnect"
     reader.connect("127.0.0.1", 10003)

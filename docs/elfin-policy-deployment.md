@@ -496,3 +496,37 @@ pixi run --no-install --frozen lerobot-rollout \
 | 远程高主频 GPU 服务器 / 大模型（如 π0 / π0.5） | 视模型而定（网络约 11~13 ms） | $d = \lceil T_{\text{e2e}} \cdot 30 \rceil$ | $\min(24, d + 6)$ | $\max(24, d + 10)$ | 8 GB 显卡放不下的大模型的首选部署方式 |
 
 > **选型提示**：实测跨 SSH 隧道的纯网络与 JPEG 开销仅 `11~13 ms`（不到 1 步），远端延时瓶颈取决于服务端 CPU 单核派发速度（`lent22_04` 的 Xeon Silver 4110 为 2.10 GHz，小 batch 深层模型 eager 派发偏慢）。因此 **SmolVLA / VLA-Adapter 0.5B 日常真机优先本机 RTX 4060 直跑；本机显存装不下的大模型（如 `π0`/`π0_5`/JAX `sla`）或高主频 GPU 主机优先走远程部署**。
+
+---
+
+## 四、推理延迟基准测量与 RTC 超参调优（`scripts/benchmark_inference.py`）
+
+部署新模型、切换远程服务器或调节 IT-RTC（`max_guidance_weight` / `prefix_attention_schedule`）前，推荐先用 [benchmark_inference.py](../scripts/benchmark_inference.py) 量化端到端延迟、远程分阶段耗时与换块平滑度：
+
+```bash
+# 1. 本地模型测速 + 自动推导推荐 execution_horizon / queue_threshold（无需数据集）
+pixi run --no-install --frozen python scripts/benchmark_inference.py \
+  --app_config=configs/real_deploy_vla_adapter_pipe_top.yaml \
+  --rtc_mode=guided --execution_horizon=15 --num_iters=20
+
+# 2. 远程服务分阶段耗时分解（客户端编码 / 网络传输 / 服务端解码 / 模型推理 / 载荷体积 / 空载 RTT）
+pixi run --no-install --frozen python scripts/benchmark_inference.py \
+  --app_config=configs/real_deploy_pipe_top.yaml \
+  --remote_url=http://127.0.0.1:8765 \
+  --rtc_mode=guided --execution_horizon=20 --num_iters=20
+
+# 3. 结合真实数据集一键扫描 max_guidance_weight 与 prefix_attention_schedule（参考 LeRobot eval_dataset.py）
+pixi run --no-install --frozen python scripts/benchmark_inference.py \
+  --app_config=configs/real_deploy_vla_adapter_pipe_top.yaml \
+  --dataset_root=datasets/real/elfin_welding_pipe_top_fix --episode=0 \
+  --rtc_mode=guided --execution_horizon=15 \
+  --sweep_weights="1.0,5.0,10.0,20.0" \
+  --sweep_schedules="EXP,LINEAR,ONES,ZEROS" \
+  --num_iters=15 --json_out=outputs/bench_rtc_sweep.json
+```
+
+报告包含四个区块：
+1. **延迟统计与阶段分解**：本地输出 `Mean/Std/Min/P50/P90/P95/P99/Max` 与峰值显存；远程按 `Client Encode`、`Network Transfer (Up+Down)`、`Server Decode`、`Server Lock Wait`、`Server Inference`、`Server Pack`、`Client Decode` 逐项拆分占比，并附上下行载荷 KB 与 `/health` 空载 RTT。
+2. **目标频率延迟步数与 RTC 推荐参数**：自动换算 `P50/P90/P95/Max` 对应步数并给出 `execution_horizon` / `queue_threshold` 建议与 TT-RTC `max_delay` 可行性检查。
+3. **轨迹连续性与引导诊断**：输出换块位置/姿态跳变（及与块内单步步长的比值 `Ratio`）、前缀对齐误差、轨迹平滑度（二阶差分）、数据集真值误差（`Pos MAE / Rot MAE / Action MSE`），本地 `guided` 模式额外采集 `Weight Clip%` 与修正/速度比 `Corr/Vel`。
+4. **多组参数 Sweep 横向对比表**：同一随机种子下并排对比不同 `weight` 与 `schedule` 的平滑度、前缀对齐与真值精度。

@@ -1205,3 +1205,242 @@ def test_checkpoint_cli_supports_trained_rtc_without_guided_processor(
     assert len(configured) == 1
     assert len(predict_calls) >= 1
     assert cps.calls == ["disconnect"]
+
+
+def test_trained_rtc_clamps_spike_delay_and_uses_sliding_p95(monkeypatch, caplog):
+    """单次冷启动或毛刺不应永久锁死延迟估计，超限时应封顶到 max_delay 并安全融合。"""
+    import logging
+
+    import torch
+    from lerobot.policies.rtc import ActionQueue, LatencyTracker
+    from lerobot_robot_welding.rollout import WeldingRTCInferenceEngine
+
+    from welding_path_vla.policies.rtc import TrainedRTCConfig
+
+    rtc = TrainedRTCConfig(execution_horizon=10)
+    queue = ActionQueue(rtc)
+    chunk = torch.arange(30.0)[:, None].repeat(1, 9)
+    queue.merge(chunk, chunk, 0)
+
+    seen_delays: list[int] = []
+
+    def predict(observation, *, inference_delay, **kwargs):
+        del observation, kwargs
+        seen_delays.append(inference_delay)
+        return chunk.clone(), chunk.clone()
+
+    runtime = SimpleNamespace(
+        predict_rtc_chunk=predict,
+        runtime_info=lambda: {"rtc_training_max_delay": 10},
+        reset=lambda: None,
+    )
+    engine = WeldingRTCInferenceEngine(runtime, "", None, {}, [], rtc, fps=30.0)
+    monkeypatch.setattr(engine, "build_observation", lambda raw_obs: None)
+
+    # 1. 仅存在 0.86s (26 步) 尖刺时，TT-RTC 应封顶到 max_delay=10 而不是抛出越界异常。
+    tracker = LatencyTracker(maxlen=30)
+    tracker.add(0.86)
+    with caplog.at_level(logging.WARNING, logger="lerobot_robot_welding.rollout"):
+        engine.infer_once({}, queue, tracker, 1.0 / 30.0)
+    assert seen_delays[-1] == 10
+    assert any("clamping delay" in rec.message for rec in caplog.records)
+
+    # 2. 注入 25 次稳态 0.16s (5 步) 样本后，滑动 P95 应回落到稳态而非被 0.86s 锁死。
+    for _ in range(25):
+        tracker.add(0.16)
+    engine.infer_once({}, queue, tracker, 1.0 / 30.0)
+    assert seen_delays[-1] == 5
+
+    # 3. 无编译模式下 warmup_compile 也应执行 2 次预热并重置计数。
+    seen_delays.clear()
+    engine.warmup_compile({})
+    assert seen_delays == [0, 1]
+    assert engine.inference_count == 0
+
+
+def test_rtc_telemetry_splits_servo_lag_queue_gap_and_detects_pullback(monkeypatch, caplog):
+    """RTC 遥测应准确拆分伺服滞后、插值滞后、队列超前与反向回拉 J_parallel。"""
+    import logging
+
+    import torch
+    from lerobot.policies.rtc import ActionQueue, LatencyTracker
+    from lerobot_robot_welding.rollout import WeldingRTCInferenceEngine, compute_seam_telemetry
+
+    from welding_path_vla.policies.base import Observation
+    from welding_path_vla.policies.rtc import TrainedRTCConfig
+
+    # 1. 构造前 3 步平移前进 (+2 mm/step) 且绕 Z 轴正转 (+2 deg/step)，第 3 步同时反向回拉。
+    pullback_chunk = torch.zeros((10, 9), dtype=torch.float64)
+    pullback_chunk[:3, 0] = torch.tensor([0.000, 0.002, 0.004])
+    pullback_chunk[3, 0] = 0.000  # J_parallel = -4 mm, prev_step = +2 mm -> J_v = 6 mm
+    for idx, deg in enumerate((0.0, 2.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)):
+        rot = Rotation.from_euler("z", deg, degrees=True).as_matrix()
+        pullback_chunk[idx, 3:9] = torch.from_numpy(rotation_to_6d_rows(rot))
+    jump, signed, vel_jump, r_jump, r_signed, r_vel = compute_seam_telemetry(
+        pullback_chunk, delay=3
+    )
+    assert jump == pytest.approx(4.0, abs=1e-4)
+    assert signed == pytest.approx(-4.0, abs=1e-4)
+    assert vel_jump == pytest.approx(6.0, abs=1e-4)
+    assert r_jump == pytest.approx(3.0, abs=1e-3)
+    assert r_signed == pytest.approx(-3.0, abs=1e-3)
+    assert r_vel == pytest.approx(1.0, abs=1e-3)
+
+    # 2. 模拟伺服跟踪滞后（含 2.5 deg 姿态滞后）与 RolloutServo 排队深度。
+    rtc = TrainedRTCConfig(execution_horizon=10)
+    queue = ActionQueue(rtc)
+    old_chunk = torch.zeros((10, 9), dtype=torch.float64)
+    old_chunk[:, 0] = torch.arange(10, dtype=torch.float64) * 0.002 + 0.010  # 起点在 +10 mm
+    for idx in range(10):
+        rot = Rotation.from_euler("z", 2.5 + idx * 1.0, degrees=True).as_matrix()
+        old_chunk[idx, 3:9] = torch.from_numpy(rotation_to_6d_rows(rot))
+    queue.merge(old_chunk, old_chunk, 0)
+
+    fake_servo = SimpleNamespace(
+        pending_count=lambda: 3,
+        last_submitted_target=np.array([0.008, 0.0, 0.0, 1, 0, 0, 0, 1, 0], dtype=np.float64),
+        last_commanded_pose=np.array([0.003, 0.0, 0.0, 1, 0, 0, 0, 1, 0], dtype=np.float64),
+    )
+    fake_robot = SimpleNamespace(rollout_servo=fake_servo)
+    runtime = SimpleNamespace(
+        predict_rtc_chunk=lambda *a, **kw: (pullback_chunk.float(), pullback_chunk.clone()),
+        runtime_info=lambda: {"rtc_training_max_delay": 10},
+        reset=lambda: None,
+    )
+    engine = WeldingRTCInferenceEngine(runtime, "", fake_robot, {}, [], rtc, fps=30.0)
+    state = np.zeros(13, dtype=np.float64)
+    state[9] = 1.0  # 单位四元数，实测姿态 0 deg
+    obs = Observation(timestamp=0.0, images={}, state=state, instruction="weld")
+    monkeypatch.setattr(engine, "build_observation", lambda raw_obs: obs)
+
+    tracker = LatencyTracker(maxlen=30)
+    tracker.add(0.10)  # 3 步延迟
+    with caplog.at_level(logging.WARNING, logger="lerobot_robot_welding.rollout"):
+        engine.infer_once({}, queue, tracker, 1.0 / 30.0)
+
+    summary = engine.telemetry_summary()
+    assert summary["chunks"] == 1
+    assert summary["discarded_chunks"] == 1
+    assert summary["seam_rejected_chunks"] == 1
+    assert summary["pullback_chunks"] == 1
+    assert summary["rot_pullback_chunks"] == 1
+    # 反发散熔断应拦截异常回拉块，原队列安全轨迹保持不变。
+    assert engine.inference_count == 0
+    assert torch.equal(queue.get_processed_left_over(), old_chunk)
+    assert summary["servo_backlog"]["max"] == 3.0
+    assert summary["servo_lag_mm"]["p50"] == pytest.approx(8.0, abs=1e-3)
+    assert summary["interp_lag_mm"]["p50"] == pytest.approx(3.0, abs=1e-3)
+    assert summary["queue_gap_mm"]["p50"] == pytest.approx(2.0, abs=1e-3)
+    assert summary["prefix_lag_mm"]["p50"] == pytest.approx(10.0, abs=1e-3)
+    assert summary["rot_lag_deg"]["p50"] == pytest.approx(2.5, abs=1e-2)
+    assert summary["rot_signed_deg"]["min"] < -0.3
+    assert summary["seam_signed_mm"]["min"] < -0.5
+    assert any("r_par=" in rec.message for rec in caplog.records)
+    assert any("Rejected TT-RTC chunk" in rec.message for rec in caplog.records)
+
+    # 3. 平滑延续的健康新块应通过熔断校验并正常合并进队列。
+    smooth_chunk = old_chunk.clone()
+    smooth_chunk[4:, 0] += 0.001
+    runtime.predict_rtc_chunk = lambda *a, **kw: (smooth_chunk.float(), smooth_chunk.clone())
+    engine.infer_once({}, queue, tracker, 1.0 / 30.0)
+    assert engine.inference_count == 1
+    assert engine.telemetry_summary()["seam_rejected_chunks"] == 1
+    torch.testing.assert_close(queue.get_processed_left_over(), smooth_chunk)
+
+
+def test_trained_rtc_checks_recovery_after_rejecting_last_three_queued_actions():
+    """复现 #15 的耗尽路径，并验证 TT-RTC 只接受连续的恢复首段。"""
+    import torch
+    from lerobot.policies.rtc import ActionQueue, LatencyTracker
+    from lerobot.utils.feature_utils import hw_to_dataset_features
+    from lerobot_robot_welding.rollout import WeldingRTCInferenceEngine
+
+    from welding_path_vla.core.config import TaskConfig
+    from welding_path_vla.dataset.export_lerobot import OBSERVATION_STATE_NAMES
+    from welding_path_vla.policies.rtc import TrainedRTCConfig
+
+    def pose(x_mm, yaw_deg=3.0):
+        rotation = Rotation.from_euler("z", yaw_deg, degrees=True).as_matrix()
+        return torch.from_numpy(np.r_[x_mm / 1000, 0, 0, rotation_to_6d_rows(rotation)])
+
+    def raw_observation(x_mm, yaw_deg=3.0):
+        quaternion = Rotation.from_euler("z", yaw_deg, degrees=True).as_quat(scalar_first=True)
+        state = np.r_[np.zeros(6), x_mm / 1000, 0, 0, quaternion]
+        return dict(zip(state_keys, state, strict=True))
+
+    rtc = TrainedRTCConfig(execution_horizon=10)
+    queue = ActionQueue(rtc)
+    tracker = LatencyTracker()
+    tracker.add(0.1756)
+    state_keys = [f"{name}.pos" for name in OBSERVATION_STATE_NAMES]
+    servo = SimpleNamespace(pending_count=lambda: 0, last_submitted_target=None)
+    robot = SimpleNamespace(rollout_servo=servo, cameras={}, task=TaskConfig())
+    runtime = SimpleNamespace(runtime_info=lambda: {"rtc_training_max_delay": 10})
+    engine = WeldingRTCInferenceEngine(
+        runtime,
+        "",
+        robot,
+        hw_to_dataset_features(dict.fromkeys(state_keys, float), "observation"),
+        list(ABSOLUTE_ACTION_NAMES),
+        rtc,
+        fps=30,
+    )
+    engine.action_queue = queue
+    old_chunk = torch.stack([pose(x) for x in (28, 29, 30)])
+    queue.merge(old_chunk, old_chunk, 0)
+
+    def predict_while_draining(observation, *, inference_delay, **kwargs):
+        assert inference_delay == 3
+        for _ in range(3):
+            servo.last_submitted_target = engine.get_action(None).numpy()
+        candidate = torch.cat((old_chunk, pose(20.36)[None]))
+        return candidate.float(), candidate
+
+    runtime.predict_rtc_chunk = predict_while_draining
+    engine.infer_once(raw_observation(20), queue, tracker, 1 / 30)
+    assert queue.empty()
+    entry = engine.telemetry[-1]
+    assert (entry.delay, entry.real_delay) == (3, 3)
+    assert entry.discard_reason.startswith("seam_guard:pos_pullback=-9.64mm")
+
+    def attempt_recovery(first, second, latest):
+        candidate = torch.stack((first, second))
+
+        def predict(observation, *, inference_delay, prev_abs, **kwargs):
+            assert inference_delay == 0 and prev_abs is None
+            engine.notify_observation(latest)
+            return candidate.float(), candidate
+
+        runtime.predict_rtc_chunk = predict
+        # 用推理期间到达的实测状态验收，推理入参中的旧状态始终靠近持位目标。
+        engine.infer_once(raw_observation(30), queue, tracker, 1 / 30)
+
+    for first, second, latest, reason in (
+        (pose(3), pose(4), raw_observation(3), "servo_target"),
+        (pose(30), pose(31), raw_observation(29, 6), "measured_tcp"),
+        (pose(27), pose(28), raw_observation(27), "pos_pullback"),
+        (pose(30), pose(40), raw_observation(30), "first_step"),
+    ):
+        attempt_recovery(first, second, latest)
+        assert queue.empty()
+        assert engine.get_action(None) is None
+        rejection = engine.telemetry[-1].discard_reason
+        assert rejection.startswith("recovery_guard:") and reason in rejection
+
+    attempt_recovery(pose(31, 3.2), pose(32, 3.4), raw_observation(29.5))
+    assert engine.inference_count == 1
+    torch.testing.assert_close(engine.get_action(None), pose(31, 3.2))
+    assert engine.telemetry_summary()["recovery_rejected_chunks"] == 4
+
+    def predict_as_queue_empties(observation, *, inference_delay, prev_abs, **kwargs):
+        assert inference_delay == 1
+        servo.last_submitted_target = engine.get_action(None).numpy()
+        engine.notify_observation(raw_observation(20, 3.4))
+        candidate = torch.cat((prev_abs, pose(33, 3.4)[None]))
+        return candidate.float(), candidate
+
+    # 旧块恰好在推理期间取完时，即使前缀衔接连续，也要和最新实测 TCP 比较。
+    runtime.predict_rtc_chunk = predict_as_queue_empties
+    engine.infer_once(raw_observation(32, 3.4), queue, tracker, 1 / 30)
+    assert queue.empty()
+    assert engine.telemetry[-1].discard_reason.startswith("recovery_guard:measured_tcp:")

@@ -1,0 +1,29 @@
+includes:
+  - smolvla_real_pipe_top_laptop.yaml
+
+policy:
+  # # 真机数据使用下一帧实测 TCP 位姿作为动作标签。
+  # action_source: executed
+  parameters:
+    # 从完整的 SmolVLA checkpoint 加载全部权重，避免单独加载 BF16 的 VLM。
+    # 保留 FP32 参数和 AdamW 状态，前向使用 BF16 自动混合精度。
+    load_vlm_weights: false
+    freeze_vision_encoder: false
+    train_expert_only: false
+    train_state_proj: true
+    # 当前 Pixi 环境中编译后的真实首批损失为 NaN，使用原生前向并保留 BF16。
+    compile_model: false
+    scheduler_decay_steps: 30000
+
+training:
+  dataset_root: datasets/real/elfin_welding_pipe_top_fix
+  output_dir: outputs/train/smolvla_real_pipe_top_full_eager
+  peft: null
+  batch_size: 24
+  num_workers: 4
+  # 单卡保留尾批，每轮 ceil(65,815 / 24) = 2,743 步，30,000 步约 10.94 轮。
+  steps: 30000
+  save_freq: 3000
+  lr: 1.0e-5
+  eval_split: 0
+  eval_steps: 0

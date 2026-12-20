@@ -2,7 +2,7 @@ includes:
   - deploy/smolvla_pipe_top.yaml
 
 policy:
-  checkpoint: outputs/train/smolvla_real_pipe_top_laptop/checkpoints/080000
+  checkpoint: outputs/train/smolvla_real_pipe_top_full_eager/checkpoints/030000
   action_steps: 10
 
 task:

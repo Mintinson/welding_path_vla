@@ -451,6 +451,12 @@ def absolute_ee_actions_from_relative[ArrayType: (np.ndarray, torch.Tensor)](
     )
 
 
+def pose_to_absolute_action(position: np.ndarray, quaternion_wxyz: np.ndarray) -> np.ndarray:
+    """将世界系 TCP 位置与四元数转换为 9D 绝对末端动作表示。"""
+    rot6d = rotation_to_6d_rows(quaternion_to_matrix(quaternion_wxyz))
+    return np.concatenate((position, rot6d)).astype(np.float64)
+
+
 def absolute_ee_action_to_pose(action: np.ndarray) -> Pose:
     """将 postprocessor 输出的 9D 世界系绝对 EE 目标转换为位姿。
 

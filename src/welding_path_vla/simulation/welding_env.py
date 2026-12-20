@@ -31,6 +31,13 @@ from welding_path_vla.simulation.models import (
     WeldingArena,
     WorkpieceObject,
 )
+from welding_path_vla.simulation.models.pipe_top import (
+    calibrate_robot,
+    calibrate_station,
+    init_metal_textures,
+)
+from welding_path_vla.simulation.models.steel_table import SteelTable
+from welding_path_vla.simulation.pipe_top_replay import sample_start_joints
 from welding_path_vla.simulation.robosuite_compat import (
     MujocoEnv,
     Observable,
@@ -75,6 +82,7 @@ class WeldingEnv(MujocoEnv):
         """
         self.config = config
         self.camera_observations = camera_observations
+        self.steel_table: SteelTable | None = None
         self.last_collision_pairs: tuple[tuple[str, str], ...] = ()
         self.last_joint_command = np.radians(config.robot.initial_joint_deg)
         self.last_ik_residual = float("nan")
@@ -149,6 +157,17 @@ class WeldingEnv(MujocoEnv):
         self.workpiece = WorkpieceObject(self.config)
         self.model = Task(self.arena, self.robot_model, self.workpiece)
         self.arena.apply_headlight(self.model.root)
+        if self.config.scene.pipe_top_calibrated:
+            calibrate_robot(self.model.root, self.config)
+            calibrate_station(self.model.root, self.config)
+
+    def _initialize_sim(self, xml_string=None) -> None:
+        """在创建渲染上下文前写入程序生成的桌面纹理。"""
+        super()._initialize_sim(xml_string)
+        if self.config.scene.pipe_top_calibrated:
+            init_metal_textures(self.mj_model)
+            if self.camera_observations:
+                self.steel_table = SteelTable(self.mj_model)
 
     def _setup_references(self) -> None:
         """缓存关节、执行器、TCP 和工件的底层索引。"""
@@ -170,6 +189,10 @@ class WeldingEnv(MujocoEnv):
             ],
             dtype=np.int32,
         )
+        if self.config.scene.pipe_top_calibrated and not hasattr(self, "nominal_workpiece_rgb"):
+            self.nominal_workpiece_rgb = self.mj_model.geom_rgba[
+                self.workpiece_visual_geom_ids, :3
+            ].copy()
         self.table_visual_id = self.name_id(mujoco.mjtObj.mjOBJ_GEOM, "table")
         self.floor_visual_id = self.name_id(mujoco.mjtObj.mjOBJ_GEOM, "floor")
         self.nominal_table_rgba = self.mj_model.geom_rgba[self.table_visual_id].copy()
@@ -284,6 +307,11 @@ class WeldingEnv(MujocoEnv):
                 camera_name: str = camera_name,
             ) -> np.ndarray:
                 """渲染 RGB 图像，并转换为常用的左上角原点约定。"""
+                if self.steel_table is not None and self.steel_table.update(
+                    self.mj_data, self.mj_data.camera(camera_name).xpos
+                ):
+                    context = self.robosuite_sim._render_context_offscreen
+                    context.upload_texture(self.steel_table.texture_id)
                 image = self.robosuite_sim.render(
                     camera_name=camera_name,
                     width=self.config.camera.width,
@@ -383,6 +411,8 @@ class WeldingEnv(MujocoEnv):
         Args:
             tcp_position: 可选 TCP 世界坐标；默认读取当前仿真状态。
         """
+        if not self.active_weld_visual_geom_ids.size:
+            return
         tcp = self.tcp_pose().position if tcp_position is None else np.asarray(tcp_position)
         seam = self.active_seam()
         projection = seam.project(tcp, self.last_weld_progress)
@@ -513,6 +543,8 @@ class WeldingEnv(MujocoEnv):
         table_high = table_center[:2] + table_half[:2] - radius
         desired_low = position[:2] - randomization.xy_m
         desired_high = position[:2] + randomization.xy_m
+        if randomization.x_range_m is not None:
+            desired_low[0], desired_high[0] = randomization.x_range_m
         sample_low = np.maximum(desired_low, table_low)
         sample_high = np.minimum(desired_high, table_high)
         if np.any(sample_low > sample_high):
@@ -539,6 +571,12 @@ class WeldingEnv(MujocoEnv):
             0,
             np.sin(yaw / 2),
         ]
+        if self.config.scene.pipe_top_calibrated:
+            # 调试 site 与几何焊缝共用世界系起点；方板旋转时补偿其局部角度。
+            rotation = Rotation.from_euler("z", yaw).as_matrix()
+            seam = self.workpiece.seam(position, rotation)
+            for name, frame in (("seam_start", seam.start), ("seam_end", seam.end)):
+                self.mj_model.site(name).pos[:] = rotation.T @ (frame.position - position)
         self.randomize_appearance(rng)
         self.robosuite_sim.forward()
 
@@ -565,11 +603,21 @@ class WeldingEnv(MujocoEnv):
             size=len(self.workpiece_visual_geom_ids),
         )
         colors = np.clip(metal + finish[:, None], 0.18, 0.72)
+        if self.config.scene.pipe_top_calibrated:
+            # 整件共同偏色，保留钢板与氧化管壁的亮度差。
+            shift = rng.uniform(
+                -randomization.workpiece_color_jitter, randomization.workpiece_color_jitter
+            )
+            metal = self.nominal_workpiece_rgb + shift
+            colors = metal + finish[:, None]
         self.mj_model.geom_rgba[self.workpiece_visual_geom_ids, :3] = colors
         material = self.workpiece_material_id
         specular = float(rng.uniform(0.20, 0.55))
         shininess = float(rng.uniform(0.20, 0.60))
         reflectance = float(rng.uniform(0.02, 0.16))
+        if self.config.scene.pipe_top_calibrated:
+            specular = float(rng.uniform(0.06, 0.12))
+            reflectance = 0.0
         self.mj_model.mat_specular[material] = specular
         self.mj_model.mat_shininess[material] = shininess
         self.mj_model.mat_reflectance[material] = reflectance
@@ -584,7 +632,9 @@ class WeldingEnv(MujocoEnv):
         table_shift = rng.uniform(-background_jitter, background_jitter)
         floor_shift = rng.uniform(-background_jitter, background_jitter)
         self.mj_model.geom_rgba[self.table_visual_id, :3] = np.clip(
-            self.nominal_table_rgba[:3] + table_shift, 0.15, 0.65
+            self.nominal_table_rgba[:3] + table_shift,
+            0.15,
+            1.0 if self.config.scene.pipe_top_calibrated else 0.65,
         )
         self.mj_model.geom_rgba[self.floor_visual_id, :3] = np.clip(
             self.nominal_floor_rgba[:3] + floor_shift, 0.08, 0.45
@@ -641,7 +691,9 @@ class WeldingEnv(MujocoEnv):
             self.nominal_headlight_diffuse * light_scale * tint, 0.2, 1.0
         )
         self.scene_randomization_parameters = {
-            "workpiece_rgb": metal.tolist(),
+            "workpiece_rgb": metal[1].tolist()
+            if self.config.scene.pipe_top_calibrated
+            else metal.tolist(),
             "workpiece_finish_offsets": finish.tolist(),
             "material_specular": specular,
             "material_shininess": shininess,
@@ -764,7 +816,6 @@ class WeldingEnv(MujocoEnv):
         joints = np.asarray(state["robot"]["joint_position_rad"], dtype=np.float64)
         self.set_joint_position(joints)
         self.mj_data.qvel[self.dof_ids] = state["robot"]["joint_velocity_rad_s"]
-        self.last_joint_command = joints.copy()
         self.robosuite_sim.forward()
 
     def site_position(self, name: str) -> np.ndarray:
@@ -798,6 +849,7 @@ class WeldingEnv(MujocoEnv):
         self.mj_data.qpos[self.qpos_ids] = joint_position
         self.mj_data.qvel[:] = 0
         self.mj_data.ctrl[self.motor_ids] = joint_position
+        self.last_joint_command = joint_position.copy()
         self.robosuite_sim.forward()
 
     def pose_for_joint_position(self, joint_position: np.ndarray) -> Pose:
@@ -817,7 +869,7 @@ class WeldingEnv(MujocoEnv):
         max_offset_deg: list[float],
         attempts: int,
     ) -> tuple[np.ndarray, int]:
-        """在当前构型附近采样无碰撞初始关节位置。
+        """在预置构型或实测初态中心附近采样无碰撞初始关节位置。
 
         Args:
             rng: episode 专用随机数生成器。
@@ -836,11 +888,38 @@ class WeldingEnv(MujocoEnv):
         lower[0] = max(joint1_range[0], self.joint_ranges[0, 0] + margin)
         upper[0] = min(joint1_range[1], self.joint_ranges[0, 1] - margin)
         table_top = self.config.scene.table_center_m[2] + self.config.scene.table_half_size_m[2]
+        profiles = (
+            self.config.scene.pipe_top_calibrated
+            and self.config.randomization.sample_pipe_top_profiles
+        )
+        rpy = self.config.task.fixed_tcp_rpy_deg
+        pre = None
+        if profiles:
+            # 实测预备点到初态距离的第 10 百分位约 117 mm，优先避免短距大转角组合。
+            pre = self.site_position("seam_start")
+            pre[2] += self.config.task.approach_distance_m
         for attempt in range(1, attempts + 1):
-            candidate = rng.uniform(lower, upper)
+            if profiles:
+                angles = sample_start_joints(rng, rpy is not None and rpy[2] < -80)
+                candidate = np.radians(angles + rng.uniform(-1, 1, 6) * max_offset_deg)
+                if not lower[0] <= candidate[0] <= upper[0] or np.any(
+                    (candidate < self.joint_ranges[:, 0] + margin)
+                    | (candidate > self.joint_ranges[:, 1] - margin)
+                ):
+                    continue
+            else:
+                candidate = rng.uniform(lower, upper)
             self.set_joint_position(candidate)
-            if not self.collision and self.tcp_pose().position[2] > table_top:
-                return np.degrees(candidate - center), attempt
+            position = self.tcp_pose().position
+            if self.collision or position[2] <= table_top:
+                continue
+            # 仅在实测初态高度范围内保留候选构型。
+            if pre is not None and (
+                not 0.37 < position[2] < 0.64
+                or (attempt == 1 and np.linalg.norm(position - pre) < 0.12)
+            ):
+                continue
+            return np.degrees(candidate - center), attempt
         self.set_joint_position(center)
         raise RuntimeError(f"cannot sample collision-free initial joints after {attempts} attempts")
 

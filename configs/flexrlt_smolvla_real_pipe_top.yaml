@@ -1,0 +1,50 @@
+# 固定工装与示教脚本的任务、方向和双相机配置。
+app_config: configs/real_deploy_pipe_top.yaml
+record_config: configs/real_record_pipe_top.yaml
+base_checkpoint: ""  # 默认读取 app_config 中的 checkpoint
+output_dir: outputs/flexrlt/smolvla_pipe_top_real_tracking
+execute: false
+confirm_before_episode: true
+resume: false
+reference_seam_path: null
+hil_dataset_dir: null
+
+# 基座 BF16 推理，训练头保持 FP32。
+inference_dtype: bfloat16
+flow_noise_scale: 1.0
+rtc_mode: guided
+rtc_execution_horizon: 16
+rtc_max_guidance_weight: 10.0
+rtc_prefix_attention_schedule: EXP
+rtc_queue_threshold: 24
+# 闭合圆环入缝上方存在单帧抬枪/下压歧义，对准段先由冻结基座运行，RL 聚焦沿缝跟踪。
+rl_phases: [tracking]
+# 圆环按实际入缝点计一圈。要求指定起点时改为 closed_fixed 并重建标签。
+seam_mode: closed_local
+feature_mode: auto
+actor_mode: residual_9d
+td_enabled: true
+bc_steps: 100
+utd_ratio: 1
+max_delta_std: 0.35
+explore_sigma: 0.05
+# 适配 8 GB 笔记本显卡，为桌面进程预留显存。
+feature_batch_size: 4
+
+# DO 高电平标识纯沿缝段，固定使用与主控独立的会话。
+do_box_id: 1
+do_bit: 0
+approach_bonus: 1.0
+intervention_penalty: 2.0
+motion_gate_mm: 0.15
+motion_gate_deg: 0.2
+
+# 单步软限位与两段低速复位。
+# 以下是待现场核对的试验阈值，不能替代控制器保护。
+max_step_mm: 5.0
+max_step_deg: 5.0
+max_follow_mm: 15.0
+lift_mm: 60.0
+lift_speed_mm_s: 15.0
+reset_speed_deg_s: 10.0
+reset_timeout_s: 60.0

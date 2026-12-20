@@ -53,6 +53,8 @@ class CameraConfig:
 
 @dataclass(slots=True)
 class SceneConfig:
+    # 单独启用真机圆管标定，历史场景沿用原有几何与方向约定。
+    pipe_top_calibrated: bool = False
     table_center_m: list[float] = field(default_factory=lambda: [0.35, 0.0, 0.27])
     table_half_size_m: list[float] = field(default_factory=lambda: [0.55, 0.45, 0.02])
     robot_base_position_m: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.29])
@@ -195,6 +197,8 @@ class TaskConfig:
     direction: str = "forward"
     arc_start_deg: float = -175.0
     arc_sweep_deg: float = 350.0
+    # 世界系固定 TCP 外旋 XYZ 角；留空时按局部焊缝标架生成。
+    fixed_tcp_rpy_deg: list[float] | None = None
     approach_speed_mps: float = 0.06
     speed_mps: float = 0.02
     retreat_speed_mps: float = 0.04
@@ -223,8 +227,8 @@ class RandomizationConfig:
         yaw_deg: 工件偏航角的最大变化。
         trihedral_camera_margin_deg: 三面角开口内的相机视线与任一立板的最小
             水平夹角；三面角 yaw 围绕朝向全局相机的开口角平分线采样。
-        joint_degs: 六个关节相对 staging 构型的最大变化。
-        initial_joint1_range_deg: 初始轴 1 的绝对均匀采样范围。
+        joint_degs: 六轴相对预置构型的最大偏移角，启用实测初态时相对于采样中心。
+        initial_joint1_range_deg: 初始轴 1 的绝对角度范围。
         max_sampling_attempts: 不可达或碰撞时的最大重采样次数。
         initial_tcp_m: 初始 TCP 各轴最大平移扰动。
         recovery_probability: episode 中插入恢复扰动的概率。
@@ -255,6 +259,10 @@ class RandomizationConfig:
         background_color_jitter: 桌面和地面中性色的最大扰动。
     """
 
+    # 可选的世界系 X 采样区间，单位米；Y 仍按 xy_m 采样。
+    x_range_m: list[float] | None = None
+    # 按 pipe_top_fix 的采集频数联合采样初始关节角、固定姿态和腕相机安装参数。
+    sample_pipe_top_profiles: bool = False
     xy_m: float = 0.05
     z_m: float = 0.0
     yaw_deg: float = 15.0
@@ -618,6 +626,8 @@ class AppConfig:
 
     def validate(self) -> None:
         self.timing.validate()
+        if self.scene.pipe_top_calibrated and self.task.seam_id != "pipe_top":
+            raise ValueError("pipe_top_calibrated requires the pipe_top seam")
         if len(self.robot.initial_joint_deg) != 6:
             raise ValueError("robot.initial_joint_deg must contain six values")
         angular_speed = self.robot.tcp_angular_speed_limit_rad_s
