@@ -38,18 +38,16 @@ def test_deployment_can_load_all_task_modules() -> None:
     tasks = deployment_task_configs(config)
 
     assert [item.task.task_id for item in tasks] == [
-        "curve_plate",
-        "l_joint",
-        "pipe_bottom",
+        "path_plate",
         "pipe_top",
-        "trihedral_horizontal",
+        "square_tube_corner",
         "trihedral_vertical",
     ]
     assert all(item.policy.family == "trajectory_vla" for item in tasks)
     assert all(item.policy.checkpoint == config.policy.checkpoint for item in tasks)
     assert len({deployment_output_dir(item) for item in tasks}) == 1
     assert (
-        next(item for item in tasks if item.task.task_id == "pipe_top").deployment.max_steps == 3300
+        next(item for item in tasks if item.task.task_id == "pipe_top").deployment.max_steps == 1800
     )
 
 
@@ -118,9 +116,10 @@ def test_scene_include_tasks_filters_scene_without_switching_mode(
 def test_scene_limit_selects_first_scenes_without_modifying_bank(tmp_path, monkeypatch) -> None:
     """快速诊断只限制固定场景数，不把 scene 模式改为随机模式。"""
     config = AppConfig.load("configs/deploy/smolvla.yaml")
-    config.deployment.include_tasks = ["pipe_bottom"]
+    config.deployment.mode = "scene"
+    config.deployment.include_tasks = ["pipe_top"]
     config.deployment.scene_limit = 1
-    scene = {"task": {"task_id": "pipe_bottom"}, "episode": 0}
+    scene = {"task": {"task_id": "pipe_top"}, "episode": 0}
     bank = {"scenes": [scene, {**scene, "episode": 1}]}
     calls = []
     monkeypatch.setattr(simulation_rollout, "load_scene_bank", lambda path: bank)
@@ -174,7 +173,7 @@ def test_all_tasks_write_subdirectories_and_combined_metrics(
     monkeypatch.setattr(simulation_rollout, "rollout_episode", fake_rollout)
     reports = deploy_episodes(config, object())
 
-    assert len(reports) == 6
+    assert len(reports) == 4
     root = next((tmp_path / "smolvla_weldpath_relative_v1").iterdir())
     assert (root / "metrics_summary.json").exists()
     assert not (root / "summary.json").exists()

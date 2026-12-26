@@ -1,3 +1,0 @@
-includes:
-  - pi0_5.yaml
-  - ../tasks/curve_plate.yaml

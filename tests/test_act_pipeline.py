@@ -30,7 +30,7 @@ from welding_path_vla.policies.simulation_rollout import (
 )
 from welding_path_vla.policies.spec import ACT
 from welding_path_vla.policies.training import TrainingRequest
-from welding_path_vla.simulation.evaluation_scenes import config_for_scene, load_scene_bank
+from welding_path_vla.simulation.evaluation_scenes import config_for_scene
 
 
 def test_act_training_command_uses_lerobot_dataset_tools() -> None:
@@ -241,11 +241,14 @@ def test_scene_rollout_uses_exit_completion_state_machine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """固定场景也必须经过“到达末端→离开焊缝”两阶段完成判定。"""
-    scene = next(
-        item
-        for item in load_scene_bank("configs/evaluation_scenes_v2.json")["scenes"]
-        if item["task"]["task_id"] == "l_joint"
-    )
+    from welding_path_vla.simulation import WeldingEnv
+
+    env = WeldingEnv(AppConfig.load("configs/pipe_top.yaml"), seed=7, camera_observations=False)
+    try:
+        env.randomize_workpiece(np.random.default_rng(7))
+        scene = {**env.scene_state(), "episode": 0}
+    finally:
+        env.close()
     config = config_for_scene(AppConfig.load("configs/act.yaml"), scene)
     config.deployment.max_steps = 1
     config.deployment.record_video = False

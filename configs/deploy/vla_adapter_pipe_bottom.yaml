@@ -1,3 +1,0 @@
-includes:
-  - vla_adapter.yaml
-  - ../tasks/pipe_bottom.yaml

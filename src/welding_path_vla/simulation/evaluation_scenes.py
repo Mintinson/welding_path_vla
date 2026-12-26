@@ -29,9 +29,7 @@ def load_scene_bank(path: str | Path) -> dict[str, Any]:
     for scene in bank["scenes"]:
         task = scene.get("task", {})
         task_id = task.get("task_id") if isinstance(task, dict) else None
-        if not task_id or not all(
-            key in scene for key in ("scene", "robot", "workpiece")
-        ):
+        if not task_id or not all(key in scene for key in ("scene", "robot", "workpiece")):
             raise ValueError("each scene must contain scene, robot, workpiece and task state")
         episode = int(scene.get("episode", -1))
         if episode < 0:

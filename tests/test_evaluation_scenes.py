@@ -26,11 +26,11 @@ def test_scene_bank_rejects_duplicate_scenes(tmp_path: Path) -> None:
     bank = {
         "version": 2,
         "complete": True,
-        "scenes": [minimal_scene("l_joint", 0)],
+        "scenes": [minimal_scene("pipe_top", 0)],
     }
     path.write_text(json.dumps(bank), encoding="utf-8")
     assert len(load_scene_bank(path)["scenes"]) == 1
-    bank["scenes"].append(minimal_scene("l_joint", 0))
+    bank["scenes"].append(minimal_scene("pipe_top", 0))
     path.write_text(json.dumps(bank), encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate scene"):
         load_scene_bank(path)
@@ -38,7 +38,7 @@ def test_scene_bank_rejects_duplicate_scenes(tmp_path: Path) -> None:
 
 def test_scene_config_keeps_deployment_from_model_and_loads_scene_state() -> None:
     reference = AppConfig()
-    reference.task.task_id = "l_joint"
+    reference.task.task_id = "pipe_top"
     model = AppConfig()
     model.policy.family = "pi0"
     model.policy.checkpoint = "model-checkpoint"
@@ -64,8 +64,10 @@ def test_scene_config_keeps_deployment_from_model_and_loads_scene_state() -> Non
         },
         "workpiece": {
             "geometry": reference_values["workpiece"],
-            "pose": {"position_m": reference_values["scene"]["workpiece_position_m"],
-                     "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0]},
+            "pose": {
+                "position_m": reference_values["scene"]["workpiece_position_m"],
+                "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0],
+            },
             "surface": {},
         },
     }
@@ -75,14 +77,14 @@ def test_scene_config_keeps_deployment_from_model_and_loads_scene_state() -> Non
     assert replay.deployment.output_root == "outputs/compare"
     assert replay.camera.render_gpu_device_id == 1
     assert replay.camera.global_fovy_deg == 61.0
-    assert replay.task.task_id == "l_joint"
+    assert replay.task.task_id == "pipe_top"
 
 
 def test_scene_bank_rejects_old_embedded_config(tmp_path: Path) -> None:
     bank = {
         "version": 1,
         "complete": True,
-        "scenes": [{"task": "l_joint", "episode": 0, "config": {}}],
+        "scenes": [{"task": "pipe_top", "episode": 0, "config": {}}],
     }
     path = tmp_path / "bank.json"
     path.write_text(json.dumps(bank), encoding="utf-8")

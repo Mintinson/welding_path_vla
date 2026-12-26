@@ -23,7 +23,7 @@ def test_deployment_keeps_render_gpu_visible(monkeypatch, visible):
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     monkeypatch.setattr(SLARuntime, "from_pretrained", lambda *args, **kwargs: object())
     monkeypatch.setattr(simulation_rollout, "deploy_episodes", lambda *args: [])
-    config = AppConfig.load("configs/deploy/sla_curve_plate.yaml")
+    config = AppConfig.load("configs/deploy/sla_pipe_top.yaml")
     config.camera.render_gpu_device_id = 1
 
     SLAPipeline().deploy_simulation(config, "unused")
@@ -40,7 +40,7 @@ def test_deployment_preserves_explicit_egl_device(monkeypatch):
     monkeypatch.setenv("MUJOCO_EGL_DEVICE_ID", "0")
     monkeypatch.setattr(SLARuntime, "from_pretrained", lambda *args, **kwargs: object())
     monkeypatch.setattr(simulation_rollout, "deploy_episodes", lambda *args: [])
-    SLAPipeline().deploy_simulation(AppConfig.load("configs/deploy/sla_curve_plate.yaml"), "unused")
+    SLAPipeline().deploy_simulation(AppConfig.load("configs/deploy/sla_pipe_top.yaml"), "unused")
     assert os.environ["MUJOCO_EGL_DEVICE_ID"] == "0"
 
 
@@ -65,7 +65,7 @@ def test_real_sla_inference_preserves_camera_pixels(monkeypatch):
     def verify(config, runtime):
         """在实际部署入口加载的运行时旁创建同一固定场景。"""
         bank = json.loads(Path(config.deployment.scene_bank_path).read_text())
-        scene = next(s for s in bank["scenes"] if s["task"]["task_id"] == "curve_plate")
+        scene = next(s for s in bank["scenes"] if s["task"]["task_id"] == "pipe_top")
         config = config_for_scene(config, scene)
         simulation = WeldingEnv(config, config.deployment.seed)
         try:
@@ -91,6 +91,6 @@ def test_real_sla_inference_preserves_camera_pixels(monkeypatch):
 
     monkeypatch.setattr(simulation_rollout, "deploy_episodes", verify)
     SLAPipeline().deploy_simulation(
-        AppConfig.load("configs/deploy/sla_curve_plate.yaml"),
+        AppConfig.load("configs/deploy/sla_pipe_top.yaml"),
         os.environ["SLA_RENDER_CHECKPOINT"],
     )

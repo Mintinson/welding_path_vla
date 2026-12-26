@@ -37,10 +37,8 @@ from welding_path_vla.policies.trajectory_vla.modeling_trajectory_vla import Tra
 @pytest.mark.parametrize(
     ("path", "seam"),
     [
-        ("configs/deploy/trajectory_vla_l_joint.yaml", "straight_fillet"),
-        ("configs/deploy/trajectory_vla_pipe_bottom.yaml", "pipe_bottom"),
         ("configs/deploy/trajectory_vla_pipe_top.yaml", "pipe_top"),
-        ("configs/deploy/trajectory_vla_curve_plate.yaml", "curve_seam"),
+        ("configs/deploy/trajectory_vla_trihedral_vertical.yaml", "vertical_corner"),
     ],
 )
 def test_trajectory_vla_configs_switch_complete_tasks(path: str, seam: str) -> None:

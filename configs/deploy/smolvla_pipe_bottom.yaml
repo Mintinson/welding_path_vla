@@ -1,6 +1,0 @@
-includes:
-  - smolvla.yaml
-  - ../tasks/pipe_bottom.yaml
-
-deployment:
-  max_steps: 1200

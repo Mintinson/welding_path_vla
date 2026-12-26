@@ -72,11 +72,11 @@ def test_task_filter_uses_lerobot_episode_subset(monkeypatch: Any) -> None:
             return iter(
                 [
                     (
-                        "Weld along the straight fillet seam of the L-shaped workpiece.",
+                        "Weld along the circular seam around the top rim of the pipe.",
                         SimpleNamespace(task_index=0),
                     ),
                     (
-                        "Weld along the periodic curved seam on the flat plate.",
+                        "Weld along the straight butt seam between the two flat plates.",
                         SimpleNamespace(task_index=1),
                     ),
                 ]
@@ -87,32 +87,31 @@ def test_task_filter_uses_lerobot_episode_subset(monkeypatch: Any) -> None:
         episodes=[
             {
                 "episode_index": 0,
-                "tasks": ["Weld along the straight fillet seam of the L-shaped workpiece."],
+                "tasks": ["Weld along the circular seam around the top rim of the pipe."],
                 "length": 10,
             },
             {
                 "episode_index": 1,
-                "tasks": ["Weld along the periodic curved seam on the flat plate."],
+                "tasks": ["Weld along the straight butt seam between the two flat plates."],
                 "length": 20,
             },
             {
                 "episode_index": 2,
-                "tasks": ["Weld along the straight fillet seam of the L-shaped workpiece."],
+                "tasks": ["Weld along the circular seam around the top rim of the pipe."],
                 "length": 30,
             },
         ],
     )
     monkeypatch.setattr(policy_data, "metadata", lambda training: meta)
     config = AppConfig.load("configs/smolvla.yaml")
-    training_config = replace(config.training, include_tasks=["l_joint"], resume=False)
+    training_config = replace(config.training, include_tasks=["pipe_top"], resume=False)
 
     assert filtered_episode_indices(training_config) == [0, 2]
     assert [
-        (item.name, item.episodes, item.frames)
-        for item in dataset_task_summaries(training_config)
+        (item.name, item.episodes, item.frames) for item in dataset_task_summaries(training_config)
     ] == [
-        ("Weld along the straight fillet seam of the L-shaped workpiece.", 2, 40),
-        ("Weld along the periodic curved seam on the flat plate.", 1, 20),
+        ("Weld along the circular seam around the top rim of the pipe.", 2, 40),
+        ("Weld along the straight butt seam between the two flat plates.", 1, 20),
     ]
     train_config = make_train_config(config.policy, training_config, SMOLVLA)
     assert train_config.dataset.episodes == [0, 2]
@@ -138,9 +137,7 @@ def test_filtered_training_stats_use_only_selected_rows() -> None:
     states = np.zeros((4, 13), dtype=np.float32)
     states[:, 6] = [0.0, 0.1, 1.0, 1.1]
     states[:, 9] = 1.0
-    actions = np.tile([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], (4, 1)).astype(
-        np.float32
-    )
+    actions = np.tile([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], (4, 1)).astype(np.float32)
     actions[:, 0] = [0.1, 0.2, 1.1, 1.2]
     dataset = SimpleNamespace(
         hf_dataset={

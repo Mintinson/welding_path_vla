@@ -12,17 +12,26 @@ from welding_path_vla.policies.runtime import LeRobotRuntime
 from welding_path_vla.policies.simulation_rollout import rollout_episode
 from welding_path_vla.policies.sla import runtime as sla_runtime
 from welding_path_vla.policies.spec import ACT
-from welding_path_vla.simulation.evaluation_scenes import config_for_scene, load_scene_bank
+from welding_path_vla.simulation import WeldingEnv
+from welding_path_vla.simulation.evaluation_scenes import config_for_scene
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax"])
 def test_fixed_scene_restarts_action_sampling(backend, tmp_path, monkeypatch):
     """重用真实运行时，在不同长度的前序 rollout 后比较同一场景的噪声。"""
-    bank = load_scene_bank("configs/evaluation_scenes_v2.json")
-    lead_in, target = [s for s in bank["scenes"] if s["task"]["task_id"] == "l_joint"][:2]
     base = AppConfig.load("configs/act.yaml")
     base.camera.width = base.camera.height = 32
     base.deployment.record_video = False
+    scenes = []
+    env = WeldingEnv(AppConfig.load("configs/pipe_top.yaml"), seed=7, camera_observations=False)
+    try:
+        for episode in range(2):
+            env.reset(seed=7 + episode)
+            env.randomize_workpiece(np.random.default_rng(7 + episode))
+            scenes.append({**env.scene_state(), "episode": episode})
+    finally:
+        env.close()
+    lead_in, target = scenes
 
     if backend == "jax":
         jax = pytest.importorskip("jax")

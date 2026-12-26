@@ -1,0 +1,7 @@
+includes:
+  - ../sla.yaml
+policy:
+  checkpoint: outputs/train/sla_pipe_top_smoke
+deployment:
+  episodes: 3
+  include_tasks: [pipe_top]

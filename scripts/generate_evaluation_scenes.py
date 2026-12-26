@@ -12,7 +12,7 @@ import numpy as np
 
 os.environ.setdefault("MUJOCO_GL", "egl")
 
-from welding_path_vla.core.config import AppConfig  # noqa: I001
+from welding_path_vla.core.config import AppConfig
 from welding_path_vla.core.config_files import compose_config, merge_config
 from welding_path_vla.simulation import WeldingEnv
 from welding_path_vla.simulation.evaluation_scenes import SCENE_BANK_VERSION
@@ -20,6 +20,7 @@ from welding_path_vla.simulation.task_sampling import (
     sample_feasible_trajectory,
     sample_task_config,
 )
+
 
 def broaden_randomization(config: AppConfig, bright: bool) -> None:
     """扩大空间与任务范围，并使用清晰、均衡的评价照明。
@@ -29,20 +30,24 @@ def broaden_randomization(config: AppConfig, bright: bool) -> None:
         bright: 真时使用更亮的保留域，否则使用更暗的保留域。
     """
     randomization = config.randomization
-    randomization.lighting_intensity_range = (
-        [1.15, 1.30]
-        if bright
-        else [1.00, 1.15]
-    )
+    randomization.lighting_intensity_range = [1.15, 1.30] if bright else [1.00, 1.15]
     # 单灯加随机方向会产生大面积欠曝；固定双灯，仍保留强度、色温、位置和方向随机性。
     randomization.lighting_count_range = [2, 2]
     for name in (
-        "xy_m", "yaw_deg", "initial_tcp_m", "work_angle_range_deg",
-        "travel_angle_range_deg", "tool_roll_range_deg", "arc_start_range_deg",
-        "arc_sweep_range_deg", "speed_range_mps", "curve_amplitude_range_m",
-        "curve_frequency_range", "seam_length_range_m", "trihedral_size_range_m",
-        "workpiece_color_jitter", "workpiece_finish_jitter",
-        "lighting_azimuth_range_deg", "lighting_elevation_range_deg",
+        "xy_m",
+        "yaw_deg",
+        "initial_tcp_m",
+        "work_angle_range_deg",
+        "travel_angle_range_deg",
+        "tool_roll_range_deg",
+        "arc_start_range_deg",
+        "arc_sweep_range_deg",
+        "speed_range_mps",
+        "seam_length_range_m",
+        "workpiece_color_jitter",
+        "workpiece_finish_jitter",
+        "lighting_azimuth_range_deg",
+        "lighting_elevation_range_deg",
         "background_color_jitter",
     ):
         setattr(randomization, name, getattr(randomization, name) * 1.2)

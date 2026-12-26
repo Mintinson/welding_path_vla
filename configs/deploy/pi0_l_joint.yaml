@@ -1,6 +1,0 @@
-includes:
-  - pi0.yaml
-  - ../tasks/l_joint.yaml
-
-deployment:
-  max_steps: 1000
