@@ -1,0 +1,47 @@
+workpiece:
+  kind: square_tube_channel
+  # 上方空心圆角方管 60×60×147 mm（壁厚 5 mm，外圆角 7.5 mm），下方倒扣槽钢 115×118×50 mm。
+  square_tube_size_m: [0.060, 0.060, 0.147]
+  square_tube_wall_thickness_m: 0.005
+  square_tube_corner_radius_m: 0.0075
+  square_base_size_m: [0.115, 0.118, 0.050]
+  square_base_top_thickness_m: 0.004
+  square_base_wall_thickness_m: 0.006
+  square_weld_size_m: 0.005
+  square_turn_radius_m: 0.011
+
+task:
+  task_id: square_tube_corner
+  instruction: Weld continuously along the two front fillet seams and rounded corner at the base of the square tube.
+  seam_id: square_front_corner
+  direction: forward
+  # 单侧起止点到虚拟拐角距离 54 mm（含 11 mm 外圆角半径），总弧长约 103.3 mm。
+  seam_length_m: 0.054
+  speed_mps: 0.010
+  approach_speed_mps: 0.040
+  retreat_speed_mps: 0.039
+  tcp_clearance_m: 0.002
+  work_angle_deg: 0.0
+  travel_angle_deg: 0.0
+  tool_roll_deg: 0.0
+  orientation_follow_ratio: 1.0
+  staging_clearance_m: 0.070
+  approach_distance_m: 0.044
+  retreat_distance_m: 0.038
+
+randomization:
+  xy_m: 0.20
+  yaw_deg: 26.0
+  seam_length_range_m: 0.003
+  work_angle_range_deg: 0.0
+  # 外倾角 36° 附近 ±3° 微扰；腕部相机水平视向与所跟直线正交允许 ±5° 容差。
+  travel_angle_range_deg: 3.0
+  tool_roll_range_deg: 5.0
+  speed_range_mps: 0.0
+  reverse_probability: 0.5
+
+collection:
+  dataset_root: datasets/weldpath_square_v3
+
+deployment:
+  max_steps: 1800
