@@ -7,6 +7,7 @@ from welding_path_vla.simulation.tasks.seams import (
     SeamPath,
     SeamProjection,
     SinusoidalSeamPath,
+    SquareFilletSeamPath,
     StraightSeamPath,
 )
 
@@ -17,5 +18,6 @@ __all__ = [
     "SeamPath",
     "SeamProjection",
     "SinusoidalSeamPath",
+    "SquareFilletSeamPath",
     "StraightSeamPath",
 ]

@@ -15,6 +15,7 @@ from welding_path_vla.simulation.tasks import (
     RoundedCornerSeamPath,
     SeamPath,
     SinusoidalSeamPath,
+    SquareFilletSeamPath,
     StraightSeamPath,
 )
 
@@ -130,6 +131,9 @@ class WorkpieceObject(MujocoObject):
         builders = {
             "l_joint": self.build_l_joint,
             "pipe_on_plate": self.build_pipe_on_plate,
+            "flat_butt_plate": self.build_flat_butt_plate,
+            "t_gusset_corner": self.build_t_gusset_corner,
+            "square_tube_channel": self.build_square_tube_channel,
             "curve_plate": self.build_curve_plate,
             "trihedral_corner": self.build_trihedral_corner,
         }
@@ -223,6 +227,336 @@ class WorkpieceObject(MujocoObject):
                     "rgba": STEEL_RGBA,
                 },
             )
+        self.append_weld_visuals(body)
+        self.append_seam_sites(body)
+        return body
+
+    def build_flat_butt_plate(self) -> ET.Element:
+        """创建 130 × 101 mm 对接平板工件（局部 X 为短边 101 mm，局部 Y 为长边焊缝 130 mm）。"""
+        body = self.build_root()
+        plate = np.asarray(self.config.workpiece.flat_plate_size_m) / 2.0
+        append_geom_pair(
+            body,
+            {
+                "name": "flat_butt_plate",
+                "type": "box",
+                "size": array_to_string(plate),
+                "rgba": PLATE_RGBA,
+            },
+        )
+        # 与实拍隆起焊道对齐的隐藏碰撞胶囊，避免仿真探针穿透焊道冠部。
+        bead_radius = 0.0035
+        bead_center_z = float(
+            plate[2] + self.config.workpiece.flat_plate_bead_height_m - bead_radius
+        )
+        bead_half_len = max(0.01, float(plate[1]) - 0.0065)
+        ET.SubElement(
+            body,
+            "geom",
+            {
+                "name": "flat_butt_bead",
+                "type": "capsule",
+                "fromto": array_to_string(
+                    [0.0, -bead_half_len, bead_center_z, 0.0, bead_half_len, bead_center_z]
+                ),
+                "size": str(bead_radius),
+                "group": "0",
+                "contype": "2",
+                "conaffinity": "1",
+                "rgba": "0 0 0 0",
+            },
+        )
+        self.append_weld_visuals(body)
+        self.append_seam_sites(body)
+        return body
+
+    def build_t_gusset_corner(self) -> ET.Element:
+        """创建带双面 90° 内角的 T 形三角加强筋竖焊工件。
+
+        局部坐标系约定：底板平铺在 X∈[-t/2, D-t/2]、Y∈[-W/2, +W/2]；
+        主立板竖立于 X=0（宽 W × 高 H）；中央三角加强筋竖立于 Y=0，底宽 D-t-2 mm、
+        顶宽 6 mm，左右两侧各形成一个对称的 90° 竖直内角腔。
+        """
+        body = self.build_root()
+        workpiece = self.config.workpiece
+        floor_x, floor_y, thickness = workpiece.t_gusset_floor_size_m
+        wall_h = workpiece.t_gusset_wall_height_m
+        half_t = thickness / 2.0
+
+        # 1. 矩形底板与主立板（宽 100 mm × 高 70 mm）。
+        append_geom_pair(
+            body,
+            {
+                "name": "t_gusset_floor",
+                "type": "box",
+                "pos": array_to_string([(floor_x - thickness) / 2.0, 0.0, 0.0]),
+                "size": array_to_string([floor_x / 2.0, floor_y / 2.0, half_t]),
+                "rgba": PLATE_RGBA,
+            },
+        )
+        append_geom_pair(
+            body,
+            {
+                "name": "t_gusset_back_wall",
+                "type": "box",
+                "pos": array_to_string([0.0, 0.0, half_t + wall_h / 2.0]),
+                "size": array_to_string([half_t, floor_y / 2.0, wall_h / 2.0]),
+                "rgba": PLATE_RGBA,
+            },
+        )
+
+        # 2. 中央三角加强筋立板（8 顶点凸包 mesh，带显式 2D texcoord 供烘焙角根 AO 与切边反光）。
+        x_root = half_t
+        x_bot = floor_x - half_t - 0.002
+        x_top = half_t + 0.006
+        z_bot = half_t
+        z_top = half_t + wall_h - 0.002
+        verts = [
+            x_root,
+            -half_t,
+            z_bot,
+            x_bot,
+            -half_t,
+            z_bot,
+            x_top,
+            -half_t,
+            z_top,
+            x_root,
+            -half_t,
+            z_top,
+            x_root,
+            half_t,
+            z_bot,
+            x_bot,
+            half_t,
+            z_bot,
+            x_top,
+            half_t,
+            z_top,
+            x_root,
+            half_t,
+            z_top,
+        ]
+        u_top = (x_top - x_root) / max(x_bot - x_root, 1e-6)
+        texcoords = [
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            u_top,
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            u_top,
+            1.0,
+            0.0,
+            1.0,
+        ]
+        faces = [
+            0,
+            1,
+            2,
+            0,
+            2,
+            3,
+            4,
+            6,
+            5,
+            4,
+            7,
+            6,
+            0,
+            4,
+            1,
+            1,
+            4,
+            5,
+            1,
+            5,
+            2,
+            2,
+            5,
+            6,
+            2,
+            6,
+            3,
+            3,
+            6,
+            7,
+            3,
+            7,
+            0,
+            0,
+            7,
+            4,
+        ]
+        ET.SubElement(
+            self.asset,
+            "mesh",
+            {
+                "name": "t_gusset_fin_mesh",
+                "vertex": " ".join(f"{v:.6f}" for v in verts),
+                "texcoord": " ".join(f"{val:.6f}" for val in texcoords),
+                "face": " ".join(str(idx) for idx in faces),
+            },
+        )
+        append_geom_pair(
+            body,
+            {
+                "name": "t_gusset_fin",
+                "type": "mesh",
+                "mesh": "t_gusset_fin_mesh",
+                "rgba": PLATE_RGBA,
+            },
+        )
+
+        # 3. 两侧竖直角焊缝隐藏碰撞胶囊，防止仿真探针穿透实拍焊道。
+        for label, side in (("pos", 1.0), ("neg", -1.0)):
+            bx = half_t + 0.0015
+            by = side * (half_t + 0.0015)
+            ET.SubElement(
+                body,
+                "geom",
+                {
+                    "name": f"t_gusset_bead_{label}",
+                    "type": "capsule",
+                    "fromto": array_to_string(
+                        [bx, by, half_t + 0.003, bx, by, half_t + wall_h - 0.007]
+                    ),
+                    "size": "0.0028",
+                    "group": "0",
+                    "contype": "2",
+                    "conaffinity": "1",
+                    "rgba": "0 0 0 0",
+                },
+            )
+        self.append_weld_visuals(body)
+        self.append_seam_sites(body)
+        return body
+
+    def build_square_tube_channel(self) -> ET.Element:
+        """创建上方 60×60×147 mm 圆角方管与下方 115×118×50 mm 倒扣槽钢底座工件。
+
+        局部坐标系以底面触桌平面为 z=0：
+          - 倒扣槽钢底座：X 方向为槽钢通长 (115 mm，两端开口)，Y 方向为槽宽 (118 mm)，
+            高 50 mm，顶板厚 4 mm (z∈[46, 50] mm)，两侧腹板厚 6 mm (z∈[0, 46] mm)；
+          - 上方空心方管：居中立于顶板上表面 (z∈[50, 197] mm)，外宽 60×60 mm，壁厚 5 mm，
+            外圆角半径 7.5 mm；碰撞体精确贴合外圆角与 5×5 mm 梯形角焊道，避免拐角误碰。
+        """
+        body = self.build_root()
+        wp = self.config.workpiece
+        base_x, base_y, base_h = wp.square_base_size_m
+        top_t = wp.square_base_top_thickness_m
+        wall_t = wp.square_base_wall_thickness_m
+        tube_x, tube_y, tube_h = wp.square_tube_size_m
+        corner_r = wp.square_tube_corner_radius_m
+        weld_s = wp.square_weld_size_m
+
+        # 1. 倒扣槽钢顶板（同时提供 u_channel_top_visual 供 SteelTable 计算桌面暗影）。
+        append_geom_pair(
+            body,
+            {
+                "name": "u_channel_top",
+                "type": "box",
+                "pos": array_to_string([0.0, 0.0, base_h - top_t / 2.0]),
+                "size": array_to_string([base_x / 2.0, base_y / 2.0, top_t / 2.0]),
+                "rgba": PLATE_RGBA,
+            },
+        )
+        # 槽钢两侧竖直支腿碰撞体（纯视觉支腿与内圆角在 decorate_square_tube_channel 中构建）。
+        leg_h = base_h - top_t
+        for label, sign in (("pos", 1.0), ("neg", -1.0)):
+            ET.SubElement(
+                body,
+                "geom",
+                {
+                    "name": f"u_channel_leg_{label}_collision",
+                    "type": "box",
+                    "pos": array_to_string(
+                        [0.0, sign * (base_y / 2.0 - wall_t / 2.0), leg_h / 2.0]
+                    ),
+                    "size": array_to_string([base_x / 2.0, wall_t / 2.0, leg_h / 2.0]),
+                    "group": "0",
+                    "contype": "2",
+                    "conaffinity": "1",
+                    "rgba": "0 0 0 0",
+                },
+            )
+
+        # 2. 上方圆角方管精确圆角包络碰撞体（双十字箱体 + 四角圆柱，保留真实外圆角净空）。
+        hx, hy = tube_x / 2.0, tube_y / 2.0
+        z_tube_mid = base_h + tube_h / 2.0
+        for cname, sz in (
+            ("square_tube_col_x", [hx, max(hy - corner_r, 0.005), tube_h / 2.0]),
+            ("square_tube_col_y", [max(hx - corner_r, 0.005), hy, tube_h / 2.0]),
+        ):
+            ET.SubElement(
+                body,
+                "geom",
+                {
+                    "name": cname,
+                    "type": "box",
+                    "pos": array_to_string([0.0, 0.0, z_tube_mid]),
+                    "size": array_to_string(sz),
+                    "group": "0",
+                    "contype": "2",
+                    "conaffinity": "1",
+                    "rgba": "0 0 0 0",
+                },
+            )
+        for ix, sx in enumerate((-1.0, 1.0)):
+            for iy, sy in enumerate((-1.0, 1.0)):
+                ET.SubElement(
+                    body,
+                    "geom",
+                    {
+                        "name": f"square_tube_col_c{ix}{iy}",
+                        "type": "cylinder",
+                        "pos": array_to_string(
+                            [sx * (hx - corner_r), sy * (hy - corner_r), z_tube_mid]
+                        ),
+                        "size": array_to_string([corner_r, tube_h / 2.0]),
+                        "group": "0",
+                        "contype": "2",
+                        "conaffinity": "1",
+                        "rgba": "0 0 0 0",
+                    },
+                )
+
+        # 3. 5×5 mm 梯形焊道底座碰撞胶囊（内收 0.8 mm 防探针贴面擦碰误报，同时阻止穿透焊脚）。
+        weld_r = 0.0022
+        weld_off_x = hx + weld_s * 0.42
+        weld_off_y = hy + weld_s * 0.42
+        weld_z = base_h + weld_s * 0.45
+        span_x = max(hx - corner_r, 0.005)
+        span_y = max(hy - corner_r, 0.005)
+        for idx, seg in enumerate(
+            (
+                [weld_off_x, -span_y, weld_z, weld_off_x, span_y, weld_z],
+                [-weld_off_x, -span_y, weld_z, -weld_off_x, span_y, weld_z],
+                [-span_x, weld_off_y, weld_z, span_x, weld_off_y, weld_z],
+                [-span_x, -weld_off_y, weld_z, span_x, -weld_off_y, weld_z],
+            )
+        ):
+            ET.SubElement(
+                body,
+                "geom",
+                {
+                    "name": f"square_weld_col_{idx}",
+                    "type": "capsule",
+                    "fromto": array_to_string(seg),
+                    "size": str(weld_r),
+                    "group": "0",
+                    "contype": "2",
+                    "conaffinity": "1",
+                    "rgba": "0 0 0 0",
+                },
+            )
+
         self.append_weld_visuals(body)
         self.append_seam_sites(body)
         return body
@@ -411,6 +745,95 @@ class WorkpieceObject(MujocoObject):
                 rotation @ np.array([0.0, 0.0, 1.0]),
             )
 
+        if workpiece.kind == "flat_butt_plate":
+            # 焊缝沿局部 Y 轴（130 mm 长边）居中布置，高度位于板顶 + 焊道余高 + 净空。
+            z_height = (
+                workpiece.flat_plate_size_m[2] / 2.0
+                + workpiece.flat_plate_bead_height_m
+                + task.tcp_clearance_m
+            )
+            half_length = task.seam_length_m / 2.0
+            start_local = np.array([0.0, -half_length, z_height])
+            end_local = np.array([0.0, half_length, z_height])
+            if task.direction == "reverse":
+                start_local, end_local = end_local, start_local
+            normal_local = np.array([0.0, 0.0, 1.0])
+            return StraightSeamPath(
+                task.seam_id,
+                position + rotation @ start_local,
+                position + rotation @ end_local,
+                rotation @ normal_local,
+                rotation @ normal_local,
+            )
+
+        if workpiece.kind == "t_gusset_corner":
+            # 自动选择开口角平分线更面向全局相机的一侧内角（+Y 或 -Y）。
+            cam_world = np.asarray(self.config.scene.table_center_m, dtype=np.float64) + np.asarray(
+                self.config.scene.global_camera_position_table_m, dtype=np.float64
+            )
+            to_cam = cam_world[:2] - position[:2]
+            u_pos = (rotation @ np.array([1.0, 1.0, 0.0]))[:2]
+            u_neg = (rotation @ np.array([1.0, -1.0, 0.0]))[:2]
+            side = 1.0 if float(u_pos @ to_cam) >= float(u_neg @ to_cam) else -1.0
+
+            half_t = workpiece.t_gusset_floor_size_m[2] / 2.0
+            u_open_local = np.array([1.0, side, 0.0]) / np.sqrt(2.0)
+            # 焊道根部凸起约 4.8 mm + 净空 2.0 mm = 6.8 mm（距两立板内面各 4.8 mm）。
+            offset = 0.0048 + task.tcp_clearance_m
+            corner_xy = np.array([half_t, side * half_t, 0.0]) + offset * u_open_local
+            z_bot = half_t + workpiece.trihedral_corner_margin_m
+            z_top = z_bot + task.seam_length_m
+            # 真机 v3 约定：forward 为由上往下，reverse 为由下往上。
+            start_local = corner_xy + np.array([0.0, 0.0, z_top])
+            end_local = corner_xy + np.array([0.0, 0.0, z_bot])
+            if task.direction == "reverse":
+                start_local, end_local = end_local, start_local
+            normal_world = rotation @ u_open_local
+            return StraightSeamPath(
+                task.seam_id,
+                position + rotation @ start_local,
+                position + rotation @ end_local,
+                normal_world,
+                normal_world,
+            )
+
+        if workpiece.kind == "square_tube_channel":
+            # 自动选出最面向全局相机的前拐角，并按全局视角左→右 (CCW) 排序两侧直线。
+            cam_world = np.asarray(self.config.scene.table_center_m, dtype=np.float64) + np.asarray(
+                self.config.scene.global_camera_position_table_m, dtype=np.float64
+            )
+            to_cam = cam_world[:2] - position[:2]
+            # 每组 (n1, n2) 均满足 n1 × n2 = +Z（绕方管俯视逆时针 = 全局相机画面从左到右）。
+            corner_pairs = (
+                (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])),
+                (np.array([0.0, 1.0, 0.0]), np.array([-1.0, 0.0, 0.0])),
+                (np.array([-1.0, 0.0, 0.0]), np.array([0.0, -1.0, 0.0])),
+                (np.array([0.0, -1.0, 0.0]), np.array([1.0, 0.0, 0.0])),
+            )
+            best_n1, best_n2 = max(
+                corner_pairs,
+                key=lambda pair: float((rotation @ (pair[0] + pair[1]))[:2] @ to_cam),
+            )
+            half_tube = min(workpiece.square_tube_size_m[:2]) / 2.0
+            weld_s = workpiece.square_weld_size_m
+            # 实机标定：TCP 相对方管中心偏移 34.5 mm，高度 58.2 mm（z_world ≈ 328.2 mm）。
+            offset_xy = half_tube + 0.0025 + task.tcp_clearance_m
+            height_m = workpiece.square_base_size_m[2] + weld_s + 0.0012 + task.tcp_clearance_m
+            turn_r = workpiece.square_turn_radius_m
+            straight_len = max(0.015, task.seam_length_m - turn_r)
+            return SquareFilletSeamPath(
+                task.seam_id,
+                position,
+                rotation,
+                best_n1,
+                best_n2,
+                offset_xy,
+                height_m,
+                straight_len,
+                turn_r,
+                task.direction == "reverse",
+            )
+
         if workpiece.kind == "curve_plate":
             height = workpiece.curve_plate_size_m[2] / 2 + task.tcp_clearance_m
             return SinusoidalSeamPath(
@@ -511,6 +934,19 @@ class WorkpieceObject(MujocoObject):
                 workpiece.l_joint_thickness_m,
             )
             return "l_joint_" + "x".join(str(round(value * 1000)) for value in dimensions)
+        if workpiece.kind == "flat_butt_plate":
+            dimensions = "x".join(str(round(value * 1000)) for value in workpiece.flat_plate_size_m)
+            return f"flat_butt_plate_{dimensions}"
+        if workpiece.kind == "t_gusset_corner":
+            dims = "x".join(
+                str(round(v * 1000))
+                for v in (*workpiece.t_gusset_floor_size_m, workpiece.t_gusset_wall_height_m)
+            )
+            return f"t_gusset_corner_{dims}"
+        if workpiece.kind == "square_tube_channel":
+            tube_dims = "x".join(str(round(v * 1000)) for v in workpiece.square_tube_size_m)
+            base_dims = "x".join(str(round(v * 1000)) for v in workpiece.square_base_size_m)
+            return f"square_tube_{tube_dims}_channel_{base_dims}"
         if workpiece.kind == "curve_plate":
             dimensions = "x".join(
                 str(round(value * 1000)) for value in workpiece.curve_plate_size_m
@@ -532,9 +968,14 @@ class WorkpieceObject(MujocoObject):
     @property
     def bottom_offset(self) -> np.ndarray:
         """返回根原点到工件最低点的偏移。"""
+        if self.config.workpiece.kind == "square_tube_channel":
+            # 倒扣槽钢以触桌底面为局部 z=0。
+            return np.zeros(3)
         thickness = {
             "l_joint": self.config.workpiece.l_joint_thickness_m,
             "pipe_on_plate": self.config.workpiece.pipe_plate_size_m[2],
+            "flat_butt_plate": self.config.workpiece.flat_plate_size_m[2],
+            "t_gusset_corner": self.config.workpiece.t_gusset_floor_size_m[2],
             "curve_plate": self.config.workpiece.curve_plate_size_m[2],
             "trihedral_corner": self.config.workpiece.trihedral_floor_size_m[2],
         }[self.config.workpiece.kind]
@@ -548,6 +989,21 @@ class WorkpieceObject(MujocoObject):
         elif self.config.workpiece.kind == "pipe_on_plate":
             height = (
                 self.config.workpiece.pipe_plate_size_m[2] / 2 + self.config.workpiece.pipe_height_m
+            )
+        elif self.config.workpiece.kind == "flat_butt_plate":
+            height = (
+                self.config.workpiece.flat_plate_size_m[2] / 2
+                + self.config.workpiece.flat_plate_bead_height_m
+            )
+        elif self.config.workpiece.kind == "t_gusset_corner":
+            height = (
+                self.config.workpiece.t_gusset_floor_size_m[2] / 2
+                + self.config.workpiece.t_gusset_wall_height_m
+            )
+        elif self.config.workpiece.kind == "square_tube_channel":
+            height = (
+                self.config.workpiece.square_base_size_m[2]
+                + self.config.workpiece.square_tube_size_m[2]
             )
         elif self.config.workpiece.kind == "curve_plate":
             height = self.config.workpiece.curve_plate_size_m[2] / 2
@@ -570,6 +1026,13 @@ class WorkpieceObject(MujocoObject):
             )
         elif self.config.workpiece.kind == "pipe_on_plate":
             size = np.asarray(self.config.workpiece.pipe_plate_size_m[:2])
+        elif self.config.workpiece.kind == "flat_butt_plate":
+            size = np.asarray(self.config.workpiece.flat_plate_size_m[:2])
+        elif self.config.workpiece.kind == "t_gusset_corner":
+            fx, fy, t = self.config.workpiece.t_gusset_floor_size_m
+            return float(np.hypot(fx - t / 2.0, fy / 2.0))
+        elif self.config.workpiece.kind == "square_tube_channel":
+            size = np.asarray(self.config.workpiece.square_base_size_m[:2])
         elif self.config.workpiece.kind == "curve_plate":
             size = np.asarray(self.config.workpiece.curve_plate_size_m[:2])
         else:

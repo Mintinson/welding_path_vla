@@ -34,6 +34,36 @@ class TimingConfig:
 
 @dataclass(slots=True)
 class CameraConfig:
+    """双相机几何、离屏渲染、时序延迟与光学成像参数。
+
+    Attributes:
+        width: 渲染图像宽度（像素）。
+        height: 渲染图像高度（像素）。
+        global_name: 全局相机名称。
+        wrist_name: 腕部相机名称。
+        global_fovy_deg: 全局相机垂直视场角（度）。
+        wrist_fovy_deg: 腕部相机垂直视场角（度）。
+        offscreen_backend: MuJoCo 离屏渲染后端。
+        render_gpu_device_id: 离屏渲染 GPU 编号。
+        wrist_position_link6_m: 腕部相机光心在 link6 下的位置（米）。
+        wrist_target_link6_m: 腕部相机注视点在 link6 下的位置（米）。
+        wrist_up_link6: 腕部相机上方向向量（link6 系）。
+        global_fps: 实机全局相机硬件采集帧率，用于异步帧龄相位建模。
+        wrist_fps: 实机腕部相机硬件采集帧率，用于异步帧龄相位建模。
+        global_delay_ms_range: 全局相机相对机器人状态的端到端延迟区间 [min, max]（毫秒）。
+        wrist_delay_ms_range: 腕部相机相对机器人状态的端到端延迟区间 [min, max]（毫秒）。
+        effects_enabled: 是否启用双相机光学成像与色温/模糊/噪声后处理。
+        color_saturation: 原始色彩保留比例，其余与灰度混合以减弱仿真过饱和。
+        global_blur_sigma: 全局相机高斯模糊标准差（小于 0.48 时使用 3×3 核）。
+        wrist_blur_sigma: 腕部相机高斯模糊标准差（小于 0.48 时使用 3×3 核）。
+        noise_std: 相机传感器读出高斯噪声标准差（0–255 标度）。
+        global_exposure: 全局相机基准曝光增益。
+        wrist_exposure: 腕部相机基准曝光增益。
+        global_white_balance: 全局相机 RGB 基准白平衡增益。
+        wrist_white_balance: 腕部相机 RGB 基准白平衡增益。
+        led_bloom_strength: 全局视角下腕部绿色 LED 环的泛光强度系数。
+    """
+
     width: int = 640
     height: int = 480
     global_name: str = "global"
@@ -49,6 +79,20 @@ class CameraConfig:
         default_factory=lambda: [0.057557, -0.025778, 0.389520]
     )
     wrist_up_link6: list[float] = field(default_factory=lambda: [0.0, 0.0, -1.0])
+    global_fps: float = 30.0
+    wrist_fps: float = 60.0
+    global_delay_ms_range: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    wrist_delay_ms_range: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    effects_enabled: bool = False
+    color_saturation: float = 0.50
+    global_blur_sigma: float = 0.36
+    wrist_blur_sigma: float = 0.38
+    noise_std: float = 1.15
+    global_exposure: float = 1.00
+    wrist_exposure: float = 1.02
+    global_white_balance: list[float] = field(default_factory=lambda: [0.99, 1.00, 1.01])
+    wrist_white_balance: list[float] = field(default_factory=lambda: [1.00, 1.00, 1.02])
+    led_bloom_strength: float = 1.0
 
 
 @dataclass(slots=True)
@@ -120,6 +164,8 @@ class WorkpieceConfig:
     pipe_wall_thickness_m: float = 0.004
     pipe_height_m: float = 0.12
     pipe_segments: int = 32
+    flat_plate_size_m: list[float] = field(default_factory=lambda: [0.101, 0.130, 0.0042])
+    flat_plate_bead_height_m: float = 0.0014
     curve_plate_size_m: list[float] = field(default_factory=lambda: [0.30, 0.30, 0.005])
     curve_visual_segments: int = 80
     trihedral_floor_size_m: list[float] = field(default_factory=lambda: [0.24, 0.22, 0.005])
@@ -127,6 +173,18 @@ class WorkpieceConfig:
     trihedral_wall_y_size_m: list[float] = field(default_factory=lambda: [0.23, 0.005, 0.16])
     trihedral_corner_margin_m: float = 0.012
     trihedral_turn_radius_m: float = 0.030
+    # T 形双面三角加强筋竖焊工件：底板 [深 X, 宽 Y, 厚 Z] 与立板高（相对底板顶面）。
+    t_gusset_floor_size_m: list[float] = field(default_factory=lambda: [0.064, 0.100, 0.005])
+    t_gusset_wall_height_m: float = 0.070
+    # 方管+倒扣槽钢工件：上方 60×60×147 mm 圆角方管（壁厚 5 mm），下方 115×118×50 mm 槽钢。
+    square_tube_size_m: list[float] = field(default_factory=lambda: [0.060, 0.060, 0.147])
+    square_tube_wall_thickness_m: float = 0.005
+    square_tube_corner_radius_m: float = 0.0075
+    square_base_size_m: list[float] = field(default_factory=lambda: [0.115, 0.118, 0.050])
+    square_base_top_thickness_m: float = 0.004
+    square_base_wall_thickness_m: float = 0.006
+    square_weld_size_m: float = 0.005
+    square_turn_radius_m: float = 0.011
 
 
 def maximum_seam_length(workpiece: WorkpieceConfig, seam_id: str) -> float | None:
@@ -141,6 +199,13 @@ def maximum_seam_length(workpiece: WorkpieceConfig, seam_id: str) -> float | Non
     """
     if workpiece.kind == "l_joint":
         return workpiece.l_joint_length_m
+    if workpiece.kind == "flat_butt_plate":
+        return workpiece.flat_plate_size_m[1]
+    if workpiece.kind == "t_gusset_corner":
+        return workpiece.t_gusset_wall_height_m - workpiece.trihedral_corner_margin_m
+    if workpiece.kind == "square_tube_channel":
+        half_w = min(workpiece.square_tube_size_m[:2]) / 2.0
+        return 2.0 * half_w + workpiece.square_weld_size_m
     if workpiece.kind == "curve_plate":
         return workpiece.curve_plate_size_m[1]
     if workpiece.kind != "trihedral_corner":
@@ -297,6 +362,12 @@ class RandomizationConfig:
     lighting_azimuth_range_deg: float = 30.0
     lighting_elevation_range_deg: float = 10.0
     background_color_jitter: float = 0.08
+    # 相机光学成像参数按回合固定随机化（单回合内稳定，跨回合提供鲁棒性）。
+    camera_exposure_jitter: float = 0.04
+    camera_white_balance_jitter: float = 0.02
+    camera_saturation_jitter: float = 0.04
+    camera_blur_jitter: float = 0.03
+    camera_noise_jitter: float = 0.15
 
 
 @dataclass(slots=True)
@@ -626,8 +697,16 @@ class AppConfig:
 
     def validate(self) -> None:
         self.timing.validate()
-        if self.scene.pipe_top_calibrated and self.task.seam_id != "pipe_top":
-            raise ValueError("pipe_top_calibrated requires the pipe_top seam")
+        if self.scene.pipe_top_calibrated and self.task.seam_id not in {
+            "pipe_top",
+            "butt_seam",
+            "vertical_corner",
+            "square_front_corner",
+        }:
+            raise ValueError(
+                "pipe_top_calibrated requires pipe_top, butt_seam, vertical_corner, "
+                "or square_front_corner"
+            )
         if len(self.robot.initial_joint_deg) != 6:
             raise ValueError("robot.initial_joint_deg must contain six values")
         angular_speed = self.robot.tcp_angular_speed_limit_rad_s
@@ -636,12 +715,31 @@ class AppConfig:
         if self.workpiece.kind not in {
             "l_joint",
             "pipe_on_plate",
+            "flat_butt_plate",
+            "t_gusset_corner",
+            "square_tube_channel",
             "curve_plate",
             "trihedral_corner",
         }:
             raise ValueError("unsupported workpiece.kind")
         if len(self.workpiece.pipe_plate_size_m) != 3:
             raise ValueError("workpiece.pipe_plate_size_m must contain three values")
+        if len(self.workpiece.flat_plate_size_m) != 3 or min(self.workpiece.flat_plate_size_m) <= 0:
+            raise ValueError("workpiece.flat_plate_size_m must contain three positive values")
+        if (
+            len(self.workpiece.t_gusset_floor_size_m) != 3
+            or min(self.workpiece.t_gusset_floor_size_m) <= 0
+            or self.workpiece.t_gusset_wall_height_m <= 0
+        ):
+            raise ValueError("t_gusset dimensions must be positive")
+        if (
+            len(self.workpiece.square_tube_size_m) != 3
+            or min(self.workpiece.square_tube_size_m) <= 0
+            or len(self.workpiece.square_base_size_m) != 3
+            or min(self.workpiece.square_base_size_m) <= 0
+            or self.workpiece.square_turn_radius_m <= 0
+        ):
+            raise ValueError("square_tube_channel dimensions must be positive")
         if len(self.workpiece.curve_plate_size_m) != 3:
             raise ValueError("workpiece.curve_plate_size_m must contain three values")
         trihedral_sizes = (
@@ -664,6 +762,9 @@ class AppConfig:
         allowed_seams = {
             "l_joint": {"straight_fillet"},
             "pipe_on_plate": {"pipe_bottom", "pipe_top"},
+            "flat_butt_plate": {"butt_seam"},
+            "t_gusset_corner": {"vertical_corner"},
+            "square_tube_channel": {"square_front_corner"},
             "curve_plate": {"curve_seam"},
             "trihedral_corner": {
                 "vertical_corner",
@@ -757,6 +858,23 @@ class AppConfig:
             raise ValueError("lighting_azimuth_range_deg must be in [0, 180]")
         if not 0 <= self.randomization.lighting_elevation_range_deg <= 89:
             raise ValueError("lighting_elevation_range_deg must be in [0, 89]")
+        for name, delay_range in (
+            ("global_delay_ms_range", self.camera.global_delay_ms_range),
+            ("wrist_delay_ms_range", self.camera.wrist_delay_ms_range),
+        ):
+            if len(delay_range) != 2 or delay_range[0] < 0 or delay_range[0] > delay_range[1]:
+                raise ValueError(f"camera.{name} must contain two non-negative increasing values")
+        if self.camera.global_fps <= 0 or self.camera.wrist_fps <= 0:
+            raise ValueError("camera hardware fps must be positive")
+        if not 0.0 <= self.camera.color_saturation <= 1.0:
+            raise ValueError("camera.color_saturation must be in [0, 1]")
+        if (
+            min(self.camera.global_blur_sigma, self.camera.wrist_blur_sigma, self.camera.noise_std)
+            < 0
+        ):
+            raise ValueError("camera blur sigma and noise_std must be non-negative")
+        if len(self.camera.global_white_balance) != 3 or len(self.camera.wrist_white_balance) != 3:
+            raise ValueError("camera white_balance must contain three RGB gains")
         if len(self.randomization.joint_degs) != 6 or any(
             value < 0 for value in self.randomization.joint_degs
         ):
