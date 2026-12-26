@@ -1,4 +1,4 @@
 includes:
   - base.yaml
-  - tasks/l_joint.yaml
+  - tasks/pipe_top.yaml
   - policies/vla_adapter_a100.yaml

@@ -1,4 +1,4 @@
 includes:
   - base.yaml
-  - tasks/curve_plate.yaml
+  - tasks/pipe_top.yaml
   - policies/sla.yaml
