@@ -530,3 +530,34 @@ pixi run --no-install --frozen python scripts/benchmark_inference.py \
 2. **目标频率延迟步数与 RTC 推荐参数**：自动换算 `P50/P90/P95/Max` 对应步数并给出 `execution_horizon` / `queue_threshold` 建议与 TT-RTC `max_delay` 可行性检查。
 3. **轨迹连续性与引导诊断**：输出换块位置/姿态跳变（及与块内单步步长的比值 `Ratio`）、前缀对齐误差、轨迹平滑度（二阶差分）、数据集真值误差（`Pos MAE / Rot MAE / Action MSE`），本地 `guided` 模式额外采集 `Weight Clip%` 与修正/速度比 `Corr/Vel`。
 4. **多组参数 Sweep 横向对比表**：同一随机种子下并排对比不同 `weight` 与 `schedule` 的平滑度、前缀对齐与真值精度。
+
+---
+
+## 五、调整上层 VLA 控制频率（如 30 Hz → 20 Hz）
+
+项目动作监督为按步索引的 `relative_action`（每步对应相邻一帧的 TCP 位姿增量），因此**采集、数据准备、模型训练与部署四端频率必须一致**。不能直接拿 30 Hz 训好的 checkpoint 按 20 Hz 跑（否则实际运动速度会降为 2/3 且存在时序偏移）；已有 30 Hz 真机数据可通过 [离线降频重采样](real-data-collection.md#离线降频重采样如-30-hz--20-hz) 转为 20 Hz 后重训。
+
+### 5.1 必须修改项
+
+| 模块 | 修改位置 | 说明 |
+| :--- | :--- | :--- |
+| 真机采集配置 | `configs/real_record.yaml`（或具体任务录制 YAML） | 同时将 `robot.fps` 和 `dataset.fps` 改为 `20`，并使用新的 `dataset.root`（`adapter.py` 强校验 `info["fps"] == robot.fps`）。 |
+| 数据整理与训练 | `scripts/prepare_real_dataset.py`、`train_policy.py` | 20 Hz 数据需重新整理 `relative_action` 统计并在 20 Hz 数据上重训模型（如用 `--reference_dataset` 对照，参考集也须为 20 Hz）。 |
+| 真机部署入口 | `scripts/test_elfin_control.py` / `lerobot-rollout` | `test_elfin_control.py` 自动按 `--record_config` 的 `robot.fps / policy.action_stride` 计算 `action_hz`；官方 `lerobot-rollout` 须显式传 `--fps=20`。 |
+| 仿真配置（如使用） | `configs/base.yaml` | 将 `timing.policy_hz` 改为 `20`（`600 -> 120 -> 20` 满足 `TimingConfig.validate()` 整除要求，`scripts/validate_pipe_top.py` 校验 `dataset fps == policy_hz`）。 |
+| FlexRLT 真机 RL（如使用） | `src/welding_path_vla/rl/real_env.py` | 将硬编码常量 `PASSIVE_HZ = 30` 改为 `20`（或复用 `self.action_hz`）；因 `base_digest` 包含 `action_hz`，改频后不能 `--resume` 旧 30 Hz RL 快照。 |
+
+### 5.2 建议按比例调优项
+
+- **动作块长度与执行步数**：`configs/base.yaml`、`configs/policies/*.yaml` 与部署 YAML 中的 `action_horizon`（原 30 对应 1.0 s）可按需改为 `20` 以维持 1.0 s 预测视野（保持 `30` 则对应 1.5 s，注意 `prepare_real_dataset`、训练与部署三处一致）；同步模式 `action_steps` 可从 `8~10` 调为 `5~7` 以保持约 `0.25~0.35 s` 重规划周期。
+- **RTC 延迟步数与熔断阈值**：同耗时下 20 Hz 延迟步数 $d = \lceil T_{\text{infer}} \cdot 20 \rceil$ 比 30 Hz 少 1/3；运行 `scripts/benchmark_inference.py` 时传 `--fps=20` 重新测算 `execution_horizon`、`queue_threshold` 与 TT-RTC 的 `rtc_training_max_delay`。同时留意 `packages/lerobot_robot_welding/lerobot_robot_welding/rollout.py` 中的 `RTC_MAX_SEAM_POS_JUMP_MM = 5.0` / `RTC_MAX_SEAM_ROT_JUMP_DEG = 1.5`（20 Hz 单步时长变为 50 ms，`1.5 deg/step` 对应 `30 deg/s`，若接近或急弯触发误熔断可按约 1.5× 放宽）。
+- **状态历史偏移（仅 `traj_vla_qwen` 启用 `use_state_history` 时）**：`state_history_offsets_s` 默认为 `(-8/30, -4/30, 0.0)`，20 Hz 下建议改为 `1/20` 的整数倍（如 `(-0.30, -0.15, 0.0)` 或 `(-0.25, -0.10, 0.0)`）。
+- **仿真标定速度波动模型**：`src/welding_path_vla/simulation/expert_generator.py` 中 `pipe_top_calibrated` 的 7 点 FIR 波动系数按 30 Hz 拟合；不改可正常运行，仅模拟扰动频谱略微变慢。
+
+### 5.3 无需修改项（不改不影响）
+
+- **双相机硬件帧率（不要改成 20）**：`configs/real_record.yaml` 中 `robot.cameras.global.fps`（`30`）和 `robot.cameras.wrist.fps`（`60`）保持不变。相机后台独立拉流，主循环取最新帧，高于控制频率反而能降低图像陈旧延迟，且 V4L2 驱动通常不支持 20 FPS。
+- **底层 100 Hz ServoP 插值线程**：`src/welding_path_vla/robot/cps_servo.py` 中的 `SERVO_HZ = 100`、`SERVO_LOOKAHEAD_S = 0.05` 与 `RolloutServo` 无需修改，会按传入的 `action_hz` 自动插值（且 `100 / 20 = 5` 精确整除）。
+- **仿真底层物理与内环频率**：`configs/base.yaml` 的 `timing.physics_hz: 600`、`timing.control_hz: 120` 无需修改，`WeldingEnv` 自动按配置比例步进。
+- **远端推理服务与协议**：`scripts/serve_policy.py` 与 `RemoteLeRobotRuntime` 与控制频率无关，服务端加载 20 Hz checkpoint 即可。
+- **动作表示、安全围栏与物理单位指标**：`relative_action`、`is_within_base_fence`、`task.speed_mps`、`safety.tcp_speed_limit_m_s`、`evaluation.coverage_tolerance_m`、`deployment.max_target_increment_m`、`COLLISION_FRAME_HOLD_S` 以及与频率无关的 `video_quality: 30` / `crf: 30` / `encoder_queue_maxsize: 30` / `LatencyTracker(maxlen=30)` 均无需改动。

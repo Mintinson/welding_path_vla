@@ -28,6 +28,7 @@
 | `check-real-devices` | `check_real_devices.py` | 独立开关机器人和相机，短时轮询状态并预览画面 |
 | `preview-real` | `preview_real.py` → 原生 `lerobot_teleoperate.teleop_loop` | 复用录制配置，只读显示机器人状态和双相机，不保存数据 |
 | `prepare-real-data` | `prepare_real_dataset.py` | 校验真机数据并补齐 relative action 训练统计 |
+| — | `resample_real_dataset.py` | 将已采集高频真机 LeRobot 数据集离线降频重采样（如 30 → 20 Hz）并校验格式与轨迹质量 |
 | `lerobot-info` | `inspect_lerobot_dataset.py` | 按任务汇总 LeRobot episode 和帧数 |
 | `train-policy` | `train_policy.py` | 单进程训练、恢复训练或命令预览 |
 | `train-policy-2gpu` | `train_policy.py` | 用 Accelerate 启动两个 DDP 进程 |

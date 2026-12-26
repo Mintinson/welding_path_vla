@@ -38,8 +38,10 @@ LRCP 使用 `/dev/v4l/by-id/usb-LRCP_ZWAK_LRCP_U3-JX02_SN0001-video-index0`，�
 仅使用 `dataset.root` 指定数据目录；录制封装在连接前自动绑定适配器的日志目录，
 将采集契约、标定和时序日志保存到该目录的 `meta/` 下，不再配置 `robot.capture_root`。
 省略 `dataset.root` 时沿用原生 `$HF_LEROBOT_HOME/<repo_id>` 默认目录，包含原生创建时追加的时间戳。
-如果修改 FPS，须同时修改
-`robot.fps`、`dataset.fps` 和两个相机的 FPS。
+如果修改控制/采集 FPS（例如从 30 Hz 降到 20 Hz），须同时修改
+`robot.fps` 和 `dataset.fps` 并指向新的 `dataset.root`；**不要**把两个相机的硬件 `fps`
+强行改成 20（相机后台独立取流，保持硬件支持的 30/60 FPS 可降低最新帧陈旧延迟，且 RealSense/Orbbec
+V4L2 驱动通常不支持 20 FPS）。
 正式采集的 `dataset.rgb_encoder` 使用与参考训练集相同的 AV1、yuv420p、GOP 2、
 CRF 30、preset 12；参考集校验同时核对保存的视频编码信息。旧 H.264 联调数据保留原样。
 
@@ -121,6 +123,33 @@ pixi run record-real --resume=true --task_conditions.direction=reverse
 
 默认关闭上传；录制与整理均只保存在本地。需要切换工具 TCP/UCS 时，先结束该采集会话再重新启动。
 `scene_config` 中的基座到 project world 外参仍须符合实际安装；工具 TCP 标定不能替代这组外参。
+
+### 离线降频重采样（如 30 Hz → 20 Hz）
+
+对于已经采集好的高频真机 LeRobot 数据集（如 30 Hz），无需重新采集，可通过
+`scripts/resample_real_dataset.py`（核心逻辑在 `src/welding_path_vla/dataset/resample_real.py`）
+离线转换为更低控制频率（如 20 Hz）的新数据集：
+
+```bash
+pixi run --no-install --frozen python scripts/resample_real_dataset.py \
+  --source=datasets/real/elfin_welding_pipe_top_v2 \
+  --output=datasets/real/elfin_welding_pipe_top_v3 \
+  --target_fps=20
+```
+
+- **重采样原理**：30 Hz → 20 Hz 为 3:2 非整数倍降采样，不能简单“每 3 帧丢 1 帧”（否则相邻步长在
+  33.3 ms 与 66.7 ms 间交替跳变）。脚本在严格等间隔的 $t_m = m / f_{\text{dst}}$ 网格上对 6 轴关节角与
+  TCP 位置做线性插值、对 TCP 姿态做 SO(3) SLERP 插值，并按目标频率下一帧时刻
+  $t_{m+1} = (m + 1) / f_{\text{dst}}$ 重算世界系 9D `action`（保持 `next_measured_tcp` 契约，零外推）。
+- **视频对齐**：双相机视频不做像素混合，用整数整除取因果原帧下标
+  `floor(m * source_fps / target_fps)`（30 → 20 Hz 时偶数帧精确 0 ms 对齐，奇数帧落后 16.7 ms，
+  与 30 Hz 全局相机原生陈旧延迟同量级），沿用源数据集编码参数流式重编码为目标帧率 MP4。
+- **输出与校验**：默认**不调用** `prepare_real_dataset`（不生成 `meta/welding_path_vla_export.json`），
+  自动写入更新后的 `meta/real_capture_contract.json`（`fps` 为目标频率）并执行格式与轨迹质量校验
+  （schema、Parquet 连续性、四元数模长、动作-后继状态一致性、偶数对齐帧误差、速度分布及视频全帧解码）。
+  输出目录可直接用于同频续录（`record-real --resume=true`），或在训练前手动执行 `prepare-real-data`。
+- 修改完整控制频率（采集、训练、部署、仿真与 RTC 参数）的清单见
+  [Elfin 真机策略部署指南](elfin-policy-deployment.md#五调整上层-vla-控制频率如-30-hz--20-hz)。
 
 ### 数据与时序记录
 
