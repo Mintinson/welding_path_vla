@@ -2,82 +2,123 @@ includes:
   - base.yaml
   - tasks/pipe_top.yaml
 
-# elfin_welding_pipe_top_fix，世界系与 real_sessions 一致。相机参数为视频估计值。
+# elfin_welding_pipe_top_v3：20 Hz，新探针末端，Gemini 305 腕部 + RealSense D435i 全局。
+timing:
+  physics_hz: 600
+  control_hz: 120
+  policy_hz: 20
+
 scene:
   pipe_top_calibrated: true
-  table_center_m: [0.28, 0.0, 0.26]
-  table_half_size_m: [0.4, 0.6, 0.02]
-  workpiece_position_m: [0.36, 0.025, 0.2825]
-  global_camera_position_table_m: [0.592006, -0.054541, 0.804747]
-  global_camera_target_table_m: [0.467681, -0.062924, 0.648309]
-  global_camera_up_table: [-0.782567, -0.010362, 0.622480]
+  # 800 × 1200 mm 光学平台，顶面世界高度 0.270 m（机械臂底座厚 20 mm，底座原点在 0.290 m）。
+  table_center_m: [0.26, -0.04, 0.25]
+  table_half_size_m: [0.40, 0.60, 0.02]
+  workpiece_position_m: [0.36, 0.0, 0.2725]
+  # 全局相机 (RealSense D435i) 相对 table_frame 坐标，由 v3 15 段管口与 25 mm 孔阵联合平差标定。
+  global_camera_position_table_m: [0.638631, -0.024276, 0.827865]
+  global_camera_target_table_m: [0.509153, -0.028979, 0.675506]
+  global_camera_up_table: [-0.762115, 0.009322, 0.647375]
 
 camera:
   render_gpu_device_id: 0
-  global_fovy_deg: 46.098
-  wrist_fovy_deg: 48.132
-  wrist_position_link6_m: [0.083770, -0.021195, 0.242076]
-  wrist_target_link6_m: [0.053606, -0.008385, 0.439373]
-  wrist_up_link6: [0.953370, -0.254466, 0.162275]
+  global_fovy_deg: 44.855
+  wrist_fovy_deg: 65.756
+  # 腕部相机 (Orbbec Gemini 305) 相对 link6 坐标，与 40° 折角支架 CAD 图纸、探针尖及管口/孔阵联合标定一致。
+  wrist_position_link6_m: [-0.066661, -0.016060, 0.209615]
+  wrist_target_link6_m: [0.051804, 0.030772, 0.363800]
+  wrist_up_link6: [-0.718776, -0.278731, 0.636922]
+  # 真机实测双相机相对 CPS 状态的端到端时序延迟：D435i(30Hz) ~47 ms，Gemini 305(60Hz) ~20 ms。
+  global_fps: 30.0
+  wrist_fps: 60.0
+  global_delay_ms_range: [30.0, 62.0]
+  wrist_delay_ms_range: [10.0, 30.0]
+  # 真实 RGB 相机光学退化（去饱和、独立曝光/白平衡、LED 泛光、轻度模糊与读出噪声）。
+  effects_enabled: true
+  color_saturation: 0.48
+  global_blur_sigma: 0.36
+  wrist_blur_sigma: 0.38
+  noise_std: 1.15
+  global_exposure: 0.99
+  wrist_exposure: 1.04
+  global_white_balance: [0.99, 1.00, 1.01]
+  wrist_white_balance: [1.00, 1.00, 1.02]
+  led_bloom_strength: 1.0
 
 robot:
-  model_id: elfin5pro_tcp_20261021
-  initial_joint_deg: [31.812, -7.073, 100.607, 36.865, 106.355, -133.406]
-  # 每个控制周期仅移动约 0.083 mm，避免沿用 0.5 mm 的 IK 死区。
+  model_id: elfin5pro_stylus_v3
+  # 标称初始关节角 (90, 0, 90, 0, 90, 25)°，采集时在此中心 ±10° 扰动。
+  initial_joint_deg: [90.0, 0.0, 90.0, 0.0, 90.0, 25.0]
+  # 每个 120 Hz 控制周期移动量小于 0.1 mm，避免沿用 0.5 mm 的 IK 死区。
   ik_tolerance: 0.00001
 
 workpiece:
   pipe_plate_size_m: [0.12, 0.12, 0.005]
   pipe_outer_radius_m: 0.02825
   pipe_wall_thickness_m: 0.00275
-  pipe_height_m: 0.0668
+  # 桌面 0.270 + 底板 0.005 + 管高 0.0803 + 净空 0.002 = 0.3573 m（对齐 v3 实测圆心高度）。
+  pipe_height_m: 0.0803
   pipe_segments: 64
 
 task:
-  # 标称跟踪高度 353.8 mm，起点角和固定姿态均按世界系描述。
-  arc_start_deg: 91.0
+  # v3 实测跟踪高度 357.3 mm，固定姿态 [180, 0, -5.47]°（探针沿世界 -Z 竖直向下）。
+  arc_start_deg: 90.0
   tool_roll_deg: 0.0
-  fixed_tcp_rpy_deg: [0.0, 0.0, -47.41]
-  speed_mps: 0.01005
+  fixed_tcp_rpy_deg: [180.0, 0.0, -5.47]
+  speed_mps: 0.01003
   approach_speed_mps: 0.040
-  retreat_speed_mps: 0.030
+  retreat_speed_mps: 0.040
   staging_clearance_m: 0.047
-  approach_distance_m: 0.035
-  retreat_distance_m: 0.029
+  approach_distance_m: 0.032
+  retreat_distance_m: 0.027
+  tcp_clearance_m: 0.002
 
 randomization:
-  sample_pipe_top_profiles: true
-  xy_m: 0.255
-  x_range_m: [0.245, 0.460]
+  sample_pipe_top_profiles: false
+  # 工件位姿在可达台面大范围变化，覆盖 X ∈ [0.25, 0.45] m、Y ∈ [-0.24, +0.24] m、全周方板偏航。
+  xy_m: 0.24
+  x_range_m: [0.25, 0.45]
+  z_m: 0.0012
   yaw_deg: 45.0
-  arc_start_range_deg: 9.0
+  arc_start_range_deg: 8.0
   work_angle_range_deg: 0.0
   travel_angle_range_deg: 0.0
   tool_roll_range_deg: 0.0
   speed_range_mps: 0.0
-  # 扰动施加在真机六轴初态聚类中心附近。
-  joint_degs: [4, 3, 3, 4, 4, 5]
-  initial_joint1_range_deg: [8, 148]
-  initial_tcp_m: 0.01
+  # 初始关节角围绕 (90, 0, 90, 0, 90, 25)° 做 ±10° 扰动。
+  joint_degs: [10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+  initial_joint1_range_deg: [80.0, 100.0]
+  initial_tcp_m: 0.0
   recovery_probability: 0.0
-  task_group_size: 2
-  lighting_intensity_range: [0.95, 1.05]
+  # 正反向 50/50 严格交替平衡。
+  reverse_probability: 0.5
+  task_group_size: 1
+  # 轻微光照、背景与工件外观扰动以提升策略鲁棒性。
+  lighting_intensity_range: [0.90, 1.10]
   lighting_count_range: [2, 2]
-  lighting_azimuth_range_deg: 5.0
-  lighting_elevation_range_deg: 3.0
-  background_color_jitter: 0.025
-  workpiece_color_jitter: 0.02
-  workpiece_finish_jitter: 0.008
+  lighting_azimuth_range_deg: 10.0
+  lighting_elevation_range_deg: 5.0
+  background_color_jitter: 0.04
+  workpiece_color_jitter: 0.03
+  workpiece_finish_jitter: 0.015
+  camera_exposure_jitter: 0.04
+  camera_white_balance_jitter: 0.02
+  camera_saturation_jitter: 0.04
+  camera_blur_jitter: 0.03
+  camera_noise_jitter: 0.15
 
 collection:
-  dataset_root: datasets/weldpath_pipe_top_calibrated_v2
-  workers: 1
+  dataset_root: datasets/weldpath_pipe_top_v3
+  episodes: 100
+  seed: 20261225
+  workers: 4
 
-# 不加载旧的 100 mm 直径工件场景。
 deployment:
   mode: random
   include_tasks: [pipe_top]
+  max_steps: 1800
 
-# 与真机 real_capture_contract 的 next_measured_tcp 对齐。
+# 20 Hz 下 20 步覆盖未来 1 秒；action_source 对齐真机 next_measured_tcp。
 policy:
+  action_horizon: 20
+  action_steps: 8
   action_source: executed

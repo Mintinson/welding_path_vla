@@ -190,25 +190,27 @@ def sample_task_config(
             3.0,
         )
         task.curve_kind = "cosine" if rng.random() < randomization.cosine_probability else "sine"
+    if sampled.scene.pipe_top_calibrated and sampled.workpiece.kind == "pipe_on_plate":
+        # 按 v3 实测接近预备距离与退出距离范围做轻度随机化，覆盖真实轨迹形态变化。
+        task.approach_distance_m = float(
+            np.clip(rng.normal(config.task.approach_distance_m, 0.005), 0.020, 0.042)
+        )
+        task.retreat_distance_m = float(
+            np.clip(rng.normal(config.task.retreat_distance_m, 0.006), 0.015, 0.042)
+        )
     if sampled.scene.pipe_top_calibrated and randomization.sample_pipe_top_profiles:
-        # 每组只抽取一次示教批次，保持腕相机与固定 TCP 姿态的相关性。
+        # 兼容历史批次抽样分支。
         episode = int(rng.integers(100))
         apply_wrist_calibration(sampled, episode)
-        # 从管口至退出停稳点的实测距离约为 29 ± 7 mm。
-        task.retreat_distance_m = float(
-            np.clip(rng.normal(config.task.retreat_distance_m, 0.007), 0.016, 0.046)
+    if (
+        task.direction == "reverse"
+        and task.fixed_tcp_rpy_deg is None
+        and not (
+            sampled.scene.pipe_top_calibrated
+            and sampled.workpiece.kind
+            in {"flat_butt_plate", "t_gusset_corner", "square_tube_channel"}
         )
-        for stop, rpy in (
-            (32, [0.0, 0.0, -47.41]),
-            (50, [0.0, 0.0, -39.49]),
-            (60, [-1.90, -3.12, -47.0]),
-            (80, [0.0, 0.0, -47.0]),
-            (100, [0.0, 0.0, -99.9]),
-        ):
-            if episode < stop:
-                task.fixed_tcp_rpy_deg = rpy
-                break
-    if task.direction == "reverse" and task.fixed_tcp_rpy_deg is None:
+    ):
         # 有向切向反转后，同时补偿 work、travel 和 roll，才能让反向任务在
         # 每个几何点保持与正向完全相同的物理焊枪姿态。
         task.work_angle_deg = -task.work_angle_deg
@@ -238,7 +240,7 @@ def sample_grouped_task_config(
     """
     group = episode_index // group_size
     direction = None
-    if balance_directions and config.randomization.reverse_probability > 0:
+    if balance_directions and 0.0 < config.randomization.reverse_probability < 1.0:
         direction = "reverse" if group % 2 else "forward"
     return sample_task_config(config, np.random.default_rng(seed + group), direction)
 
@@ -258,6 +260,7 @@ def sample_episode_task_config(config: AppConfig, episode_index: int) -> AppConf
         episode_index,
         config.collection.seed,
         config.randomization.task_group_size,
+        balance_directions=config.scene.pipe_top_calibrated,
     )
 
 

@@ -2,7 +2,6 @@
 
 import argparse
 import json
-from itertools import pairwise
 from pathlib import Path
 
 import av
@@ -84,9 +83,9 @@ def rim_center(rgb: np.ndarray, name: str) -> np.ndarray | None:
         if area / (np.pi * minor * major / 4) < 0.96:
             continue
         if name == "global":
-            valid = 120 < x < 590 and 180 < y < 360 and 18 < minor < 38 and 26 < major < 45
+            valid = 80 < x < 580 and 160 < y < 440 and 22 < minor < 55 and 26 < major < 65
         else:
-            valid = 80 < x < 440 and y < 200 and 115 < minor < 210 and 170 < major < 255
+            valid = 50 < x < 590 and 40 < y < 440 and 110 < minor < 270 and 125 < major < 300
         if valid:
             centers.append(np.array([x, y]))
     return centers[0] if len(centers) == 1 else None
@@ -123,30 +122,28 @@ def plate_yaw(env: WeldingEnv, image: np.ndarray) -> float:
 
 def camera_errors(config, root, meta, states, groups, tracks) -> dict:
     """用 MuJoCo 相机投影标称管口内圈，与独立提取的真实图像椭圆比较。"""
-    # 早期相机有转动，稳定安装后每批次共用同一组外参。
+    # v3 折角支架刚性固定，全批次共用同一组腕部外参。
     errors = {"global": [], "wrist": []}
     phi = np.linspace(0, 2 * np.pi, 64, endpoint=False)
     radius = config.workpiece.pipe_outer_radius_m - config.workpiece.pipe_wall_thickness_m
     circle = radius * np.column_stack((np.cos(phi), np.sin(phi), np.zeros_like(phi)))
-    cuts = sorted({n for n in (*range(12), 80, len(groups)) if n <= len(groups)})
-    for lower, upper in pairwise(cuts):
-        profile = replay_config(config, tracks[lower], lower, states[groups[lower][0]])
-        env = WeldingEnv(profile, camera_observations=False)
-        try:
-            height = env.active_seam().start.position[2] - config.task.tcp_clearance_m
-            for ep in range(lower, upper):
-                row = meta.slice(ep, 1).to_pylist()[0]
-                points = circle + np.array([*tracks[ep].center[:2], height])
-                for name, index in (("global", 0), ("wrist", tracks[ep].first)):
-                    rgb = real_image(root, row, name, index, config.timing.policy_hz)
-                    observed = rim_center(rgb, name)
-                    if observed is None:
-                        continue
-                    env.set_joint_position(states[groups[ep][index], :6])
-                    center = cv2.fitEllipse(project(env, name, points))[0]
-                    errors[name].append(np.linalg.norm(observed - center))
-        finally:
-            env.close()
+    profile = replay_config(config, tracks[0], 0, states[groups[0][0]])
+    env = WeldingEnv(profile, camera_observations=False)
+    try:
+        height = env.active_seam().start.position[2] - config.task.tcp_clearance_m
+        for ep in range(len(groups)):
+            row = meta.slice(ep, 1).to_pylist()[0]
+            points = circle + np.array([*tracks[ep].center[:2], height])
+            for name, index in (("global", 0), ("wrist", tracks[ep].first)):
+                rgb = real_image(root, row, name, index, config.timing.policy_hz)
+                observed = rim_center(rgb, name)
+                if observed is None:
+                    continue
+                env.set_joint_position(states[groups[ep][index], :6])
+                center = cv2.fitEllipse(project(env, name, points))[0]
+                errors[name].append(np.linalg.norm(observed - center))
+    finally:
+        env.close()
     return {
         key: {"detected": len(v), "center_px": stats(v) if v else None} for key, v in errors.items()
     }
@@ -302,10 +299,10 @@ def main() -> None:
     """全量比较正运动学，按需对指定 episode 做动态回放和视频抽查。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--root", type=Path, default=Path("datasets/real/elfin_welding_pipe_top_fix")
+        "--root", type=Path, default=Path("datasets/real/elfin_welding_pipe_top_v3")
     )
     parser.add_argument("--output", type=Path, default=Path("outputs/pipe_top_validation"))
-    parser.add_argument("--episodes", type=int, nargs="*", default=[0, 69, 99])
+    parser.add_argument("--episodes", type=int, nargs="*", default=[0, 7, 14])
     parser.add_argument("--all", action="store_true", help="Replay all 30 Hz action sequences")
     parser.add_argument("--images", action="store_true")
     parser.add_argument("--camera-metrics", action="store_true")

@@ -16,7 +16,7 @@ from scipy.spatial.transform import Rotation, Slerp
 from welding_path_vla.core.config import AppConfig
 from welding_path_vla.core.domain import Phase, Pose
 from welding_path_vla.core.geometry import matrix_to_quaternion, quaternion_to_matrix
-from welding_path_vla.simulation.tasks import SeamFrame, SeamPath
+from welding_path_vla.simulation.tasks import SeamFrame, SeamPath, SquareFilletSeamPath
 
 
 @dataclass(slots=True)
@@ -143,6 +143,43 @@ class ExpertTrajectory:
         fixed = self.config.task.fixed_tcp_rpy_deg
         if fixed is not None:
             return matrix_to_quaternion(Rotation.from_euler("xyz", fixed, degrees=True).as_matrix())
+        if (
+            self.config.scene.pipe_top_calibrated
+            and self.config.workpiece.kind == "flat_butt_plate"
+        ):
+            # 对接平板直缝：探针竖直向下，腕部相机水平视向垂直于平板长边并朝向机械臂底座 (-X)。
+            seam_xy = self.seam_end[:2] - self.seam_start[:2]
+            if seam_xy[1] < 0:
+                seam_xy = -seam_xy
+            plate_yaw_deg = float(np.degrees(np.arctan2(seam_xy[1], seam_xy[0]))) - 90.0
+            tcp_yaw_deg = plate_yaw_deg - 0.27 + self.config.task.tool_roll_deg
+            return matrix_to_quaternion(
+                Rotation.from_euler("xyz", [180.0, 0.0, tcp_yaw_deg], degrees=True).as_matrix()
+            )
+        if (
+            self.config.scene.pipe_top_calibrated
+            and self.config.workpiece.kind == "t_gusset_corner"
+        ):
+            # 竖直内角：探针前倾约 30.6°，偏航角 rz 沿两垂直立板 45° 角平分线并允许左右小幅波动。
+            u_open = self.start_frame.normal[:2]
+            bisect_deg = float(np.degrees(np.arctan2(u_open[1], u_open[0])))
+            rz_deg = bisect_deg + self.config.task.tool_roll_deg
+            pitch_deg = 30.6 + self.config.task.travel_angle_deg
+            return matrix_to_quaternion(
+                Rotation.from_euler("xyz", [180.0, pitch_deg, rz_deg], degrees=True).as_matrix()
+            )
+        if (
+            self.config.scene.pipe_top_calibrated
+            and self.config.workpiece.kind == "square_tube_channel"
+        ):
+            # 方管底座双边角焊：探针外倾约 36° 避开 147 mm 方管，腕部相机正交于所跟直边。
+            u_out = frame.normal[:2]
+            az_out_deg = float(np.degrees(np.arctan2(u_out[1], u_out[0])))
+            tilt_deg = 36.0 + self.config.task.travel_angle_deg
+            rz_deg = az_out_deg + self.config.task.tool_roll_deg
+            return matrix_to_quaternion(
+                Rotation.from_euler("xyz", [180.0, tilt_deg, rz_deg], degrees=True).as_matrix()
+            )
         z_axis = self.approach_direction(frame)
         x_axis = frame.tangent - np.dot(frame.tangent, z_axis) * z_axis
         x_axis /= np.linalg.norm(x_axis)
@@ -237,9 +274,15 @@ class ExpertTrajectory:
             descending = not exiting and np.array_equal(end, self.seam_start)
             # 真机接近时平移与姿态同时结束，转角较大时受平均角速度约束。
             angle = 2 * np.arccos(np.clip(abs(start_quaternion @ end_quaternion), 0, 1))
-            rotation_time = angle / np.deg2rad(9.2)
+            rot_rate_deg = 7.2 if self.config.workpiece.kind == "t_gusset_corner" else 9.2
+            rotation_time = angle / np.deg2rad(rot_rate_deg)
             duration = max(distance / speed_mps, rotation_time)
-            ramp = 0.37 if exiting else 0.4
+            if self.config.workpiece.kind == "flat_butt_plate":
+                ramp = 0.22 if exiting else 0.28
+            elif self.config.workpiece.kind == "t_gusset_corner":
+                ramp = 0.34 if exiting else 0.38
+            else:
+                ramp = 0.37 if exiting else 0.4
             progress = motion_progress(
                 self.rng,
                 hz,
@@ -287,7 +330,41 @@ class ExpertTrajectory:
                 )
             ),
         )
-        if self.config.task.fixed_tcp_rpy_deg is not None:
+        if self.config.scene.pipe_top_calibrated and isinstance(self.seam, SquareFilletSeamPath):
+            # 方管双边+90°圆角：两段直线按 10 mm/s 巡航，圆角按实测 ~15°/s 平滑转向 90°。
+            hz = self.config.timing.policy_hz
+            line_m = self.seam.straight_length_m
+            arc_m = self.seam.arc_length_m
+            total_m = self.seam.length_m
+            p_arc0 = line_m / total_m
+            p_arc1 = (line_m + arc_m) / total_m
+            line_dur = line_m / self.config.task.speed_mps
+            # 实测 90° 外圆角转动角速度约 15.2°/s（允许小幅随机变化 14–16.5°/s）。
+            corner_rate_deg = float(self.rng.uniform(14.0, 16.5))
+            arc_dur = max(arc_m / self.config.task.speed_mps, 90.0 / corner_rate_deg)
+            p1 = motion_progress(self.rng, hz, line_dur, 0.12, 0.12, Phase.TRACK) * p_arc0
+            p_arc = p_arc0 + motion_progress(self.rng, hz, arc_dur, 0.18, 0.18, Phase.TRACK) * (
+                p_arc1 - p_arc0
+            )
+            p2 = p_arc1 + motion_progress(self.rng, hz, line_dur, 0.12, 0.12, Phase.TRACK) * (
+                1.0 - p_arc1
+            )
+            progress_seq = np.concatenate([p1, p_arc, p2])
+            return [
+                ReferenceFrame(
+                    Pose(
+                        self.seam.sample(float(t)).position,
+                        self.geometric_welding_orientation(self.seam.sample(float(t))),
+                    ),
+                    Phase.TRACK,
+                    float(t),
+                )
+                for t in progress_seq
+            ]
+        if self.config.task.fixed_tcp_rpy_deg is not None or (
+            self.config.scene.pipe_top_calibrated
+            and self.config.workpiece.kind in {"flat_butt_plate", "t_gusset_corner"}
+        ):
             progress = np.arange(1, count + 1) / count
             if self.config.scene.pipe_top_calibrated:
                 progress = motion_progress(
@@ -367,8 +444,94 @@ class ExpertTrajectory:
         start_quaternion = self.welding_quaternion
         track = self.track_frames()
         end_quaternion = track[-1].pose.quaternion_wxyz
+        pre = self.pre
+        post = self.post
+        if self.config.scene.pipe_top_calibrated:
+            if self.config.workpiece.kind == "flat_butt_plate":
+                # 四点直线路径：起焊点上方（非正上方）→ 下降起焊点 → 焊缝结束点 → 抬起（非正上方）。
+                u_t = self.seam_end[:2] - self.seam_start[:2]
+                u_t = u_t / max(float(np.linalg.norm(u_t)), 1e-9)
+                u_n = np.array([-u_t[1], u_t[0]])
+                pre_t = float(self.rng.uniform(-0.010, 0.006))
+                pre_n = float(self.rng.uniform(-0.005, 0.005))
+                pre_z = float(self.rng.uniform(0.036, 0.058))
+                pre = self.seam_start + np.array(
+                    [
+                        pre_t * u_t[0] + pre_n * u_n[0],
+                        pre_t * u_t[1] + pre_n * u_n[1],
+                        pre_z,
+                    ]
+                )
+                ret_t = float(self.rng.uniform(0.006, 0.028))
+                ret_n = float(self.rng.uniform(-0.007, 0.007))
+                ret_z = float(self.rng.uniform(0.036, 0.058))
+                post = self.seam_end + np.array(
+                    [
+                        ret_t * u_t[0] + ret_n * u_n[0],
+                        ret_t * u_t[1] + ret_n * u_n[1],
+                        ret_z,
+                    ]
+                )
+            elif self.config.workpiece.kind == "t_gusset_corner":
+                # 竖焊沿探针轴反方向（斜向上退出开口腔）进出，避开两面立板与底板，兼容正反向。
+                probe_back = -quaternion_to_matrix(start_quaternion)[:, 2]
+                u_open = self.start_frame.normal[:2]
+                u_open = u_open / max(float(np.linalg.norm(u_open)), 1e-9)
+                u_side = np.array([-u_open[1], u_open[0]])
+                dist_app = float(self.rng.uniform(0.025, 0.042))
+                app_lat = float(self.rng.uniform(-0.005, 0.005))
+                app_z = float(self.rng.uniform(-0.004, 0.008))
+                pre = (
+                    self.seam_start
+                    + dist_app * probe_back
+                    + np.array([app_lat * u_side[0], app_lat * u_side[1], app_z])
+                )
+                dist_ret = float(self.rng.uniform(0.030, 0.052))
+                ret_lat = float(self.rng.uniform(-0.007, 0.007))
+                ret_z = float(self.rng.uniform(-0.004, 0.010))
+                post = (
+                    self.seam_end
+                    + dist_ret * probe_back
+                    + np.array([ret_lat * u_side[0], ret_lat * u_side[1], ret_z])
+                )
+            elif self.config.workpiece.kind == "square_tube_channel":
+                # 沿首/末段探针外倾反方向进出，清晰避开 147 mm 高方管并兼容正反向。
+                probe_back_start = -quaternion_to_matrix(start_quaternion)[:, 2]
+                probe_back_end = -quaternion_to_matrix(end_quaternion)[:, 2]
+                t_start = self.start_frame.tangent
+                t_end = self.seam.sample(1.0).tangent
+                dist_app = float(self.rng.uniform(0.036, 0.052))
+                app_t = float(self.rng.uniform(-0.008, 0.004))
+                app_z = float(self.rng.uniform(0.006, 0.016))
+                pre = (
+                    self.seam_start
+                    + dist_app * probe_back_start
+                    + app_t * t_start
+                    + np.array([0.0, 0.0, app_z])
+                )
+                dist_ret = float(self.rng.uniform(0.030, 0.044))
+                ret_t = float(self.rng.uniform(0.004, 0.014))
+                ret_z = float(self.rng.uniform(0.004, 0.012))
+                post = (
+                    self.seam_end
+                    + dist_ret * probe_back_end
+                    + ret_t * t_end
+                    + np.array([0.0, 0.0, ret_z])
+                )
+            else:
+                # 实拍圆管退出方向相对竖直方向存在约 2°–11° 的小倾角。
+                tilt_rad = np.radians(float(self.rng.uniform(2.0, 11.0)))
+                azim = float(self.rng.uniform(0.0, 2.0 * np.pi))
+                retreat_dir = np.array(
+                    [
+                        np.sin(tilt_rad) * np.cos(azim),
+                        np.sin(tilt_rad) * np.sin(azim),
+                        np.cos(tilt_rad),
+                    ]
+                )
+                post = self.seam_end + self.config.task.retreat_distance_m * retreat_dir
         descend = self.segment(
-            self.pre,
+            pre,
             self.seam_start,
             Phase.APPROACH,
             start_quaternion,
@@ -378,7 +541,7 @@ class ExpertTrajectory:
         )
         retreat = self.segment(
             self.seam_end,
-            self.post,
+            post,
             Phase.RETREAT,
             end_quaternion,
             end_quaternion,
@@ -386,10 +549,10 @@ class ExpertTrajectory:
             self.config.task.retreat_speed_mps,
         )
         if self.config.scene.pipe_top_calibrated:
-            # 示范从随机初态直接插补至预接近点，不经过统一高度的水平转移。
+            # 示范从随机初态直接插补至起焊点上方（pre），不经过统一高度的水平转移。
             approach = self.segment(
                 self.initial.position,
-                self.pre,
+                pre,
                 Phase.APPROACH,
                 initial_quaternion,
                 start_quaternion,
@@ -406,12 +569,22 @@ class ExpertTrajectory:
                 for i, frame in enumerate(approach[-half:] + descend[: half - 1], 1):
                     t = i / (2 * half)
                     frame.pose.position[:] = (
-                        (1 - t) ** 2 * start + 2 * t * (1 - t) * self.pre + t**2 * end
+                        (1 - t) ** 2 * start + 2 * t * (1 - t) * pre + t**2 * end
                     )
-            # 首尾停留时间按 100 段示教中低于 2 mm/s 的连续帧数拟合（中位数和对数标准差）。
+            # 首尾停留时间按各任务 v3 20 Hz 示教中的静止占比拟合。
             hz = self.config.timing.policy_hz
-            before = round(hz * np.clip(self.rng.lognormal(np.log(23 / 30), 0.43), 0.3, 2.0))
-            after = round(hz * np.clip(self.rng.lognormal(np.log(14 / 30), 0.46), 0.13, 1.2))
+            if self.config.workpiece.kind == "flat_butt_plate":
+                before = round(hz * np.clip(self.rng.lognormal(np.log(1.30), 0.35), 0.65, 2.3))
+                after = round(hz * np.clip(self.rng.lognormal(np.log(0.86), 0.35), 0.30, 1.6))
+            elif self.config.workpiece.kind == "t_gusset_corner":
+                before = round(hz * np.clip(self.rng.lognormal(np.log(1.12), 0.25), 0.65, 1.8))
+                after = round(hz * np.clip(self.rng.lognormal(np.log(0.75), 0.40), 0.25, 1.8))
+            elif self.config.workpiece.kind == "square_tube_channel":
+                before = round(hz * np.clip(self.rng.lognormal(np.log(1.45), 0.25), 0.85, 2.2))
+                after = round(hz * np.clip(self.rng.lognormal(np.log(1.50), 0.25), 0.85, 2.4))
+            else:
+                before = round(hz * np.clip(self.rng.lognormal(np.log(1.38), 0.32), 0.65, 2.3))
+                after = round(hz * np.clip(self.rng.lognormal(np.log(1.42), 0.35), 0.70, 2.4))
             return (
                 [ReferenceFrame(self.initial, Phase.APPROACH, 0.0)] * before
                 + approach
@@ -485,13 +658,19 @@ def motion_progress(
         speed = np.minimum(speed, time / rise)
     if fall:
         speed = np.minimum(speed, time[::-1] / fall)
-    # 各阶段的相对速度标准差和 7 点 FIR 滤波器。按真机 30 Hz 巡航段
-    # 前 6 阶自相关拟合，近似补偿仿真伺服约 7% 的上一帧残留。
-    variation, kernel = {
-        Phase.APPROACH: (0.032, [0.83, -0.21, 0.36, -0.14, 0.37, -0.07, 0.43]),
-        Phase.TRACK: (0.042, [0.90, 0.14, 0.36, -0.25, 0.08, -0.33, 0.13]),
-        Phase.RETREAT: (0.030, [1.02, -0.04, 0.21, -0.18, 0.09, -0.19, -0.04]),
-    }[phase]
+    # 按策略频率选择巡航相对速度标准差与 FIR 滤波核；20 Hz 系数由 v3 实测自相关拟合。
+    if hz <= 22:
+        variation, kernel = {
+            Phase.APPROACH: (0.019, [0.95, 0.14, -0.05, -0.02, 0.0]),
+            Phase.TRACK: (0.030, [0.88, 0.36, -0.18, -0.22, 0.04]),
+            Phase.RETREAT: (0.024, [0.92, 0.12, -0.10, -0.06, 0.0]),
+        }[phase]
+    else:
+        variation, kernel = {
+            Phase.APPROACH: (0.032, [0.83, -0.21, 0.36, -0.14, 0.37, -0.07, 0.43]),
+            Phase.TRACK: (0.042, [0.90, 0.14, 0.36, -0.25, 0.08, -0.33, 0.13]),
+            Phase.RETREAT: (0.030, [1.02, -0.04, 0.21, -0.18, 0.09, -0.19, -0.04]),
+        }[phase]
     noise = rng.standard_normal(count + len(kernel) - 1)
     ripple = np.convolve(noise, kernel, mode="valid")
     travel = np.cumsum(speed * (1 + variation * ripple))
