@@ -46,16 +46,20 @@ def multiscale_noise(
     return field
 
 
+def cube_azimuth_grid(size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """生成 6 面立方体贴图各像素对应的方位角以及顶底面归一化坐标 ``(u, v)``。"""
+    v, u = (np.indices((size, size), dtype=np.float32) + 0.5) * (2.0 / size) - 1.0
+    one = np.ones_like(u)
+    x = np.stack([one, -one, u, u, u, -u])
+    y = np.stack([-v, -v, one, -one, -v, -v])
+    return np.arctan2(y, x), u, v
+
+
 def init_polished_and_probe_textures(model: mujoco.MjModel) -> None:
     """生成抛光金属反射图以及探针不锈钢主体、黄铜螺母、直纹针杆的柱面金属纹理。"""
     # 1. 通用抛光金属立方体反射图（用于不锈钢法兰、底座与机械臂金属环）。
     if has_texture(model, "polished"):
-        size = int(model.texture("polished").width[0])
-        v, u = (np.indices((size, size), dtype=np.float32) + 0.5) * (2.0 / size) - 1.0
-        one = np.ones_like(u)
-        x = np.stack([one, -one, u, u, u, -u])
-        y = np.stack([-v, -v, one, -one, -v, -v])
-        angle = np.arctan2(y, x)
+        angle, u, v = cube_azimuth_grid(int(model.texture("polished").width[0]))
         bands = (
             180.0
             + 48.0 * np.sin(4.0 * angle)
@@ -71,12 +75,7 @@ def init_polished_and_probe_textures(model: mujoco.MjModel) -> None:
     # 2. 探针不锈钢主体（带纵向各向异性明暗条带与微暖金属质感，减弱塑料感）。
     if has_texture(model, "probe_stainless"):
         size = int(model.texture("probe_stainless").width[0])
-        v, u = (np.indices((size, size), dtype=np.float32) + 0.5) * (2.0 / size) - 1.0
-        one = np.ones_like(u)
-        x = np.stack([one, -one, u, u, u, -u])
-        y = np.stack([-v, -v, one, -one, -v, -v])
-        angle = np.arctan2(y, x)
-        # 纵向各向异性高光瓣 + 微弱细车削环纹。
+        angle, _, _ = cube_azimuth_grid(size)
         lobe = (
             174.0
             + 52.0 * bell(np.sin(angle - 0.55) / 0.42)
@@ -84,38 +83,27 @@ def init_polished_and_probe_textures(model: mujoco.MjModel) -> None:
             + 16.0 * np.sin(7.0 * angle)
             + 7.0 * np.cos(15.0 * angle)
         )
-        brush = rng.standard_normal((6, size, size), dtype=np.float32) * 4.0
-        lobe = lobe + brush
+        lobe = lobe + rng.standard_normal((6, size, size), dtype=np.float32) * 4.0
         rgb = np.stack([lobe * 1.04, lobe * 1.01, lobe * 0.96], axis=-1)
         write_texture(model, "probe_stainless", np.clip(rgb, 45, 252))
 
     # 3. 六角黄铜夹紧螺母（增强金黄饱和度与棱面间明暗反差）。
     if has_texture(model, "probe_brass"):
         size = int(model.texture("probe_brass").width[0])
-        v, u = (np.indices((size, size), dtype=np.float32) + 0.5) * (2.0 / size) - 1.0
-        one = np.ones_like(u)
-        x = np.stack([one, -one, u, u, u, -u])
-        y = np.stack([-v, -v, one, -one, -v, -v])
-        angle = np.arctan2(y, x)
+        angle, _, _ = cube_azimuth_grid(size)
         sheen = (
             188.0
             + 42.0 * np.cos(3.0 * angle + 0.4)
             + 28.0 * bell(np.sin(angle - 0.4) / 0.36)
             - 22.0 * bell(np.sin(angle + 0.7) / 0.34)
         )
-        grain = rng.standard_normal((6, size, size), dtype=np.float32) * 4.5
-        val = sheen + grain
+        val = sheen + rng.standard_normal((6, size, size), dtype=np.float32) * 4.5
         rgb = np.stack([val * 1.08, val * 0.95, val * 0.72], axis=-1)
         write_texture(model, "probe_brass", np.clip(rgb, 55, 255))
 
     # 4. 细长直纹不锈钢针杆（强化高频纵向明暗条纹与镜面反光）。
     if has_texture(model, "probe_needle"):
-        size = int(model.texture("probe_needle").width[0])
-        v, u = (np.indices((size, size), dtype=np.float32) + 0.5) * (2.0 / size) - 1.0
-        one = np.ones_like(u)
-        x = np.stack([one, -one, u, u, u, -u])
-        y = np.stack([-v, -v, one, -one, -v, -v])
-        angle = np.arctan2(y, x)
+        angle, _, _ = cube_azimuth_grid(int(model.texture("probe_needle").width[0]))
         flutes = 178.0 + 48.0 * np.cos(12.0 * angle) + 22.0 * np.sin(3.0 * angle)
         rgb = np.stack([flutes * 0.99, flutes * 1.00, flutes * 1.03], axis=-1)
         write_texture(model, "probe_needle", np.clip(rgb, 40, 255))
