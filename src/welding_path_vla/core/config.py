@@ -17,7 +17,7 @@ from welding_path_vla.core.config_files import materialized_config
 class TimingConfig:
     physics_hz: int = 600
     control_hz: int = 120
-    policy_hz: int = 30
+    policy_hz: int = 20
 
     def validate(self) -> None:
         if self.physics_hz % self.control_hz or self.control_hz % self.policy_hz:
@@ -68,28 +68,28 @@ class CameraConfig:
     height: int = 480
     global_name: str = "global"
     wrist_name: str = "wrist"
-    global_fovy_deg: float = 55.0
-    wrist_fovy_deg: float = 85.0
+    global_fovy_deg: float = 44.855
+    wrist_fovy_deg: float = 65.756
     offscreen_backend: str = "egl"
-    render_gpu_device_id: int = -1
+    render_gpu_device_id: int = 0
     wrist_position_link6_m: list[float] = field(
-        default_factory=lambda: [0.008607, -0.071891, 0.172212]
+        default_factory=lambda: [-0.066661, -0.016060, 0.209615]
     )
     wrist_target_link6_m: list[float] = field(
-        default_factory=lambda: [0.057557, -0.025778, 0.389520]
+        default_factory=lambda: [0.051804, 0.030772, 0.363800]
     )
-    wrist_up_link6: list[float] = field(default_factory=lambda: [0.0, 0.0, -1.0])
+    wrist_up_link6: list[float] = field(default_factory=lambda: [-0.718776, -0.278731, 0.636922])
     global_fps: float = 30.0
     wrist_fps: float = 60.0
-    global_delay_ms_range: list[float] = field(default_factory=lambda: [0.0, 0.0])
-    wrist_delay_ms_range: list[float] = field(default_factory=lambda: [0.0, 0.0])
-    effects_enabled: bool = False
-    color_saturation: float = 0.50
+    global_delay_ms_range: list[float] = field(default_factory=lambda: [30.0, 62.0])
+    wrist_delay_ms_range: list[float] = field(default_factory=lambda: [10.0, 30.0])
+    effects_enabled: bool = True
+    color_saturation: float = 0.48
     global_blur_sigma: float = 0.36
     wrist_blur_sigma: float = 0.38
     noise_std: float = 1.15
-    global_exposure: float = 1.00
-    wrist_exposure: float = 1.02
+    global_exposure: float = 0.99
+    wrist_exposure: float = 1.04
     global_white_balance: list[float] = field(default_factory=lambda: [0.99, 1.00, 1.01])
     wrist_white_balance: list[float] = field(default_factory=lambda: [1.00, 1.00, 1.02])
     led_bloom_strength: float = 1.0
@@ -97,16 +97,22 @@ class CameraConfig:
 
 @dataclass(slots=True)
 class SceneConfig:
-    # 单独启用真机圆管标定，历史场景沿用原有几何与方向约定。
-    pipe_top_calibrated: bool = False
-    table_center_m: list[float] = field(default_factory=lambda: [0.35, 0.0, 0.27])
-    table_half_size_m: list[float] = field(default_factory=lambda: [0.55, 0.45, 0.02])
+    """v3 实拍工位布局与桌面全局相机外参（默认对齐 800 × 1200 mm 光学平台）。"""
+
+    table_center_m: list[float] = field(default_factory=lambda: [0.26, -0.04, 0.25])
+    table_half_size_m: list[float] = field(default_factory=lambda: [0.40, 0.60, 0.02])
     robot_base_position_m: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.29])
     robot_base_yaw_deg: float = -90.0
-    workpiece_position_m: list[float] = field(default_factory=lambda: [0.45, 0.0, 0.2925])
-    global_camera_position_table_m: list[float] = field(default_factory=lambda: [0.90, 0.0, 0.78])
-    global_camera_target_table_m: list[float] = field(default_factory=lambda: [0.10, 0.0, 0.0225])
-    global_camera_up_table: list[float] = field(default_factory=lambda: [0.0, 0.0, 1.0])
+    workpiece_position_m: list[float] = field(default_factory=lambda: [0.36, 0.0, 0.2725])
+    global_camera_position_table_m: list[float] = field(
+        default_factory=lambda: [0.638631, -0.024276, 0.827865]
+    )
+    global_camera_target_table_m: list[float] = field(
+        default_factory=lambda: [0.509153, -0.028979, 0.675506]
+    )
+    global_camera_up_table: list[float] = field(
+        default_factory=lambda: [-0.762115, 0.009322, 0.647375]
+    )
 
 
 @dataclass(slots=True)
@@ -118,65 +124,57 @@ class RobotConfig:
             单位 rad/s；约束参考增量，不替代实际 TCP 速度监测或关节限幅。
     """
 
-    model_id: str = "elfin5pro_photo_layout_v6"
+    model_id: str = "elfin5pro_stylus_v3"
     model_asset: str = "elfin5/elfin5pro_robot.xml"
     initial_joint_deg: list[float] = field(
-        default_factory=lambda: [90.9411, -72.1133, 22.0613, 45.5546, 128.4704, -51.3849]
+        default_factory=lambda: [90.0, 0.0, 90.0, 0.0, 90.0, 25.0]
     )
     joint_velocity_limit: float = 1.57
     tcp_angular_speed_limit_rad_s: float = 1.57
     ik_damping: float = 0.01
     ik_max_step: float = 0.08
-    ik_tolerance: float = 0.0005
+    ik_tolerance: float = 0.00001
     ik_iterations: int = 80
 
 
 @dataclass(slots=True)
 class WorkpieceConfig:
-    """可替换工件的几何参数。
+    """v3 四类真实标定工件的几何参数。
 
     Attributes:
-        kind: 工件类型，支持 ``l_joint``、``pipe_on_plate``、
-            ``curve_plate`` 和 ``trihedral_corner``。
-        l_joint_length_m: L 形工件沿焊缝方向的总长度。
-        l_joint_width_m: L 形工件水平板宽度及竖板高度。
-        l_joint_thickness_m: L 形工件两块钢板的厚度。
-        pipe_plate_size_m: 圆管工件底板的长、宽、厚。
-        pipe_outer_radius_m: 圆管外半径。
-        pipe_wall_thickness_m: 圆管壁厚。
-        pipe_height_m: 圆管从底板上表面起算的高度。
-        pipe_segments: 用于近似空心圆管的环向分段数。
-        curve_plate_size_m: 曲线平板的长、宽、厚。
-        curve_visual_segments: 用于显示曲线焊缝的分段数量。
-        trihedral_floor_size_m: 三面角工件底板沿 X、Y、Z 的尺寸。
-        trihedral_wall_x_size_m: X 法向立板沿 X、Y、Z 的尺寸。
-        trihedral_wall_y_size_m: Y 法向立板沿 X、Y、Z 的尺寸。
-        trihedral_corner_margin_m: 焊缝避开三板交汇死角的起点距离。
-        trihedral_turn_radius_m: 水平双焊缝绕开三板交汇死角的转弯半径。
+        kind: 工件类型，支持 ``pipe_on_plate``、``flat_butt_plate``、
+            ``t_gusset_corner`` 和 ``square_tube_channel``。
+        pipe_plate_size_m: 圆管底板的长、宽、厚（米）。
+        pipe_outer_radius_m: 圆管外半径（米）。
+        pipe_wall_thickness_m: 圆管壁厚（米）。
+        pipe_height_m: 圆管相对底板上表面的高度（米）。
+        pipe_segments: 空心圆管环向分段数。
+        flat_plate_size_m: 对接平板短边 X、长边 Y 与厚度 Z（米）。
+        flat_plate_bead_height_m: 平板焊道余高（米）。
+        t_gusset_floor_size_m: T 形三角加强筋底板 [深 X, 宽 Y, 厚 Z]（米）。
+        t_gusset_wall_height_m: T 形立板相对底板顶面的高度（米）。
+        t_gusset_corner_margin_m: 竖焊起止点避开角根死角的边距（米）。
+        square_tube_size_m: 上方圆角方管 [宽 X, 深 Y, 高 Z]（米）。
+        square_tube_wall_thickness_m: 方管壁厚（米）。
+        square_tube_corner_radius_m: 方管外圆角半径（米）。
+        square_base_size_m: 下方倒扣槽钢 [长 X, 宽 Y, 高 Z]（米）。
+        square_base_top_thickness_m: 槽钢顶板厚度（米）。
+        square_base_wall_thickness_m: 槽钢两侧腹板厚度（米）。
+        square_weld_size_m: 梯形角焊道尺寸（米）。
+        square_turn_radius_m: 方管前拐角圆弧过渡半径（米）。
     """
 
-    kind: str = "l_joint"
-    l_joint_length_m: float = 0.30
-    l_joint_width_m: float = 0.10
-    l_joint_thickness_m: float = 0.005
-    pipe_plate_size_m: list[float] = field(default_factory=lambda: [0.18, 0.18, 0.005])
-    pipe_outer_radius_m: float = 0.05
-    pipe_wall_thickness_m: float = 0.004
-    pipe_height_m: float = 0.12
-    pipe_segments: int = 32
+    kind: str = "pipe_on_plate"
+    pipe_plate_size_m: list[float] = field(default_factory=lambda: [0.12, 0.12, 0.005])
+    pipe_outer_radius_m: float = 0.02825
+    pipe_wall_thickness_m: float = 0.00275
+    pipe_height_m: float = 0.0803
+    pipe_segments: int = 64
     flat_plate_size_m: list[float] = field(default_factory=lambda: [0.101, 0.130, 0.0042])
     flat_plate_bead_height_m: float = 0.0014
-    curve_plate_size_m: list[float] = field(default_factory=lambda: [0.30, 0.30, 0.005])
-    curve_visual_segments: int = 80
-    trihedral_floor_size_m: list[float] = field(default_factory=lambda: [0.24, 0.22, 0.005])
-    trihedral_wall_x_size_m: list[float] = field(default_factory=lambda: [0.005, 0.20, 0.18])
-    trihedral_wall_y_size_m: list[float] = field(default_factory=lambda: [0.23, 0.005, 0.16])
-    trihedral_corner_margin_m: float = 0.012
-    trihedral_turn_radius_m: float = 0.030
-    # T 形双面三角加强筋竖焊工件：底板 [深 X, 宽 Y, 厚 Z] 与立板高（相对底板顶面）。
     t_gusset_floor_size_m: list[float] = field(default_factory=lambda: [0.064, 0.100, 0.005])
     t_gusset_wall_height_m: float = 0.070
-    # 方管+倒扣槽钢工件：上方 60×60×147 mm 圆角方管（壁厚 5 mm），下方 115×118×50 mm 槽钢。
+    t_gusset_corner_margin_m: float = 0.0095
     square_tube_size_m: list[float] = field(default_factory=lambda: [0.060, 0.060, 0.147])
     square_tube_wall_thickness_m: float = 0.005
     square_tube_corner_radius_m: float = 0.0075
@@ -188,180 +186,96 @@ class WorkpieceConfig:
 
 
 def maximum_seam_length(workpiece: WorkpieceConfig, seam_id: str) -> float | None:
-    """返回当前工件上指定焊缝的最大有效长度。
-
-    Args:
-        workpiece: 工件几何配置。
-        seam_id: 焊缝标识。
-
-    Returns:
-        最大长度；圆管任务使用扫掠角，因此返回 ``None``。
-    """
-    if workpiece.kind == "l_joint":
-        return workpiece.l_joint_length_m
+    """返回当前工件上指定焊缝的最大有效长度；圆弧任务返回 ``None``。"""
+    del seam_id
     if workpiece.kind == "flat_butt_plate":
         return workpiece.flat_plate_size_m[1]
     if workpiece.kind == "t_gusset_corner":
-        return workpiece.t_gusset_wall_height_m - workpiece.trihedral_corner_margin_m
+        return workpiece.t_gusset_wall_height_m - workpiece.t_gusset_corner_margin_m
     if workpiece.kind == "square_tube_channel":
-        half_w = min(workpiece.square_tube_size_m[:2]) / 2.0
-        return 2.0 * half_w + workpiece.square_weld_size_m
-    if workpiece.kind == "curve_plate":
-        return workpiece.curve_plate_size_m[1]
-    if workpiece.kind != "trihedral_corner":
-        return None
-
-    floor = workpiece.trihedral_floor_size_m
-    wall_x = workpiece.trihedral_wall_x_size_m
-    wall_y = workpiece.trihedral_wall_y_size_m
-    margin = workpiece.trihedral_corner_margin_m
-    limits = {
-        "vertical_corner": min(wall_x[2], wall_y[2]) - floor[2] / 2 - margin,
-        "floor_x": min(floor[0], wall_y[0]) - wall_x[0] / 2 - margin,
-        "floor_y": min(floor[1], wall_x[1]) - wall_y[1] / 2 - margin,
-    }
-    if seam_id == "horizontal_pair":
-        floor_x = min(floor[0], wall_y[0]) - wall_x[0] / 2
-        floor_y = min(floor[1], wall_x[1]) - wall_y[1] / 2
-        return min(floor_x, floor_y) - workpiece.trihedral_turn_radius_m
-    return limits[seam_id]
+        return min(workpiece.square_tube_size_m[:2]) + workpiece.square_weld_size_m
+    return None
 
 
 @dataclass(slots=True)
 class TaskConfig:
-    """焊缝任务、分阶段速度和焊枪姿态参数。
+    """焊缝任务、分阶段速度与探针姿态参数。
 
     Attributes:
         task_id: 用于实验目录和跨任务聚合的稳定任务标识。
         instruction: 当前任务的自然语言描述。
         seam_id: 工件提供的焊缝标识。
         direction: 沿焊缝正向或反向执行。
-        arc_start_deg: 圆弧起始角；直线任务忽略该字段。
-        arc_sweep_deg: 圆弧扫描角；正负号表示方向。
-        approach_speed_mps: 空中接近工件阶段的 TCP 参考速度。
-        speed_mps: 沿焊缝执行阶段的目标速度，也是评价使用的期望速度。
-        retreat_speed_mps: 完成焊接后远离工件的 TCP 参考速度。
-        orientation_follow_ratio: 姿态跟随局部焊缝标架的比例，范围为 ``[0, 1]``。
-        work_angle_deg: 焊枪相对工件法向的工作角。
-        travel_angle_deg: 焊枪相对焊缝切向的行走角。
-        tool_roll_deg: 焊枪绕自身轴线的滚转角。
-        approach_distance_m: 焊缝起点外的预接近距离。
-        retreat_distance_m: 焊缝终点外的退出距离。
-        staging_clearance_m: 空中转移点高于焊缝的最小距离。
-        tcp_clearance_m: TCP 相对理论焊缝中心的安全净空。
-        weld_success_distance_m: 可视焊缝标白的任务距离阈值；实际口径不小于 coverage 容差。
-        seam_length_m: 直线焊缝长度。
-        curve_kind: 平板曲线类型，取 ``sine`` 或 ``cosine``。
-        curve_amplitude_m: 曲线横向振幅，单位为米。
-        curve_frequency: 曲线在整段焊缝中的周期数量。
+        arc_start_deg: 圆弧起始角；非圆弧任务忽略该字段。
+        arc_sweep_deg: 圆弧扫描角（度）。
+        fixed_tcp_rpy_deg: 世界系固定 TCP 外旋 XYZ 角；留空时由工件规格计算姿态。
+        approach_speed_mps: 接近阶段 TCP 参考速度（米/秒）。
+        speed_mps: 焊缝跟踪阶段的目标速度（米/秒）。
+        retreat_speed_mps: 退出阶段 TCP 参考速度（米/秒）。
+        work_angle_deg: 相对焊缝法向的工作角（度）。
+        travel_angle_deg: 相对标称前倾角/行走角的微调量（度）。
+        tool_roll_deg: 绕探针轴或相机朝向的滚转微调角（度）。
+        approach_distance_m: 焊缝起点外的预接近距离（米）。
+        staging_clearance_m: 空中预置点高于焊缝的最小间隙（米）。
+        retreat_distance_m: 焊缝终点外的退出距离（米）。
+        seam_length_m: 直线或拐角单边焊缝长度（米）。
+        tcp_clearance_m: TCP 相对理论焊缝表面的安全净空（米）。
     """
 
-    task_id: str = "l_joint"
-    instruction: str = "Weld along the straight fillet seam of the L-shaped workpiece."
-    seam_id: str = "straight_fillet"
+    task_id: str = "pipe_top"
+    instruction: str = "Weld along the circular seam around the top rim of the pipe."
+    seam_id: str = "pipe_top"
     direction: str = "forward"
-    arc_start_deg: float = -175.0
-    arc_sweep_deg: float = 350.0
-    # 世界系固定 TCP 外旋 XYZ 角；留空时按局部焊缝标架生成。
-    fixed_tcp_rpy_deg: list[float] | None = None
-    approach_speed_mps: float = 0.06
-    speed_mps: float = 0.02
+    arc_start_deg: float = 90.0
+    arc_sweep_deg: float = 360.0
+    fixed_tcp_rpy_deg: list[float] | None = field(default_factory=lambda: [180.0, 0.0, -5.47])
+    approach_speed_mps: float = 0.04
+    speed_mps: float = 0.01003
     retreat_speed_mps: float = 0.04
-    orientation_follow_ratio: float = 1.0
-    work_angle_deg: float = 45.0
-    travel_angle_deg: float = 10.0
-    tool_roll_deg: float = -20.0
-    approach_distance_m: float = 0.04
-    staging_clearance_m: float = 0.18
-    retreat_distance_m: float = 0.04
-    seam_length_m: float = 0.20
-    tcp_clearance_m: float = 0.0015
-    weld_success_distance_m: float = 0.003
-    curve_kind: str = "sine"
-    curve_amplitude_m: float = 0.02
-    curve_frequency: float = 1.5
+    work_angle_deg: float = 0.0
+    travel_angle_deg: float = 0.0
+    tool_roll_deg: float = 0.0
+    approach_distance_m: float = 0.032
+    staging_clearance_m: float = 0.047
+    retreat_distance_m: float = 0.027
+    seam_length_m: float = 0.114
+    tcp_clearance_m: float = 0.002
 
 
 @dataclass(slots=True)
 class RandomizationConfig:
-    """场景、机器人状态和焊接任务的随机化范围。
+    """场景、机器人初态、外观与相机光学参数的随机化范围。"""
 
-    Attributes:
-        xy_m: 工件在桌面 XY 方向的最大平移。
-        z_m: 工件沿 Z 方向的最大平移。
-        yaw_deg: 工件偏航角的最大变化。
-        trihedral_camera_margin_deg: 三面角开口内的相机视线与任一立板的最小
-            水平夹角；三面角 yaw 围绕朝向全局相机的开口角平分线采样。
-        joint_degs: 六轴相对预置构型的最大偏移角，启用实测初态时相对于采样中心。
-        initial_joint1_range_deg: 初始轴 1 的绝对角度范围。
-        max_sampling_attempts: 不可达或碰撞时的最大重采样次数。
-        initial_tcp_m: 初始 TCP 各轴最大平移扰动。
-        recovery_probability: episode 中插入恢复扰动的概率。
-        recovery_position_m: 恢复扰动的最大位置幅度。
-        recovery_rotation_deg: 恢复扰动的最大姿态幅度。
-        work_angle_range_deg: 工作角相对任务标称值的采样半径。
-        travel_angle_range_deg: 行走角相对任务标称值的采样半径。
-        tool_roll_range_deg: 工具滚转角相对任务标称值的采样半径。
-        orientation_follow_range: 已弃用；姿态跟随比例固定为 1.0。
-        arc_start_range_deg: 圆弧几何起点相对标称值的采样半径。
-        arc_sweep_range_deg: 圆弧扫掠角相对标称值的采样半径。
-        approach_speed_range_mps: 接近速度相对标称值的采样半径。
-        speed_range_mps: 焊接速度相对标称值的采样半径。
-        retreat_speed_range_mps: 退出速度相对标称值的采样半径。
-        curve_amplitude_range_m: 曲线振幅相对标称值的采样半径。
-        curve_frequency_range: 曲线周期数相对标称值的采样半径。
-        seam_length_range_m: 直线或曲线焊缝长度相对标称值的采样半径。
-        trihedral_size_range_m: 三面角工件非厚度尺寸的采样半径。
-        cosine_probability: 将平板焊缝采样为余弦曲线的概率。
-        reverse_probability: 将任务采样为反向执行的概率。
-        task_group_size: 连续多少个 episode 编号共享一组任务参数。
-        workpiece_color_jitter: 工件金属基色的最大相关扰动。
-        workpiece_finish_jitter: 工件表面明暗纹理的最大局部扰动。
-        lighting_intensity_range: 场景灯光强度乘数的均匀采样范围。
-        lighting_count_range: 每个 episode 启用的场景顶灯数量范围。
-        lighting_azimuth_range_deg: 顶灯方向相对标称方位角的采样半径。
-        lighting_elevation_range_deg: 顶灯方向相对标称俯角的采样半径。
-        background_color_jitter: 桌面和地面中性色的最大扰动。
-    """
-
-    # 可选的世界系 X 采样区间，单位米；Y 仍按 xy_m 采样。
+    # 可选的世界系 X 采样区间（米）；Y 仍按 xy_m 围绕标称坐标采样。
     x_range_m: list[float] | None = None
-    # 按 pipe_top_fix 的采集频数联合采样初始关节角、固定姿态和腕相机安装参数。
-    sample_pipe_top_profiles: bool = False
-    xy_m: float = 0.05
-    z_m: float = 0.0
-    yaw_deg: float = 15.0
-    trihedral_camera_margin_deg: float = 20.0
-    joint_degs: list[float] = field(default_factory=lambda: [40.0, 20.0, 10.0, 15.0, 25.0, 30.0])
-    initial_joint1_range_deg: list[float] = field(default_factory=lambda: [30.0, 150.0])
-    max_sampling_attempts: int = 10
-    initial_tcp_m: float = 0.03
-    recovery_probability: float = 0.25
+    xy_m: float = 0.24
+    z_m: float = 0.0012
+    yaw_deg: float = 45.0
+    joint_degs: list[float] = field(default_factory=lambda: [10.0, 10.0, 10.0, 10.0, 10.0, 10.0])
+    initial_joint1_range_deg: list[float] = field(default_factory=lambda: [80.0, 100.0])
+    max_sampling_attempts: int = 30
+    initial_tcp_m: float = 0.0
+    recovery_probability: float = 0.0
     recovery_position_m: float = 0.003
     recovery_rotation_deg: float = 2.0
-    work_angle_range_deg: float = 3.0
-    travel_angle_range_deg: float = 3.0
-    tool_roll_range_deg: float = 5.0
-    orientation_follow_range: float = 0.05
-    arc_start_range_deg: float = 0.0
+    work_angle_range_deg: float = 0.0
+    travel_angle_range_deg: float = 0.0
+    tool_roll_range_deg: float = 0.0
+    arc_start_range_deg: float = 8.0
     arc_sweep_range_deg: float = 0.0
-    approach_speed_range_mps: float = 0.005
-    speed_range_mps: float = 0.002
-    retreat_speed_range_mps: float = 0.005
-    curve_amplitude_range_m: float = 0.01
-    curve_frequency_range: float = 0.5
+    approach_speed_range_mps: float = 0.0
+    speed_range_mps: float = 0.0
+    retreat_speed_range_mps: float = 0.0
     seam_length_range_m: float = 0.0
-    trihedral_size_range_m: float = 0.0
-    cosine_probability: float = 0.5
     reverse_probability: float = 0.5
-    task_group_size: int = 10
-    workpiece_color_jitter: float = 0.10
-    workpiece_finish_jitter: float = 0.06
-    lighting_intensity_range: list[float] = field(default_factory=lambda: [0.75, 1.25])
-    lighting_count_range: list[int] = field(default_factory=lambda: [1, 2])
-    lighting_azimuth_range_deg: float = 30.0
-    lighting_elevation_range_deg: float = 10.0
-    background_color_jitter: float = 0.08
+    task_group_size: int = 1
+    workpiece_color_jitter: float = 0.03
+    workpiece_finish_jitter: float = 0.015
+    lighting_intensity_range: list[float] = field(default_factory=lambda: [0.90, 1.10])
+    lighting_count_range: list[int] = field(default_factory=lambda: [2, 2])
+    lighting_azimuth_range_deg: float = 10.0
+    lighting_elevation_range_deg: float = 5.0
+    background_color_jitter: float = 0.04
     # 相机光学成像参数按回合固定随机化（单回合内稳定，跨回合提供鲁棒性）。
     camera_exposure_jitter: float = 0.04
     camera_white_balance_jitter: float = 0.02
@@ -697,30 +611,18 @@ class AppConfig:
 
     def validate(self) -> None:
         self.timing.validate()
-        if self.scene.pipe_top_calibrated and self.task.seam_id not in {
-            "pipe_top",
-            "butt_seam",
-            "vertical_corner",
-            "square_front_corner",
-        }:
-            raise ValueError(
-                "pipe_top_calibrated requires pipe_top, butt_seam, vertical_corner, "
-                "or square_front_corner"
-            )
         if len(self.robot.initial_joint_deg) != 6:
             raise ValueError("robot.initial_joint_deg must contain six values")
         angular_speed = self.robot.tcp_angular_speed_limit_rad_s
         if not math.isfinite(angular_speed) or angular_speed <= 0:
             raise ValueError("robot.tcp_angular_speed_limit_rad_s must be finite and positive")
-        if self.workpiece.kind not in {
-            "l_joint",
-            "pipe_on_plate",
-            "flat_butt_plate",
-            "t_gusset_corner",
-            "square_tube_channel",
-            "curve_plate",
-            "trihedral_corner",
-        }:
+        allowed_seams = {
+            "pipe_on_plate": {"pipe_top"},
+            "flat_butt_plate": {"butt_seam"},
+            "t_gusset_corner": {"vertical_corner"},
+            "square_tube_channel": {"square_front_corner"},
+        }
+        if self.workpiece.kind not in allowed_seams:
             raise ValueError("unsupported workpiece.kind")
         if len(self.workpiece.pipe_plate_size_m) != 3:
             raise ValueError("workpiece.pipe_plate_size_m must contain three values")
@@ -730,6 +632,7 @@ class AppConfig:
             len(self.workpiece.t_gusset_floor_size_m) != 3
             or min(self.workpiece.t_gusset_floor_size_m) <= 0
             or self.workpiece.t_gusset_wall_height_m <= 0
+            or self.workpiece.t_gusset_corner_margin_m < 0
         ):
             raise ValueError("t_gusset dimensions must be positive")
         if (
@@ -740,39 +643,10 @@ class AppConfig:
             or self.workpiece.square_turn_radius_m <= 0
         ):
             raise ValueError("square_tube_channel dimensions must be positive")
-        if len(self.workpiece.curve_plate_size_m) != 3:
-            raise ValueError("workpiece.curve_plate_size_m must contain three values")
-        trihedral_sizes = (
-            self.workpiece.trihedral_floor_size_m,
-            self.workpiece.trihedral_wall_x_size_m,
-            self.workpiece.trihedral_wall_y_size_m,
-        )
-        if any(len(size) != 3 or min(size) <= 0 for size in trihedral_sizes):
-            raise ValueError("trihedral plate sizes must contain three positive values")
-        if self.workpiece.trihedral_corner_margin_m < 0:
-            raise ValueError("workpiece.trihedral_corner_margin_m must be non-negative")
-        if self.workpiece.trihedral_turn_radius_m <= 0:
-            raise ValueError("workpiece.trihedral_turn_radius_m must be positive")
         if self.workpiece.pipe_segments < 12:
             raise ValueError("workpiece.pipe_segments must be at least 12")
-        if self.workpiece.curve_visual_segments < 8:
-            raise ValueError("workpiece.curve_visual_segments must be at least 8")
         if not 0 < self.workpiece.pipe_wall_thickness_m < self.workpiece.pipe_outer_radius_m:
             raise ValueError("pipe wall thickness must be smaller than the outer radius")
-        allowed_seams = {
-            "l_joint": {"straight_fillet"},
-            "pipe_on_plate": {"pipe_bottom", "pipe_top"},
-            "flat_butt_plate": {"butt_seam"},
-            "t_gusset_corner": {"vertical_corner"},
-            "square_tube_channel": {"square_front_corner"},
-            "curve_plate": {"curve_seam"},
-            "trihedral_corner": {
-                "vertical_corner",
-                "floor_x",
-                "floor_y",
-                "horizontal_pair",
-            },
-        }
         if self.task.seam_id not in allowed_seams[self.workpiece.kind]:
             raise ValueError(
                 f"task.seam_id={self.task.seam_id!r} is invalid for {self.workpiece.kind}"
@@ -784,30 +658,10 @@ class AppConfig:
             )
         if self.task.direction not in {"forward", "reverse"}:
             raise ValueError("task.direction must be forward or reverse")
-        if self.task.weld_success_distance_m <= 0:
-            raise ValueError("task.weld_success_distance_m must be positive")
         if not 0 < abs(self.task.arc_sweep_deg) <= 360:
             raise ValueError("task.arc_sweep_deg must be in [-360, 360] and non-zero")
-        if (
-            min(
-                self.task.approach_speed_mps,
-                self.task.speed_mps,
-                self.task.retreat_speed_mps,
-            )
-            <= 0
-        ):
+        if min(self.task.approach_speed_mps, self.task.speed_mps, self.task.retreat_speed_mps) <= 0:
             raise ValueError("task phase speeds must be positive")
-        if not 0 <= self.task.orientation_follow_ratio <= 1:
-            raise ValueError("task.orientation_follow_ratio must be in [0, 1]")
-        if self.task.curve_kind not in {"sine", "cosine"}:
-            raise ValueError("task.curve_kind must be sine or cosine")
-        if self.task.curve_amplitude_m <= 0 or self.task.curve_frequency <= 0:
-            raise ValueError("curve amplitude and frequency must be positive")
-        if (
-            self.workpiece.kind == "curve_plate"
-            and self.task.curve_amplitude_m >= self.workpiece.curve_plate_size_m[0] / 2
-        ):
-            raise ValueError("curve amplitude must remain inside the plate")
         if not 0 < self.camera.global_fovy_deg < 180 or not 0 < self.camera.wrist_fovy_deg < 180:
             raise ValueError("camera field of view must be in (0, 180)")
         if self.camera.offscreen_backend not in {"egl", "glfw", "osmesa"}:
@@ -820,24 +674,16 @@ class AppConfig:
             raise ValueError("recovery_probability must be in [0, 1]")
         if not 0 <= self.randomization.reverse_probability <= 1:
             raise ValueError("reverse_probability must be in [0, 1]")
-        if not 0 <= self.randomization.cosine_probability <= 1:
-            raise ValueError("cosine_probability must be in [0, 1]")
-        if not 0 < self.randomization.trihedral_camera_margin_deg < 45:
-            raise ValueError("trihedral_camera_margin_deg must be in (0, 45)")
         task_randomization_ranges = (
             self.randomization.work_angle_range_deg,
             self.randomization.travel_angle_range_deg,
             self.randomization.tool_roll_range_deg,
-            self.randomization.orientation_follow_range,
             self.randomization.arc_start_range_deg,
             self.randomization.arc_sweep_range_deg,
             self.randomization.approach_speed_range_mps,
             self.randomization.speed_range_mps,
             self.randomization.retreat_speed_range_mps,
-            self.randomization.curve_amplitude_range_m,
-            self.randomization.curve_frequency_range,
             self.randomization.seam_length_range_m,
-            self.randomization.trihedral_size_range_m,
         )
         if any(value < 0 for value in task_randomization_ranges):
             raise ValueError("task randomization ranges must be non-negative")

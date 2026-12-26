@@ -13,7 +13,7 @@ from welding_path_vla.simulation.welding_env import WeldingEnv
 @pytest.fixture
 def simulation():
     """建立不渲染的真实仿真，测试不连接真机。"""
-    env = WeldingEnv(AppConfig.load("configs/default.yaml"), camera_observations=False)
+    env = WeldingEnv(AppConfig.load("configs/pipe_top.yaml"), camera_observations=False)
     try:
         yield env
     finally:
@@ -51,10 +51,13 @@ def test_large_rotation_is_rate_limited_at_control_ticks(simulation, monkeypatch
     increment_deg = np.rad2deg(
         simulation.config.robot.tcp_angular_speed_limit_rad_s / simulation.config.timing.control_hz
     )
-    np.testing.assert_allclose(angles, increment_deg * np.arange(1, 5), atol=1e-8)
+    n_controls = simulation.config.timing.controls_per_policy
+    np.testing.assert_allclose(angles, increment_deg * np.arange(1, n_controls + 1), atol=1e-8)
     positions = [t.position - initial.position for t in targets]
     np.testing.assert_allclose(
-        np.asarray(positions)[:, 0], [0.003, 0.006, 0.009, 0.012], atol=1e-10
+        np.asarray(positions)[:, 0],
+        np.linspace(0.012 / n_controls, 0.012, n_controls),
+        atol=1e-10,
     )
 
 

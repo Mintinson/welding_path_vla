@@ -1,6 +1,9 @@
+# 任务 4：方管 + 倒扣槽钢底座双边及前圆角连续角焊缝（v3 20 Hz 实机标定）。
+scene:
+  workpiece_position_m: [0.35, 0.0, 0.2700]
+
 workpiece:
   kind: square_tube_channel
-  # 上方空心圆角方管 60×60×147 mm（壁厚 5 mm，外圆角 7.5 mm），下方倒扣槽钢 115×118×50 mm。
   square_tube_size_m: [0.060, 0.060, 0.147]
   square_tube_wall_thickness_m: 0.005
   square_tube_corner_radius_m: 0.0075
@@ -15,6 +18,7 @@ task:
   instruction: Weld continuously along the two front fillet seams and rounded corner at the base of the square tube.
   seam_id: square_front_corner
   direction: forward
+  fixed_tcp_rpy_deg: null
   # 单侧起止点到虚拟拐角距离 54 mm（含 11 mm 外圆角半径），总弧长约 103.3 mm。
   seam_length_m: 0.054
   speed_mps: 0.010
@@ -24,13 +28,14 @@ task:
   work_angle_deg: 0.0
   travel_angle_deg: 0.0
   tool_roll_deg: 0.0
-  orientation_follow_ratio: 1.0
   staging_clearance_m: 0.070
   approach_distance_m: 0.044
   retreat_distance_m: 0.038
 
 randomization:
   xy_m: 0.20
+  x_range_m: [0.27, 0.43]
+  z_m: 0.0010
   yaw_deg: 26.0
   seam_length_range_m: 0.003
   work_angle_range_deg: 0.0
@@ -38,10 +43,12 @@ randomization:
   travel_angle_range_deg: 3.0
   tool_roll_range_deg: 5.0
   speed_range_mps: 0.0
-  reverse_probability: 0.5
 
 collection:
   dataset_root: datasets/weldpath_square_v3
+  episodes: 30
+  seed: 20261231
 
 deployment:
+  include_tasks: [square_tube_corner]
   max_steps: 1800

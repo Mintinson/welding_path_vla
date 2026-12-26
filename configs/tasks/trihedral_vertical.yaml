@@ -1,62 +1,48 @@
-workpiece:
-  kind: trihedral_corner
-  # 三块板分别使用 XYZ 全尺寸；薄边对应各自法向轴。
-  # 紧凑板件减少有效焊缝以外的空白；保留 5 mm 板厚和原有焊接路径。
-  trihedral_floor_size_m: [0.18, 0.17, 0.005]
-  trihedral_wall_x_size_m: [0.005, 0.17, 0.145]
-  trihedral_wall_y_size_m: [0.18, 0.005, 0.145]
-  # 真实枪嘴无法进入三块板的数学交点，保留 12 mm 工艺起点余量。
-  trihedral_corner_margin_m: 0.012
-  # 与水平任务共享相同的可视焊缝转角，保证任务切换时工件外观一致。
-  trihedral_turn_radius_m: 0.030
-
+# 任务 3：T 形双面三角加强筋竖直内角焊缝（v3 20 Hz 实机标定）。
 scene:
-  # 将内角置于机械臂前侧可达区，并给枪身留出立板外侧空间。
-  workpiece_position_m: [0.40, -0.12, 0.2925]
+  workpiece_position_m: [0.36, 0.0, 0.2725]
+
+workpiece:
+  kind: t_gusset_corner
+  t_gusset_floor_size_m: [0.064, 0.100, 0.005]
+  t_gusset_wall_height_m: 0.070
+  t_gusset_corner_margin_m: 0.0095
 
 task:
   task_id: trihedral_vertical
   instruction: Weld along the vertical inner corner seam of the three-plate workpiece.
   seam_id: vertical_corner
   direction: forward
-  approach_speed_mps: 0.06
-  speed_mps: 0.02
-  retreat_speed_mps: 0.04
-  orientation_follow_ratio: 1.0
-  work_angle_deg: 45.0
-  # 枪颈向上避开底板；该竖焊姿态与水平任务的标称滚转角不同。
-  travel_angle_deg: -20.0
-  tool_roll_deg: 180.0
-  approach_distance_m: 0.04
-  staging_clearance_m: 0.18
-  retreat_distance_m: 0.04
-  seam_length_m: 0.11
+  fixed_tcp_rpy_deg: null
+  seam_length_m: 0.049
+  speed_mps: 0.012
+  approach_speed_mps: 0.040
+  retreat_speed_mps: 0.030
   tcp_clearance_m: 0.002
+  work_angle_deg: 0.0
+  travel_angle_deg: 0.0
+  tool_roll_deg: 0.0
+  staging_clearance_m: 0.060
+  approach_distance_m: 0.034
+  retreat_distance_m: 0.040
 
 randomization:
-  xy_m: 0.2
-  # 开口角平分线朝向全局相机；在 20° 可见性边界内使用接近最大范围的偏航，
-  # 让数据同时覆盖近正视与明显左右旋转的工件姿态。
-  trihedral_camera_margin_deg: 20.0
-  yaw_deg: 24.0
-  # 完整轨迹预检会拒绝不可行初态，因此可安全使用与其他任务相同的宽关节范围。
-  joint_degs: [60, 20, 20, 30, 60, 60]
-  max_sampling_attempts: 30
-  initial_tcp_m: 0.015
-  work_angle_range_deg: 2.0
-  travel_angle_range_deg: 2.0
-  tool_roll_range_deg: 2.0
-  orientation_follow_range: 0.0
-  approach_speed_range_mps: 0.0
-  speed_range_mps: 0.01
-  retreat_speed_range_mps: 0.0
-  # 每个任务组只小幅改变板件尺寸和有效焊缝长度。
-  trihedral_size_range_m: 0.008
-  seam_length_range_m: 0.010
-  reverse_probability: 0.5
+  xy_m: 0.23
+  x_range_m: [0.27, 0.45]
+  z_m: 0.0010
+  yaw_deg: 42.0
+  seam_length_range_m: 0.003
+  work_angle_range_deg: 0.0
+  # 竖焊前倾角 30.6° 附近 ±1.5° 微扰；rz 沿 45° 角平分线 ±7° 波动。
+  travel_angle_range_deg: 1.5
+  tool_roll_range_deg: 7.0
+  speed_range_mps: 0.0
 
 collection:
-  dataset_root: datasets/weldpath_trihedral_vertical_raw_v2
+  dataset_root: datasets/weldpath_vertical_v3
+  episodes: 100
+  seed: 20261227
 
 deployment:
+  include_tasks: [trihedral_vertical]
   max_steps: 1500

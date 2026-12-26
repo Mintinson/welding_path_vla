@@ -9,7 +9,7 @@ import pytest
 from welding_path_vla.core.config import AppConfig
 from welding_path_vla.simulation import WeldingEnv
 from welding_path_vla.simulation.camera_effects import CameraDelayModel, CameraEffects
-from welding_path_vla.simulation.models.pipe_top import FLANGE, TCP, WRIST_CABLE_SEGMENTS
+from welding_path_vla.simulation.models import FLANGE, TCP, WRIST_CABLE_SEGMENTS
 
 
 def test_camera_delay_600hz_exact_backtracking() -> None:
@@ -93,6 +93,7 @@ def test_camera_delay_600hz_exact_backtracking() -> None:
         "configs/pipe_top.yaml",
         "configs/path_plate.yaml",
         "configs/trihedral_vertical_v3.yaml",
+        "configs/square_v3.yaml",
     ],
 )
 def test_v3_configs_delay_distributions_and_native_assets(cfg_path: str) -> None:
@@ -153,6 +154,15 @@ def test_v3_configs_delay_distributions_and_native_assets(cfg_path: str) -> None
                 "t_gusset_fin_surface",
                 "weld_bead_bright",
                 "weld_bead_shadow",
+            ]
+        elif cfg.workpiece.kind == "square_tube_channel":
+            required_textures += [
+                "square_base_top_surface",
+                "square_channel_side_surface",
+                "square_tube_outer_surface",
+                "square_tube_rim_surface",
+                "square_tube_inner_surface",
+                "square_weld_collar_surface",
             ]
         for tname in required_textures:
             tid = mujoco.mj_name2id(env.mj_model, mujoco.mjtObj.mjOBJ_TEXTURE, tname)

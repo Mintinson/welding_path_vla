@@ -87,14 +87,3 @@ def replay_config(
     config.task.fixed_tcp_rpy_deg = track.rpy_deg.tolist()
     config.task.speed_mps = track.speed_mps
     return config
-
-
-def apply_wrist_calibration(config: AppConfig, episode: int) -> None:
-    """保留接口兼容；v3 折角支架刚性固定，全批次共用 YAML 腕部外参。"""
-    del config, episode
-
-
-def sample_start_joints(rng: np.random.Generator, late: bool) -> np.ndarray:
-    """返回 v3 标称初始关节角中心，单位为度。"""
-    del rng, late
-    return np.array([90.0, 0.0, 90.0, 0.0, 90.0, 25.0])

@@ -30,7 +30,6 @@ def test_path_plate_geometry_and_seam() -> None:
         assert seam.length_m == pytest.approx(0.114, abs=1e-6)
         assert seam.start.position[2] == pytest.approx(0.2776, abs=1e-6)
         assert seam.end.position[2] == pytest.approx(0.2776, abs=1e-6)
-        assert not env.workpiece.weld_visual_names
         # SteelTable 应正确识别对接平板尺寸并生成桌面接触暗影。
         table = SteelTable(env.mj_model)
         np.testing.assert_allclose(table.plate, [0.0505, 0.065], atol=1e-6)

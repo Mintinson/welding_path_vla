@@ -1,3 +1,5 @@
+"""校验 v3 统一配置组合、四任务约束与策略训练配置。"""
+
 from pathlib import Path
 
 import pytest
@@ -6,29 +8,29 @@ from welding_path_vla.core.config import AppConfig, TimingConfig
 from welding_path_vla.core.config_files import compose_config
 
 
-def test_default_config_is_valid() -> None:
-    config = AppConfig.load(Path("configs/default.yaml"))
+def test_pipe_top_config_is_valid() -> None:
+    """默认 v3 圆管配置应继承 20 Hz 标定工位与探针末端参数。"""
+    config = AppConfig.load(Path("configs/pipe_top.yaml"))
     assert config.timing.physics_steps_per_control == 5
-    assert config.timing.controls_per_policy == 4
-    assert config.timing.policy_hz >= 30
+    assert config.timing.controls_per_policy == 6
+    assert config.timing.policy_hz == 20
     assert config.camera.width == 640
     assert config.camera.offscreen_backend == "egl"
     assert config.scene.robot_base_yaw_deg == -90.0
-    assert config.robot.initial_joint_deg[0] == 90.9411
-    assert config.workpiece.kind == "l_joint"
-    assert config.task.seam_id == "straight_fillet"
-    assert config.randomization.joint_degs == [60, 20, 20, 30, 60, 60]
-    assert config.randomization.initial_joint1_range_deg == [30, 150]
+    assert config.robot.initial_joint_deg == [90.0, 0.0, 90.0, 0.0, 90.0, 25.0]
+    assert config.workpiece.kind == "pipe_on_plate"
+    assert config.task.seam_id == "pipe_top"
+    assert config.randomization.joint_degs == [10.0] * 6
+    assert config.randomization.initial_joint1_range_deg == [80.0, 100.0]
     assert config.randomization.reverse_probability == pytest.approx(0.5)
-    assert config.randomization.xy_m == pytest.approx(0.2)
     assert config.policy.family == "smolvla"
-    assert config.policy.action_source == "safe_command"
+    assert config.policy.action_source == "executed"
     assert not config.real_robot.enabled
 
 
 def test_deployment_inference_overrides_must_be_positive() -> None:
     """部署覆盖允许留空，但显式设置时必须是正整数。"""
-    config = AppConfig.load(Path("configs/default.yaml"))
+    config = AppConfig.load(Path("configs/pipe_top.yaml"))
     config.deployment.action_steps = 0
 
     with pytest.raises(ValueError, match="deployment inference counts"):
@@ -38,115 +40,41 @@ def test_deployment_inference_overrides_must_be_positive() -> None:
 @pytest.mark.parametrize("limit", [0.0, -1.0, float("nan"), float("inf"), -float("inf")])
 def test_tcp_angular_speed_limit_must_be_finite_and_positive(limit: float) -> None:
     """拒绝不能形成有效控制周期角度上限的配置值。"""
-    config = AppConfig.load("configs/default.yaml")
+    config = AppConfig.load(Path("configs/pipe_top.yaml"))
     config.robot.tcp_angular_speed_limit_rad_s = limit
     with pytest.raises(ValueError, match="tcp_angular_speed_limit_rad_s"):
         config.validate()
 
 
 @pytest.mark.parametrize(
-    ("path", "seam_id"),
+    ("path", "kind", "seam_id"),
     [
-        ("configs/pipe_bottom.yaml", "pipe_bottom"),
-        ("configs/pipe_top.yaml", "pipe_top"),
+        ("configs/pipe_top.yaml", "pipe_on_plate", "pipe_top"),
+        ("configs/path_plate.yaml", "flat_butt_plate", "butt_seam"),
+        ("configs/trihedral_vertical_v3.yaml", "t_gusset_corner", "vertical_corner"),
+        ("configs/square_v3.yaml", "square_tube_channel", "square_front_corner"),
     ],
 )
-def test_pipe_configs_select_matching_workpiece_and_seam(path: str, seam_id: str) -> None:
-    """圆管配置应覆盖必要字段，并继承其余统一默认值。"""
+def test_v3_task_configs_select_matching_workpiece_and_seam(
+    path: str, kind: str, seam_id: str
+) -> None:
+    """四套 v3 任务入口应正确选择工件、焊缝并继承统一 20 Hz 标定工位参数。"""
     config = AppConfig.load(path)
-    assert config.workpiece.kind == "pipe_on_plate"
+    assert config.workpiece.kind == kind
     assert config.task.seam_id == seam_id
+    assert config.timing.policy_hz == 20
     assert config.robot.model_asset == "elfin5/elfin5pro_robot.xml"
     assert config.task.approach_speed_mps > config.task.speed_mps
-    if seam_id == "pipe_top":
-        assert config.task.arc_sweep_deg == 360
-        assert config.task.orientation_follow_ratio == 1
-
-
-def test_pipe_bottom_keeps_bidirectional_low_speed_welding() -> None:
-    """下圆弧应均衡采集双向任务，并保持已验证的低速焊接范围。"""
-    config = AppConfig.load("configs/pipe_bottom.yaml")
-
     assert config.randomization.reverse_probability == pytest.approx(0.5)
-    assert config.randomization.speed_range_mps == pytest.approx(0.001)
-    assert config.task.speed_mps - config.randomization.speed_range_mps >= 0.003
-    assert config.task.speed_mps + config.randomization.speed_range_mps <= 0.005
-
-
-def test_legacy_pipe_top_keeps_bidirectional_moderate_speed_welding() -> None:
-    """上圆弧应均衡采集双向任务，并把焊接速度限制在 10–20 mm/s。"""
-    config = AppConfig.load("configs/deploy/smolvla_pipe_top.yaml")
-
-    assert config.randomization.reverse_probability == pytest.approx(0.5)
-    assert config.task.speed_mps == pytest.approx(0.015)
-    assert config.randomization.speed_range_mps == pytest.approx(0.005)
-    assert config.task.speed_mps - config.randomization.speed_range_mps == pytest.approx(0.01)
-    assert config.task.speed_mps + config.randomization.speed_range_mps == pytest.approx(0.02)
-
-
-def test_curve_plate_config_selects_full_orientation_curve_task() -> None:
-    """曲线平板入口应同时选定工件、焊缝和完整姿态跟随。"""
-    config = AppConfig.load("configs/curve_plate.yaml")
-    assert config.workpiece.kind == "curve_plate"
-    assert config.task.seam_id == "curve_seam"
-    assert config.task.curve_kind == "sine"
-    assert config.task.orientation_follow_ratio == 1
-    assert config.collection.dataset_root.endswith("weldpath_curve_plate_raw_v2")
-
-
-def test_trihedral_config_selects_vertical_corner_task() -> None:
-    """三面角入口应默认选择自下而上的竖直内角焊缝。"""
-    config = AppConfig.load("configs/trihedral_vertical.yaml")
-    assert config.workpiece.kind == "trihedral_corner"
-    assert config.task.seam_id == "vertical_corner"
-    assert config.task.direction == "forward"
-    assert config.randomization.trihedral_size_range_m == 0.008
-    assert config.collection.dataset_root.endswith("weldpath_trihedral_vertical_raw_v2")
-
-
-def test_trihedral_horizontal_config_selects_continuous_pair() -> None:
-    """水平任务应一次连续执行两条水平内角焊缝，并保留长度随机化。"""
-    config = AppConfig.load("configs/trihedral_horizontal.yaml")
-    assert config.workpiece.kind == "trihedral_corner"
-    assert config.task.seam_id == "horizontal_pair"
-    assert config.task.speed_mps - config.randomization.speed_range_mps == pytest.approx(0.006)
-    assert config.task.speed_mps + config.randomization.speed_range_mps == pytest.approx(0.007)
-    assert config.task.direction == "forward"
-    assert config.randomization.seam_length_range_m == 0.010
-    assert config.collection.dataset_root.endswith("weldpath_trihedral_horizontal_raw_v2")
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "configs/default.yaml",
-        "configs/pipe_bottom.yaml",
-        "configs/pipe_top.yaml",
-        "configs/curve_plate.yaml",
-        "configs/trihedral_horizontal.yaml",
-        "configs/trihedral_vertical.yaml",
-    ],
-)
-def test_collection_randomizes_only_welding_speed_and_keeps_full_orientation(path: str) -> None:
-    """所有工件固定接近/退出速度和完整姿态跟随，仅随机焊接速度。"""
-    config = AppConfig.load(path)
-    assert config.task.orientation_follow_ratio == 1
-    assert config.randomization.orientation_follow_range == 0
-    assert config.randomization.approach_speed_range_mps == 0
-    assert config.randomization.retreat_speed_range_mps == 0
-    assert config.randomization.reverse_probability == pytest.approx(0.5)
-    expected_xy = 0.255 if path == "configs/pipe_top.yaml" else 0.2
-    assert config.randomization.xy_m == pytest.approx(expected_xy)
+    assert config.camera.effects_enabled is True
+    assert config.camera.global_delay_ms_range == [30.0, 62.0]
+    assert config.camera.wrist_delay_ms_range == [10.0, 30.0]
 
 
 @pytest.mark.parametrize(
     ("path", "seam_id", "max_steps"),
     [
-        ("configs/deploy/smolvla_l_joint.yaml", "straight_fillet", 1000),
-        ("configs/deploy/smolvla_pipe_bottom.yaml", "pipe_bottom", 1200),
-        ("configs/deploy/smolvla_pipe_top.yaml", "pipe_top", 3300),
-        ("configs/deploy/smolvla_curve_plate.yaml", "curve_seam", 1500),
-        ("configs/deploy/smolvla_trihedral_horizontal.yaml", "horizontal_pair", 1500),
+        ("configs/deploy/smolvla_pipe_top.yaml", "pipe_top", 1800),
         ("configs/deploy/smolvla_trihedral_vertical.yaml", "vertical_corner", 1500),
     ],
 )
@@ -170,7 +98,7 @@ def test_config_includes_merge_nested_sections_in_order(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (tmp_path / "task.yaml").write_text(
-        "deployment:\n  max_steps: 3300\n",
+        "deployment:\n  max_steps: 1800\n",
         encoding="utf-8",
     )
     entry = tmp_path / "entry.yaml"
@@ -178,8 +106,7 @@ def test_config_includes_merge_nested_sections_in_order(tmp_path: Path) -> None:
         "includes: [base.yaml, task.yaml]\ndeployment:\n  episodes: 5\n",
         encoding="utf-8",
     )
-
-    assert compose_config(entry)["deployment"] == {"episodes": 5, "max_steps": 3300}
+    assert compose_config(entry)["deployment"] == {"episodes": 5, "max_steps": 1800}
 
 
 def test_frequency_layers_must_be_integral() -> None:
@@ -214,7 +141,7 @@ def test_training_task_filters_cannot_overlap() -> None:
     ],
 )
 def test_training_steps_cover_current_large_dataset_once(path: str, steps: int) -> None:
-    """正式配置应近似覆盖 DataDiskD 当前训练帧一次。"""
+    """正式策略配置应保持既定训练步数与离线 W&B 记录。"""
     config = AppConfig.load(path)
     assert config.training.steps == steps
     assert config.training.wandb

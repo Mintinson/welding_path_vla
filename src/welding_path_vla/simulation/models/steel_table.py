@@ -4,6 +4,8 @@ import cv2
 import mujoco
 import numpy as np
 
+from welding_path_vla.simulation.models.workpieces import WORKPIECE_SPECS
+
 
 class SteelTable:
     """共享固定拉丝磨痕与 25 mm 孔阵，在每个视角渲染前更新桌面高光与半影。"""
@@ -32,15 +34,14 @@ class SteelTable:
         self.x = x.reshape(-1, 4).mean(axis=1)
         self.y = y.reshape(-1, 4).mean(axis=1)[:, None]
         self.scale = len(self.x) / (2.0 * self.half[0])
-        plate_name = "pipe_base_plate_visual"
-        for candidate in (
-            "flat_butt_plate_visual",
-            "t_gusset_floor_visual",
-            "u_channel_top_visual",
-        ):
-            if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, candidate) >= 0:
-                plate_name = candidate
-                break
+        plate_name = next(
+            (
+                spec.table_shadow_geom
+                for spec in WORKPIECE_SPECS.values()
+                if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, spec.table_shadow_geom) >= 0
+            ),
+            "pipe_base_plate_visual",
+        )
         self.plate_geom_name = plate_name
         self.plate = model.geom(plate_name).size[:2]
         self.light_scale = 1.0

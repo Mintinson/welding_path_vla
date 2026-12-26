@@ -1,45 +1,63 @@
+# Elfin5-Pro v3 标定工位统一基础配置（20 Hz、直探针末端、Gemini 305 + D435i）。
 timing:
   physics_hz: 600
   control_hz: 120
-  policy_hz: 30
+  policy_hz: 20
 
 camera:
   width: 640
   height: 480
   global_name: global
   wrist_name: wrist
-  global_fovy_deg: 55.0
-  wrist_fovy_deg: 85.0
-  # 无头采集使用 EGL；sim view 仍使用 GLFW 创建交互窗口。
+  # 无头采集使用 EGL；交互预览 scripts/view_simulation.py 使用 GLFW。
   offscreen_backend: egl
-  # 策略默认在 GPU 0 推理，EGL 固定使用 GPU 1，避免同卡图形上下文污染渲染帧。
-  render_gpu_device_id: 1
-  # link6 局部坐标：安装架仍与负 Y 侧螺钉对齐，镜头光心沿光轴前移 40 mm。
-  wrist_position_link6_m: [0.008607, -0.071891, 0.172212]
-  wrist_target_link6_m: [0.057557, -0.025778, 0.389520]
-  wrist_up_link6: [0.0, 0.0, -1.0]
+  render_gpu_device_id: 0
+  # 双相机内参及腕部外参由 v3 40° 折角支架 CAD 图纸与 25 mm 孔阵联合平差标定。
+  global_fovy_deg: 44.855
+  wrist_fovy_deg: 65.756
+  wrist_position_link6_m: [-0.066661, -0.016060, 0.209615]
+  wrist_target_link6_m: [0.051804, 0.030772, 0.363800]
+  wrist_up_link6: [-0.718776, -0.278731, 0.636922]
+  # 真机实测双相机相对 CPS 状态的端到端时序延迟：D435i(30Hz) ~47 ms，Gemini 305(60Hz) ~20 ms。
+  global_fps: 30.0
+  wrist_fps: 60.0
+  global_delay_ms_range: [30.0, 62.0]
+  wrist_delay_ms_range: [10.0, 30.0]
+  # 真实 RGB 相机光学退化（去饱和、独立曝光/白平衡、LED 泛光、3×3 轻度模糊与读出噪声）。
+  effects_enabled: true
+  color_saturation: 0.48
+  global_blur_sigma: 0.36
+  wrist_blur_sigma: 0.38
+  noise_std: 1.15
+  global_exposure: 0.99
+  wrist_exposure: 1.04
+  global_white_balance: [0.99, 1.00, 1.01]
+  wrist_white_balance: [1.00, 1.00, 1.02]
+  led_bloom_strength: 1.0
 
 scene:
-  table_center_m: [0.35, 0.0, 0.27]
-  table_half_size_m: [0.55, 0.45, 0.02]
+  # 800 × 1200 mm 不锈钢光学平台，顶面世界高度 0.270 m（底座板厚 20 mm，底座原点在 0.290 m）。
+  table_center_m: [0.26, -0.04, 0.25]
+  table_half_size_m: [0.40, 0.60, 0.02]
   robot_base_position_m: [0.0, 0.0, 0.29]
   robot_base_yaw_deg: -90.0
-  workpiece_position_m: [0.45, 0.0, 0.2925]
-  # 全局相机安装在 table_frame 上，以下外参均使用桌面局部坐标。
-  global_camera_position_table_m: [0.90, 0.0, 0.78]
-  global_camera_target_table_m: [0.10, 0.0, 0.0225]
-  global_camera_up_table: [0.0, 0.0, 1.0]
+  workpiece_position_m: [0.36, 0.0, 0.2725]
+  # 全局相机 (RealSense D435i) 相对 table_frame 坐标。
+  global_camera_position_table_m: [0.638631, -0.024276, 0.827865]
+  global_camera_target_table_m: [0.509153, -0.028979, 0.675506]
+  global_camera_up_table: [-0.762115, 0.009322, 0.647375]
 
 robot:
-  model_id: elfin5pro_photo_layout_v6
+  model_id: elfin5pro_stylus_v3
   model_asset: elfin5/elfin5pro_robot.xml
-  initial_joint_deg: [90.9411, -72.1133, 22.0613, 45.5546, 128.4704, -51.3849]
+  # 标称初始关节角 (90, 0, 90, 0, 90, 25)°，采集时在此中心 ±10° 扰动。
+  initial_joint_deg: [90.0, 0.0, 90.0, 0.0, 90.0, 25.0]
   joint_velocity_limit: 1.57
-  # 仿真 IK 姿态参考的角速度上限（rad/s，约 90°/s），不代表实际 TCP 速度保证。
   tcp_angular_speed_limit_rad_s: 1.57
   ik_damping: 0.01
   ik_max_step: 0.08
-  ik_tolerance: 0.0005
+  # 120 Hz 单步移动量小于 0.1 mm，收紧 IK 容差避免低速死区。
+  ik_tolerance: 0.00001
   ik_iterations: 80
 
 real_robot:
@@ -61,52 +79,48 @@ safety:
   tip_contact_force_limit_n: 3.0
 
 randomization:
-  xy_m: 0.2
-  z_m: 0.0
-  yaw_deg: 15.0
-  # staging 构型附近六个关节的最大独立偏移（度）。
-  joint_degs: [60, 20, 20, 30, 60, 60]
-  # 轴 1 使用绝对角度均匀采样，使初始 TCP 覆盖工作区左右两侧。
-  initial_joint1_range_deg: [30, 150]
-  # 对不可达或发生碰撞的随机工件位姿进行确定性重采样。
+  xy_m: 0.24
+  z_m: 0.0012
+  yaw_deg: 45.0
+  joint_degs: [10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+  initial_joint1_range_deg: [80.0, 100.0]
   max_sampling_attempts: 30
-  initial_tcp_m: 0.03
-  recovery_probability: 0.25
+  initial_tcp_m: 0.0
+  recovery_probability: 0.0
   recovery_position_m: 0.003
   recovery_rotation_deg: 2.0
-  # 每组 episode 采样一次焊枪姿态和执行方向；不可达或碰撞 staging 会被拒绝。
-  work_angle_range_deg: 3.0
-  travel_angle_range_deg: 3.0
-  tool_roll_range_deg: 5.0
-  # 模型不读取该比例，所有任务固定完整跟随。
-  orientation_follow_range: 0.0
+  work_angle_range_deg: 0.0
+  travel_angle_range_deg: 0.0
+  tool_roll_range_deg: 0.0
   arc_start_range_deg: 0.0
   arc_sweep_range_deg: 0.0
-  # 速度以 m/s 采样并保留三位小数。
   approach_speed_range_mps: 0.0
-  speed_range_mps: 0.01
+  speed_range_mps: 0.0
   retreat_speed_range_mps: 0.0
-  # 仅在常见钢材色域和中性车间条件内做视觉域随机化。
-  workpiece_color_jitter: 0.10
-  workpiece_finish_jitter: 0.06
-  lighting_intensity_range: [0.75, 1.25]
-  # 每个 episode 使用 1–2 盏顶灯，并在标称方向附近改变入射角。
-  lighting_count_range: [1, 2]
-  lighting_azimuth_range_deg: 30.0
-  lighting_elevation_range_deg: 10.0
-  background_color_jitter: 0.08
+  seam_length_range_m: 0.0
+  # 正反向 50/50 严格交替平衡。
   reverse_probability: 0.5
-  # 每 10 个 episode 编号共享方向、姿态、圆弧和速度参数。
-  task_group_size: 10
+  task_group_size: 1
+  # 轻微光照、背景、工件与相机光学扰动以提升策略鲁棒性。
+  workpiece_color_jitter: 0.03
+  workpiece_finish_jitter: 0.015
+  lighting_intensity_range: [0.90, 1.10]
+  lighting_count_range: [2, 2]
+  lighting_azimuth_range_deg: 10.0
+  lighting_elevation_range_deg: 5.0
+  background_color_jitter: 0.04
+  camera_exposure_jitter: 0.04
+  camera_white_balance_jitter: 0.02
+  camera_saturation_jitter: 0.04
+  camera_blur_jitter: 0.03
+  camera_noise_jitter: 0.15
 
 collection:
-  dataset_root: datasets/weldpath_raw_v2
-  episodes: 50
+  dataset_root: datasets/weldpath_pipe_top_v3
+  episodes: 100
   max_attempt_multiplier: 3
-  seed: 20260823
-  # 原始数据和 rollout 统一由 LeRobot / PyAV 写入可直接预览的 H.264 MP4。
+  seed: 20261225
   headless: true
-  # 每个 worker 独立持有 MuJoCo / EGL 环境；显存不足时改为 1 或 2。
   workers: 4
 
 quality:
@@ -118,7 +132,6 @@ quality:
   orientation_max_deg: 5.0
 
 evaluation:
-  # 统一闭环主指标；旧姿态/速度/jerk 指标需显式开启诊断才计算。
   coverage_tolerance_m: 0.005
   coverage_ratio_min: 0.90
   coverage_bins: 100
@@ -142,23 +155,22 @@ policy:
   family: smolvla
   checkpoint: null
   device: cuda
-  # 30 Hz 下覆盖未来 1 秒，每执行约 0.27 秒重新预测并共享同一 TCP 锚点。
-  action_horizon: 30
+  # 20 Hz 下 20 步覆盖未来 1 秒；action_source 对齐真机 next_measured_tcp。
+  action_horizon: 20
   action_steps: 8
   action_stride: 1
   action_representation: relative_action
-  action_source: safe_command
+  action_source: executed
   parameters: {}
 
 training:
   dataset_repo_id: null
-  dataset_root: datasets/weldpath_lerobot_relative_v1
+  dataset_root: datasets/lerobot/weldpath_all_v3
   output_dir: outputs/train
   batch_size: 16
   steps: 100000
   num_workers: 4
   video_backend: torchcodec
-  # 使用 configs/tasks 下的 task_id；空列表表示不限制。
   include_tasks: []
   exclude_tasks: []
   eval_split: 0.1
@@ -167,21 +179,17 @@ training:
   log_freq: 100
   save_freq: 10000
   seed: 20260724
-  # 默认离线记录到 output_dir/wandb；联网后可使用 wandb sync 上传。
   wandb: true
   wandb_mode: offline
   wandb_project: welding_path_vla
-  # checkpoint 已由 LeRobot 单独保存，避免 W&B 再复制一份大型模型。
   wandb_disable_artifact: true
   amp_dtype: bfloat16
-  # 保留原有 CPU 增强为默认；gpu 在训练设备上按样本批量执行四种颜色增强。
   image_aug: false
   image_aug_backend: dataloader
   image_aug_gpu_compile: false
   image_aug_gpu_chunk_size: 32
   resume: false
   peft: null
-  # 默认关闭；开启前先用 scripts/build_phase_index.py 生成 phase sidecar。
   phase_sampling:
     enabled: false
     index_path: null
@@ -201,42 +209,30 @@ lerobot_export:
   incremental: false
   start_episode: null
   end_episode: null
-  # 默认只保留 MP4；true 时改为逐帧图片格式。
   save_images: false
-  # 流式编码跳过临时 PNG，两个相机由独立编码线程并行处理。
   streaming_encoding: true
   parallel_video_encoding: true
   image_writer_processes: 0
   image_writer_threads: 8
-  # 每个相机最多缓存 30 帧，每路使用 4 个线程，限制峰值内存和 CPU 竞争。
   encoder_queue_maxsize: 30
   encoder_threads: 4
-  # 默认 AV1 优先保留视频质量；需要更快转换时可改为 h264 + veryfast。
   video_codec: libsvtav1
-  # video_codec: h264
   video_quality: 30
   video_preset: 12
 
 deployment:
-  # 默认按固定场景清单执行；随机生成时使用 --deployment.mode=random。
-  mode: scene
-  # 输出目录为 output_root/{checkpoint_experiment}/YYYY-MM-DD-HH-MM/{task_id}。
+  mode: random
   output_root: outputs/deploy
-  # 所有模型共用同一份预检合格的 6×25 场景清单。
-  scene_bank_path: configs/evaluation_scenes_v2.json
-  # 空列表执行全部任务；scene 和 random 模式都可传入 task_id 过滤任务，不会改变 mode。
+  scene_bank_path: configs/evaluation_scenes_v3.json
   include_tasks: []
   episodes: 5
-  max_steps: 1000
+  max_steps: 1800
   seed: 20260724
-  # rollout 更快切换任务实参，并按组交替覆盖 forward / reverse。
   task_group_size: 2
   balance_directions: true
   record_video: true
-  # null 保留 checkpoint 的推理参数；部署时可用 CLI 单独覆盖，不影响训练配置。
   action_steps: null
   inference_steps: null
-  # 诊断时先限制为一个固定场景；正式评估保持 scene_limit: null。
   profile: false
   scene_limit: null
   max_target_increment_m: 0.025

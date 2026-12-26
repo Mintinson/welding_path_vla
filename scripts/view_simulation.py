@@ -25,22 +25,19 @@ def main(config: AppConfig) -> None:
 
     simulation = WeldingEnv(config, seed=0, camera_observations=False)
     simulation.randomize_workpiece(np.random.default_rng(0))
-    table = SteelTable(simulation.mj_model) if config.scene.pipe_top_calibrated else None
+    table = SteelTable(simulation.mj_model)
     scene = mujoco.MjvScene(simulation.mj_model, maxgeom=1)
     with mujoco.viewer.launch_passive(simulation.mj_model, simulation.mj_data) as viewer:
         viewer.opt.geomgroup[0] = 0
         viewer.opt.sitegroup[5] = 0
         while viewer.is_running():
-            if table is not None:
-                # 兼容自由观察和固定相机。只在光心或场景变化时上传纹理。
-                with viewer.lock():
-                    mujoco.mjv_updateCamera(
-                        simulation.mj_model, simulation.mj_data, viewer.cam, scene
-                    )
-                    eye = (scene.camera[0].pos + scene.camera[1].pos) / 2
-                    changed = table.update(simulation.mj_data, eye)
-                if changed:
-                    viewer.update_texture(table.texture_id)
+            # 兼容自由观察和固定相机，仅在光心或场景变化时上传桌面纹理。
+            with viewer.lock():
+                mujoco.mjv_updateCamera(simulation.mj_model, simulation.mj_data, viewer.cam, scene)
+                eye = (scene.camera[0].pos + scene.camera[1].pos) / 2
+                changed = table.update(simulation.mj_data, eye)
+            if changed:
+                viewer.update_texture(table.texture_id)
             viewer.sync()
             time.sleep(0.02)
     simulation.close()

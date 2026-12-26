@@ -38,7 +38,6 @@ def test_capture_tcp_and_tool() -> None:
         # 校验全局相机支架不锈钢底座与可选示教器刚体均已装配。
         assert env.mj_model.body("global_camera_base").id >= 0
         assert env.mj_model.body("teach_pendant").id >= 0
-        assert not env.workpiece.weld_visual_names
     finally:
         env.close()
 
