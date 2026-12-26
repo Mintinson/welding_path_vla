@@ -80,8 +80,9 @@ def test_sla_trained_rtc_masks_loss_and_fixes_prefix(monkeypatch):
     np.testing.assert_array_equal(predicted[0, :, 0], [10, -1, -1])
 
 
-def test_sla_guided_it_rtc_pulls_prefix_via_vjp(monkeypatch):
-    """验证 SLA 的 JAX IT-RTC 通过 VJP 引导将前缀拉向目标动作。"""
+@pytest.mark.parametrize("use_guidance_vjp", [False, True])
+def test_sla_guided_it_rtc_pulls_prefix_via_vjp(monkeypatch, use_guidance_vjp):
+    """验证 SLA 的直接前缀引导与完整 VJP 两种 IT-RTC 路径均将前缀拉向目标动作。"""
     monkeypatch.setattr(model, "preprocess_observation", lambda rng, obs, **kwargs: obs)
     tokens = jnp.zeros((1, 3, 4))
     mask = jnp.ones((1, 3), dtype=bool)
@@ -111,6 +112,7 @@ def test_sla_guided_it_rtc_pulls_prefix_via_vjp(monkeypatch):
         guided_prefix=target,
         guided_weights=weights,
         max_guidance_weight=5.0,
+        use_guidance_vjp=use_guidance_vjp,
     )
     assert float(jnp.mean(jnp.abs(guided[0, :2, :2] - target[0, :2, :2]))) < float(
         jnp.mean(jnp.abs(plain[0, :2, :2] - target[0, :2, :2]))

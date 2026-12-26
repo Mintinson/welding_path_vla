@@ -274,6 +274,7 @@ class Pi0(_model.BaseModel):
         guided_prefix: at.Float[at.Array, "b ah ad"] | None = None,
         guided_weights: at.Float[at.Array, "b ah ad"] | None = None,
         max_guidance_weight: float | at.Float[at.Array, ""] = 10.0,
+        use_guidance_vjp: bool = False,
     ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
@@ -324,14 +325,21 @@ class Pi0(_model.BaseModel):
                 return self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
             if action_prefix is None and guided_prefix is not None and guided_weights is not None:
-                # IT-RTC 伪逆引导：仅沿缓存后的动作专家后缀计算 VJP，避免反传至 VLM 前缀。
-                def clean_prediction(current_x):
-                    velocity = predict_velocity(current_x)
-                    return current_x - time * velocity, velocity
+                if use_guidance_vjp:
+                    # 论文原版 IT-RTC 伪逆引导：沿动作专家后缀计算完整 VJP，适合多峰任务跨分支对齐。
+                    def clean_prediction(current_x):
+                        velocity = predict_velocity(current_x)
+                        return current_x - time * velocity, velocity
 
-                clean_estimate, vjp_fn, v_t = jax.vjp(clean_prediction, x_t, has_aux=True)
-                error = (guided_prefix - clean_estimate) * guided_weights
-                correction = vjp_fn(error)[0]
+                    clean_estimate, vjp_fn, v_t = jax.vjp(clean_prediction, x_t, has_aux=True)
+                    error = (guided_prefix - clean_estimate) * guided_weights
+                    correction = vjp_fn(error)[0]
+                else:
+                    # 与 LeRobot RTCProcessor（SmolVLA/Pi05）一致的直接前缀引导，避免单峰任务
+                    # 下 I - t*(dv/dx_t) ≈ 0 的雅可比抵消，并省去反向传播延迟。
+                    v_t = predict_velocity(x_t)
+                    clean_estimate = x_t - time * v_t
+                    correction = (guided_prefix - clean_estimate) * guided_weights
                 tau = 1.0 - time
                 one_minus_tau = 1.0 - tau
                 inv_r2 = (one_minus_tau**2 + tau**2) / jnp.maximum(one_minus_tau**2, 1e-8)

@@ -278,13 +278,13 @@ class SLARuntime:
         if use_guided:
             if self.guided_sample_actions is None:
                 self.guided_sample_actions = module_jit(
-                    self.model.sample_actions, static_argnames=("num_steps",)
+                    self.model.sample_actions, static_argnames=("num_steps", "use_guidance_vjp")
                 )
             sampler = self.guided_sample_actions
         else:
             if self.sample_actions is None:
                 self.sample_actions = module_jit(
-                    self.model.sample_actions, static_argnames=("num_steps",)
+                    self.model.sample_actions, static_argnames=("num_steps", "use_guidance_vjp")
                 )
             sampler = self.sample_actions
 
