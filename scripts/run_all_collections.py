@@ -25,22 +25,15 @@ class CollectionTask:
 
 
 TASKS = (
-    # CollectionTask("l_joint", "configs/default.yaml", "l_joint_raw_v2", 1200),
-    # CollectionTask("curve_plate", "configs/curve_plate.yaml", "curve_plate_raw_v2", 1000),
-    # CollectionTask(
-    #     "trihedral_vertical",
-    #     "configs/trihedral_vertical.yaml",
-    #     "trihedral_vertical_raw_v2",
-    #     1000,
-    # ),
-    # CollectionTask(
-    #     "trihedral_horizontal",
-    #     "configs/trihedral_horizontal.yaml",
-    #     "trihedral_horizontal_raw_v2",
-    #     800
-    # ),
-    # CollectionTask("pipe_bottom", "configs/pipe_bottom.yaml", "pipe_bottom_raw_v2", 910),
-    CollectionTask("pipe_top", "configs/pipe_top.yaml", "pipe_top_raw_v2", 890),
+    CollectionTask("pipe_top", "configs/pipe_top.yaml", "weldpath_pipe_top_v3", 100),
+    CollectionTask("path_plate", "configs/path_plate.yaml", "weldpath_path_plate_v3", 100),
+    CollectionTask(
+        "trihedral_vertical",
+        "configs/trihedral_vertical_v3.yaml",
+        "weldpath_vertical_v3",
+        100,
+    ),
+    CollectionTask("square_tube_corner", "configs/square_v3.yaml", "weldpath_square_v3", 30),
 )
 
 

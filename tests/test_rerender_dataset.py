@@ -32,10 +32,11 @@ def write_video(path: Path, frame_count: int, size: tuple[int, int]) -> None:
 
 
 def write_reconstructable_dataset(root: Path) -> Path:
-    """创建包含完整仿真重建信息的最小 raw 数据集。"""
-    config = AppConfig.load("configs/trihedral_horizontal.yaml")
+    """创建包含完整 v3 仿真重建信息的最小 raw 数据集。"""
+    config = AppConfig.load("configs/path_plate.yaml")
     config.camera.width = 64
     config.camera.height = 48
+    config.camera.effects_enabled = False
     episode = root / "episodes/episode_000000"
     episode.mkdir(parents=True)
     workpiece_position = np.asarray(config.scene.workpiece_position_m)
@@ -48,7 +49,14 @@ def write_reconstructable_dataset(root: Path) -> Path:
             seam.sample(0.95).position,
         ]
     )
-    joint_positions = np.tile(np.radians(config.robot.initial_joint_deg), (3, 1))
+    base_joints = np.radians(config.robot.initial_joint_deg)
+    joint_positions = np.vstack(
+        [
+            base_joints,
+            base_joints + np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            base_joints + np.array([0.15, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        ]
+    )
     quaternions = np.tile([1.0, 0.0, 0.0, 0.0], (3, 1))
     np.savez_compressed(
         episode / "trajectory.npz",
@@ -60,6 +68,7 @@ def write_reconstructable_dataset(root: Path) -> Path:
         command_delta_pose_seam=np.zeros((2, 6)),
         safe_command_position=tcp_positions[1:],
         safe_command_quaternion_wxyz=quaternions[1:],
+        phase=np.array(["approach", "track"]),
     )
     metadata = {
         "seed": 7,
@@ -67,6 +76,13 @@ def write_reconstructable_dataset(root: Path) -> Path:
         "quality": {"status": "valid_success"},
         "workpiece_position": workpiece_position.tolist(),
         "workpiece_quaternion_wxyz": workpiece_quaternion.tolist(),
+        "task_parameters": {
+            "direction": config.task.direction,
+            "speed_mps": config.task.speed_mps,
+            "work_angle_deg": config.task.work_angle_deg,
+            "travel_angle_deg": config.task.travel_angle_deg,
+            "tool_roll_deg": config.task.tool_roll_deg,
+        },
         "resolved_config": config.as_dict(),
     }
     (episode / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")

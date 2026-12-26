@@ -52,14 +52,10 @@ def main(config: RerenderArguments) -> None:
         simulation.reset()
         simulation.apply_scene_state(scene)
         with np.load(episode / "rollout.npz") as trace:
-            for index, joints in enumerate(trace["observation_joint_position"]):
+            for joints in trace["observation_joint_position"]:
                 simulation.set_joint_position(joints)
-                # rollout 在执行动作后更新焊缝颜色，下一观测帧才包含这次更新。
-                if index:
-                    simulation.update_weld_visuals()
                 recorder.append(simulation.images_from_observation(simulation.observe()))
             simulation.set_joint_position(trace["joint_position"][-1])
-            simulation.update_weld_visuals()
             images = simulation.images_from_observation(simulation.observe())
             for _ in range(
                 terminal_video_frame_count(summary["termination_reason"], settings.timing.policy_hz)

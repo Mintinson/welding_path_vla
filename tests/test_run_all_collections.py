@@ -14,14 +14,12 @@ spec.loader.exec_module(run_all_collections)
 
 
 def test_batch_collection_uses_composed_task_configs() -> None:
-    """批处理必须使用包含 base.yaml 的公开配置入口。"""
+    """批处理必须使用包含 base.yaml 的全部 v3 公开配置入口。"""
     assert [task.config for task in run_all_collections.TASKS] == [
-        "configs/default.yaml",
-        "configs/curve_plate.yaml",
-        "configs/trihedral_vertical.yaml",
-        "configs/trihedral_horizontal.yaml",
-        "configs/pipe_bottom.yaml",
         "configs/pipe_top.yaml",
+        "configs/path_plate.yaml",
+        "configs/trihedral_vertical_v3.yaml",
+        "configs/square_v3.yaml",
     ]
 
 

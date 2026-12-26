@@ -20,20 +20,14 @@ from welding_path_vla.simulation.collector import collect_episode
 
 
 def test_config(tmp_path: Path) -> AppConfig:
-    """构造快速且确定的 episode 采集配置。
-
-    Args:
-        tmp_path: pytest 提供的临时数据集目录。
-
-    Returns:
-        用于 episode 集成测试的配置。
-    """
-    config = AppConfig.load("configs/default.yaml")
+    """构造快速且确定的 v3 episode 采集配置。"""
+    config = AppConfig.load("configs/path_plate.yaml")
     config.collection.dataset_root = str(tmp_path)
     config.camera.width = 64
     config.camera.height = 48
     config.task.speed_mps = 0.04
     config.randomization.xy_m = 0
+    config.randomization.x_range_m = None
     config.randomization.z_m = 0
     config.randomization.yaw_deg = 0
     config.randomization.recovery_probability = 0
@@ -45,7 +39,7 @@ def test_default_video_recorder_does_not_probe_unavailable_hardware_codec(
     capfd,
 ) -> None:
     """LeRobot 录制器不应探测不可用的 V4L2 硬件编码器。"""
-    config = AppConfig.load("configs/default.yaml")
+    config = AppConfig.load("configs/path_plate.yaml")
     recorder = EpisodeRecorder(tmp_path, 0, config)
     recorder.abort()
     errors = capfd.readouterr().err
@@ -55,7 +49,7 @@ def test_default_video_recorder_does_not_probe_unavailable_hardware_codec(
 
 def test_raw_video_is_browser_compatible_h264(tmp_path: Path, capfd) -> None:
     """原始视频应采用 VS Code 内置 Chromium 可播放的 H.264 格式。"""
-    config = AppConfig.load("configs/default.yaml")
+    config = AppConfig.load("configs/path_plate.yaml")
     recorder = EpisodeRecorder(tmp_path, 0, config)
     image = np.zeros((config.camera.height, config.camera.width, 3), dtype=np.uint8)
     recorder.video.append({"global": image, "wrist": image})
@@ -68,7 +62,7 @@ def test_raw_video_is_browser_compatible_h264(tmp_path: Path, capfd) -> None:
         stream = container.streams.video[0]
         assert stream.codec_context.name == "h264"
         assert stream.codec_context.pix_fmt == "yuv420p"
-        assert float(stream.average_rate) >= 30
+        assert float(stream.average_rate) == config.timing.policy_hz
     recorder.abort()
 
 
@@ -134,15 +128,7 @@ def test_state_count_failure_does_not_publish_video_stats(tmp_path: Path) -> Non
 
 
 def test_episode_has_n_plus_one_states(tmp_path: Path) -> None:
-    config = AppConfig.load("configs/default.yaml")
-    config.collection.dataset_root = str(tmp_path)
-    config.camera.width = 64
-    config.camera.height = 48
-    config.task.speed_mps = 0.04
-    config.randomization.xy_m = 0
-    config.randomization.z_m = 0
-    config.randomization.yaw_deg = 0
-    config.randomization.recovery_probability = 0
+    config = test_config(tmp_path)
     episode_path = collect_episode(config, 0, 7)
     episode = EpisodeReader(episode_path)
     assert episode.state_count == episode.action_count + 1
@@ -172,8 +158,8 @@ def test_episode_has_n_plus_one_states(tmp_path: Path) -> None:
     assert episode.metadata["instruction"] == config.task.instruction
     task_parameters = episode.metadata["task_parameters"]
     assert task_parameters["group_index"] == 0
-    assert task_parameters["group_size"] == 10
-    assert task_parameters["speed_mps"] == round(task_parameters["speed_mps"], 3)
+    assert task_parameters["group_size"] == config.randomization.task_group_size
+    assert task_parameters["speed_mps"] == round(task_parameters["speed_mps"], 5)
     absolute = build_absolute_actions(episode)
     assert absolute.shape == (episode.action_count, 9)
     relative = build_relative_actions(episode, 0, horizon=4)

@@ -114,11 +114,10 @@ def render_episode_videos(path: str | Path, show_progress: bool = True) -> int:
             "workpiece_quaternion_wxyz"
         ]
         simulation.robosuite_sim.forward()
-        simulation.reset_weld_visuals()
         camera_names = (config.camera.global_name, config.camera.wrist_name)
         recorder = VideoRecorder.start(temporary, camera_names, config.timing.policy_hz)
         states = zip(joint_positions, tcp_positions, strict=True)
-        for joints, tcp in tqdm(
+        for joints, _ in tqdm(
             states,
             total=len(joint_positions),
             desc=f"  {episode_path.name}",
@@ -127,7 +126,6 @@ def render_episode_videos(path: str | Path, show_progress: bool = True) -> int:
             disable=not show_progress,
         ):
             simulation.set_joint_position(joints)
-            simulation.update_weld_visuals(tcp)
             observation = simulation.observe()
             recorder.append(simulation.images_from_observation(observation))
         rendered = recorder.finish()
