@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import asdict
 from typing import Any
 
@@ -22,6 +22,7 @@ from welding_path_vla.core.geometry import (
     rotation_error,
     yaw_degrees_to_matrix,
 )
+from welding_path_vla.simulation.camera_effects import CameraDelayModel, CameraEffects
 from welding_path_vla.simulation.models import (
     SEAM_PENDING_RGBA,
     SEAM_WELDED_RGBA,
@@ -35,6 +36,7 @@ from welding_path_vla.simulation.models.pipe_top import (
     calibrate_robot,
     calibrate_station,
     init_metal_textures,
+    update_wrist_cable,
 )
 from welding_path_vla.simulation.models.steel_table import SteelTable
 from welding_path_vla.simulation.pipe_top_replay import sample_start_joints
@@ -83,6 +85,14 @@ class WeldingEnv(MujocoEnv):
         self.config = config
         self.camera_observations = camera_observations
         self.steel_table: SteelTable | None = None
+        self.camera_delay = CameraDelayModel(config)
+        self.camera_effects = CameraEffects(config)
+        self.qpos_history: deque[np.ndarray] = deque(
+            maxlen=max(1, self.camera_delay.max_delay_steps + 1)
+        )
+        self.last_camera_delays_ms: dict[str, float] = {}
+        self.camera_delay_params: dict[str, Any] = {}
+        self.camera_effect_params: dict[str, Any] = {}
         self.last_collision_pairs: tuple[tuple[str, str], ...] = ()
         self.last_joint_command = np.radians(config.robot.initial_joint_deg)
         self.last_ik_residual = float("nan")
@@ -193,6 +203,9 @@ class WeldingEnv(MujocoEnv):
             self.nominal_workpiece_rgb = self.mj_model.geom_rgba[
                 self.workpiece_visual_geom_ids, :3
             ].copy()
+        if self.config.scene.pipe_top_calibrated:
+            self.pendant_id = self.name_id(mujoco.mjtObj.mjOBJ_BODY, "teach_pendant")
+            self.nominal_pendant_pos = self.mj_model.body_pos[self.pendant_id].copy()
         self.table_visual_id = self.name_id(mujoco.mjtObj.mjOBJ_GEOM, "table")
         self.floor_visual_id = self.name_id(mujoco.mjtObj.mjOBJ_GEOM, "floor")
         self.nominal_table_rgba = self.mj_model.geom_rgba[self.table_visual_id].copy()
@@ -249,10 +262,80 @@ class WeldingEnv(MujocoEnv):
             context.vopt.geomgroup[0] = 0
             context.vopt.sitegroup[5] = 0
         self.set_joint_position(np.radians(self.config.robot.initial_joint_deg))
+        self.camera_delay_params = self.camera_delay.reset(self.rng)
+        self.camera_effects.set_nominal()
+        self.camera_effect_params = {}
+        self.last_camera_delays_ms = {}
         self.reset_weld_visuals()
         self.last_collision_pairs = ()
         self.target_pose = None
         self.seam_progress_hint = 0.0
+
+    def reset_qpos_history(self) -> None:
+        """用当前静止关节角重置 600 Hz 环形关节历史缓冲。"""
+        self.qpos_history.clear()
+        self.qpos_history.append(self.mj_data.qpos[self.qpos_ids].copy())
+
+    def _update_observables(self, force: bool = False) -> None:
+        """在 600 Hz 物理步内仅记录关节历史，避免 robosuite 在周期首步提前渲染过期图像。"""
+        if not force:
+            self.qpos_history.append(self.mj_data.qpos[self.qpos_ids].copy())
+            return
+        super()._update_observables(force=True)
+
+    def _get_observations(self, force_update: bool = False) -> OrderedDict[str, np.ndarray]:
+        """在策略周期末尾先刷新正运动学与相机位姿，再统一读取最新状态与延迟相机图像。"""
+        del force_update
+        mujoco.mj_kinematics(self.mj_model, self.mj_data)
+        mujoco.mj_camlight(self.mj_model, self.mj_data)
+        return super()._get_observations(force_update=True)
+
+    def render_camera_image(self, camera_name: str) -> np.ndarray:
+        """按该通道的 600 Hz 延迟回溯历史位姿渲染 RGB，并叠加光学成像效果。
+
+        整个过程在 ``finally`` 中完整恢复主仿真 ``qpos`` 与正运动学，不改变任何
+        物理状态、接触力或监督动作标签。
+
+        Args:
+            camera_name: 相机名称（global 或 wrist）。
+
+        Returns:
+            左上角原点、``(H, W, 3)`` uint8 RGB 图像。
+        """
+        delay_steps, delay_ms = self.camera_delay.sample_delay(
+            camera_name,
+            float(self.mj_data.time),
+        )
+        self.last_camera_delays_ms[camera_name] = delay_ms
+        saved_qpos: np.ndarray | None = None
+        if delay_steps > 0 and len(self.qpos_history) > 1:
+            hist_idx = max(0, len(self.qpos_history) - 1 - delay_steps)
+            saved_qpos = self.mj_data.qpos.copy()
+            self.mj_data.qpos[self.qpos_ids] = self.qpos_history[hist_idx]
+            mujoco.mj_kinematics(self.mj_model, self.mj_data)
+            mujoco.mj_camlight(self.mj_model, self.mj_data)
+        try:
+            if self.config.scene.pipe_top_calibrated:
+                update_wrist_cable(self.mj_model, self.mj_data)
+            if self.steel_table is not None and self.steel_table.update(
+                self.mj_data, self.mj_data.camera(camera_name).xpos
+            ):
+                context = self.robosuite_sim._render_context_offscreen
+                context.upload_texture(self.steel_table.texture_id)
+            image = self.robosuite_sim.render(
+                camera_name=camera_name,
+                width=self.config.camera.width,
+                height=self.config.camera.height,
+            )
+            rgb = image[::-1].copy()
+        finally:
+            if saved_qpos is not None:
+                self.mj_data.qpos[:] = saved_qpos
+                mujoco.mj_kinematics(self.mj_model, self.mj_data)
+                mujoco.mj_camlight(self.mj_model, self.mj_data)
+                if self.config.scene.pipe_top_calibrated:
+                    update_wrist_cable(self.mj_model, self.mj_data)
+        return self.camera_effects.apply(rgb, camera_name)
 
     def _setup_observables(self) -> OrderedDict[str, Observable]:
         """建立双相机、关节和 TCP 的统一 observation dictionary。"""
@@ -306,18 +389,9 @@ class WeldingEnv(MujocoEnv):
                 obs_cache: dict[str, Any],
                 camera_name: str = camera_name,
             ) -> np.ndarray:
-                """渲染 RGB 图像，并转换为常用的左上角原点约定。"""
-                if self.steel_table is not None and self.steel_table.update(
-                    self.mj_data, self.mj_data.camera(camera_name).xpos
-                ):
-                    context = self.robosuite_sim._render_context_offscreen
-                    context.upload_texture(self.steel_table.texture_id)
-                image = self.robosuite_sim.render(
-                    camera_name=camera_name,
-                    width=self.config.camera.width,
-                    height=self.config.camera.height,
-                )
-                return image[::-1].copy()
+                """按独立相机时序延迟渲染 RGB 图像并应用光学成像模型。"""
+                del obs_cache
+                return self.render_camera_image(camera_name)
 
             camera_image.__name__ = image_name
             observables[image_name] = Observable(
@@ -563,20 +637,48 @@ class WeldingEnv(MujocoEnv):
             yaw_center = np.arctan2(camera_offset[1], camera_offset[0]) - np.pi / 4
             view_margin = np.radians(randomization.trihedral_camera_margin_deg)
             yaw_radius = min(yaw_radius, np.pi / 4 - view_margin)
+        if self.config.workpiece.kind == "t_gusset_corner":
+            # 随机选取左侧 (+Y) 或右侧 (-Y) 内角腔，使其 45° 开口角平分线朝向全局相机。
+            camera_id = self.name_id(mujoco.mjtObj.mjOBJ_CAMERA, self.config.camera.global_name)
+            camera_offset = self.mj_data.cam_xpos[camera_id, :2] - position[:2]
+            side = float(rng.choice([-1.0, 1.0]))
+            cam_angle = float(np.arctan2(camera_offset[1], camera_offset[0]))
+            yaw_center = cam_angle - side * (np.pi / 4.0)
+            yaw_radius = min(yaw_radius, np.radians(42.0))
+        if self.config.workpiece.kind == "square_tube_channel":
+            # 等概率选取四个基准朝向（覆盖槽钢开口朝前左/前右/后左/后右），前拐角面向全局相机 ±26°。
+            camera_id = self.name_id(mujoco.mjtObj.mjOBJ_CAMERA, self.config.camera.global_name)
+            camera_offset = self.mj_data.cam_xpos[camera_id, :2] - position[:2]
+            cam_angle = float(np.arctan2(camera_offset[1], camera_offset[0]))
+            quarter = int(rng.integers(4))
+            yaw_center = cam_angle - np.pi / 4.0 + quarter * (np.pi / 2.0)
+            yaw_radius = min(yaw_radius, np.radians(26.0))
         yaw = yaw_center + rng.uniform(-yaw_radius, yaw_radius)
-        self.mj_model.body_pos[self.workpiece_id] = position
-        self.mj_model.body_quat[self.workpiece_id] = [
-            np.cos(yaw / 2),
-            0,
-            0,
-            np.sin(yaw / 2),
-        ]
         if self.config.scene.pipe_top_calibrated:
-            # 调试 site 与几何焊缝共用世界系起点；方板旋转时补偿其局部角度。
-            rotation = Rotation.from_euler("z", yaw).as_matrix()
+            # 平板、竖焊与槽钢方管贴合台面仅施加 ±0.4° 轻微不平，圆管工装施加 ±1.0° 微倾。
+            tilt_deg = (
+                0.4
+                if self.config.workpiece.kind
+                in {"flat_butt_plate", "t_gusset_corner", "square_tube_channel"}
+                else 1.0
+            )
+            tilt = np.radians(rng.uniform(-tilt_deg, tilt_deg, size=2))
+            rot = Rotation.from_euler("xyz", [tilt[0], tilt[1], yaw])
+            position[2] += self.workpiece.horizontal_radius * float(np.hypot(tilt[0], tilt[1]))
+            self.mj_model.body_pos[self.workpiece_id] = position
+            self.mj_model.body_quat[self.workpiece_id] = rot.as_quat(scalar_first=True)
+            rotation = rot.as_matrix()
             seam = self.workpiece.seam(position, rotation)
             for name, frame in (("seam_start", seam.start), ("seam_end", seam.end)):
                 self.mj_model.site(name).pos[:] = rotation.T @ (frame.position - position)
+        else:
+            self.mj_model.body_pos[self.workpiece_id] = position
+            self.mj_model.body_quat[self.workpiece_id] = [
+                np.cos(yaw / 2),
+                0,
+                0,
+                np.sin(yaw / 2),
+            ]
         self.randomize_appearance(rng)
         self.robosuite_sim.forward()
 
@@ -616,7 +718,7 @@ class WeldingEnv(MujocoEnv):
         shininess = float(rng.uniform(0.20, 0.60))
         reflectance = float(rng.uniform(0.02, 0.16))
         if self.config.scene.pipe_top_calibrated:
-            specular = float(rng.uniform(0.06, 0.12))
+            specular = float(rng.uniform(0.16, 0.26))
             reflectance = 0.0
         self.mj_model.mat_specular[material] = specular
         self.mj_model.mat_shininess[material] = shininess
@@ -690,8 +792,33 @@ class WeldingEnv(MujocoEnv):
         self.mj_model.vis.headlight.diffuse[:] = np.clip(
             self.nominal_headlight_diffuse * light_scale * tint, 0.2, 1.0
         )
+        has_pendant = True
+        if self.config.scene.pipe_top_calibrated:
+            # 与真机 v3 一致：示教器有时放置在桌左后侧并微调位姿，有时移出桌面。
+            has_pendant = bool(rng.random() < 0.65)
+            pendant_pos = self.nominal_pendant_pos.copy()
+            if has_pendant:
+                pendant_pos[:2] += rng.uniform(-0.025, 0.025, size=2)
+                pendant_yaw = float(rng.uniform(-0.18, 0.18))
+                self.mj_model.body_quat[self.pendant_id] = [
+                    np.cos(pendant_yaw / 2),
+                    0.0,
+                    0.0,
+                    np.sin(pendant_yaw / 2),
+                ]
+            else:
+                pendant_pos[2] = -5.0
+            self.mj_model.body_pos[self.pendant_id] = pendant_pos
+            if self.steel_table is not None:
+                self.steel_table.set_lighting_variation(
+                    light_scale * (1.0 + table_shift),
+                    tint,
+                    has_pendant=has_pendant,
+                )
+        self.camera_delay_params = self.camera_delay.reset(rng)
+        self.camera_effect_params = self.camera_effects.randomize(rng)
         self.scene_randomization_parameters = {
-            "workpiece_rgb": metal[1].tolist()
+            "workpiece_rgb": metal[-1].tolist()
             if self.config.scene.pipe_top_calibrated
             else metal.tolist(),
             "workpiece_finish_offsets": finish.tolist(),
@@ -706,6 +833,8 @@ class WeldingEnv(MujocoEnv):
             "light_azimuth_offsets_deg": azimuth_offsets.tolist(),
             "light_elevation_offsets_deg": elevation_offsets.tolist(),
             "light_color_temperature": color_temperature,
+            "camera_delay": self.camera_delay_params,
+            "camera_effects": self.camera_effect_params,
         }
 
     def procedural_texture(self, seed: int) -> tuple[np.ndarray, dict[str, Any]]:
@@ -845,12 +974,18 @@ class WeldingEnv(MujocoEnv):
         )
 
     def set_joint_position(self, joint_position: np.ndarray) -> None:
-        """直接设置六轴位置，并同步位置执行器目标。"""
+        """直接设置六轴位置，并同步位置执行器目标、三维线缆与关节历史缓冲。"""
         self.mj_data.qpos[self.qpos_ids] = joint_position
         self.mj_data.qvel[:] = 0
         self.mj_data.ctrl[self.motor_ids] = joint_position
         self.last_joint_command = joint_position.copy()
         self.robosuite_sim.forward()
+        if self.config.scene.pipe_top_calibrated:
+            update_wrist_cable(self.mj_model, self.mj_data)
+        if self.cur_time == 0:
+            self.reset_qpos_history()
+        else:
+            self.qpos_history.append(self.mj_data.qpos[self.qpos_ids].copy())
 
     def pose_for_joint_position(self, joint_position: np.ndarray) -> Pose:
         """使用独立 IK 数据计算关节命令对应的 TCP 位姿。"""
@@ -879,19 +1014,27 @@ class WeldingEnv(MujocoEnv):
         Returns:
             实际关节偏移（度）和成功采样次数。
         """
-        center = self.mj_data.qpos[self.qpos_ids].copy()
+        profiles = (
+            self.config.scene.pipe_top_calibrated
+            and self.config.randomization.sample_pipe_top_profiles
+        )
+        center = (
+            np.radians(self.config.robot.initial_joint_deg)
+            if self.config.scene.pipe_top_calibrated and not profiles
+            else self.mj_data.qpos[self.qpos_ids].copy()
+        )
         radius = np.radians(max_offset_deg)
         margin = self.config.safety.joint_position_margin_rad
         lower = np.maximum(center - radius, self.joint_ranges[:, 0] + margin)
         upper = np.minimum(center + radius, self.joint_ranges[:, 1] - margin)
         joint1_range = np.radians(self.config.randomization.initial_joint1_range_deg)
-        lower[0] = max(joint1_range[0], self.joint_ranges[0, 0] + margin)
-        upper[0] = min(joint1_range[1], self.joint_ranges[0, 1] - margin)
+        if self.config.scene.pipe_top_calibrated and not profiles:
+            lower[0] = max(lower[0], joint1_range[0])
+            upper[0] = min(upper[0], joint1_range[1])
+        else:
+            lower[0] = max(joint1_range[0], self.joint_ranges[0, 0] + margin)
+            upper[0] = min(joint1_range[1], self.joint_ranges[0, 1] - margin)
         table_top = self.config.scene.table_center_m[2] + self.config.scene.table_half_size_m[2]
-        profiles = (
-            self.config.scene.pipe_top_calibrated
-            and self.config.randomization.sample_pipe_top_profiles
-        )
         rpy = self.config.task.fixed_tcp_rpy_deg
         pre = None
         if profiles:
