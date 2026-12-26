@@ -328,10 +328,12 @@ def rollout_episode(
             projection = seam.project(next_state.tcp.position, previous_progress)
             alpha = projection.progress
             seam_distance = projection.distance_m
-            previous_progress = alpha
 
             # 跟踪判定：距离在 tracking_band_m 内视为有效跟踪。
             track = seam_distance <= config.evaluation.tracking_band_m
+            # 闭合圆环在进入跟踪带前不更新进度提示，防止高空接近阶段极角提前绕圈误判完成。
+            if track or not seam.is_closed:
+                previous_progress = alpha
             # 速度/加速度超限检测（用于详细评估的安全信号）。
             velocity_limit = bool(
                 np.any(np.abs(next_state.joint_velocity) > config.safety.joint_velocity_limit_rad_s)

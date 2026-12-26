@@ -316,7 +316,8 @@ class WeldingChunkRLEnv:
             )
         )
         self.total_reward += reward_value
-        self.previous_progress = alpha
+        if track or not self.seam.is_closed:
+            self.previous_progress = alpha
         self.previous_seam_distance = seam_distance
 
         self.arrays["timestamp"].append(self.step_count / config.timing.policy_hz)
