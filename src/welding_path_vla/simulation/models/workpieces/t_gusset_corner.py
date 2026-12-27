@@ -34,8 +34,6 @@ class TGussetCornerSpec(WorkpieceSpec):
     rotation_rate_deg_s = 7.2
     needs_room_backdrop = True
     ramp_pair_s = (0.38, 0.34)
-    before_dwell_s = (1.12, 0.25, 0.65, 1.8)
-    after_dwell_s = (0.75, 0.40, 0.25, 1.8)
 
     def build_body(self, asset: ET.Element, body: ET.Element, config: AppConfig) -> None:
         wp = config.workpiece

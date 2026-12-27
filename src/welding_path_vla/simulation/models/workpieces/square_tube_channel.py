@@ -36,8 +36,6 @@ class SquareTubeChannelSpec(WorkpieceSpec):
     allowed_seams = ("square_front_corner",)
     table_shadow_geom = "u_channel_top_visual"
     needs_room_backdrop = True
-    before_dwell_s = (1.45, 0.25, 0.85, 2.2)
-    after_dwell_s = (1.50, 0.25, 0.85, 2.4)
 
     def build_body(self, asset: ET.Element, body: ET.Element, config: AppConfig) -> None:
         del asset

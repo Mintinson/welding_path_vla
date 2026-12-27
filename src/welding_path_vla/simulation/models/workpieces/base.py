@@ -77,8 +77,9 @@ class WorkpieceSpec(ABC):
     # 默认进退加减速斜坡时长（秒），依次为 (approach_ramp, retreat_ramp)。
     ramp_pair_s: tuple[float, float] = (0.40, 0.37)
     # 默认首尾静止停留对数正态参数：(median_s, sigma, min_s, max_s)。
-    before_dwell_s: tuple[float, float, float, float] = (1.38, 0.32, 0.65, 2.3)
-    after_dwell_s: tuple[float, float, float, float] = (1.42, 0.35, 0.70, 2.4)
+    # 远短于 1.0 s 动作块，确保首帧即可触发非零起动且回退点不产生悬停死锁。
+    before_dwell_s: tuple[float, float, float, float] = (0.12, 0.30, 0.05, 0.20)
+    after_dwell_s: tuple[float, float, float, float] = (0.15, 0.30, 0.05, 0.25)
 
     @abstractmethod
     def build_body(self, asset: ET.Element, body: ET.Element, config: AppConfig) -> None:

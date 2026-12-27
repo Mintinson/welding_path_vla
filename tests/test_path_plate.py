@@ -92,7 +92,7 @@ def test_path_plate_balance_four_point_motion_and_bounds() -> None:
             positions_arr = np.asarray(positions)
             speed = np.linalg.norm(np.diff(positions_arr, axis=0), axis=1) * 20.0 * 1000.0
             phase = np.array([frame.phase.value for frame in sample.expert.frames])
-            assert max(speed[:6]) < 2.0 and max(speed[-3:]) < 2.0
+            assert speed[0] < 2.0 and speed[-1] < 2.0 and max(speed[:8]) > 5.0
             cruise = speed[phase == "track"][10:-10]
             assert np.median(cruise) == pytest.approx(10.0, abs=0.25)
             assert 36.0 < np.percentile(speed[phase == "retreat"], 95) < 44.0

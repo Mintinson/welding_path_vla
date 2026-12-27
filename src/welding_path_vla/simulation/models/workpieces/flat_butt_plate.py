@@ -30,8 +30,6 @@ class FlatButtPlateSpec(WorkpieceSpec):
     allowed_seams = ("butt_seam",)
     table_shadow_geom = "flat_butt_plate_visual"
     ramp_pair_s = (0.28, 0.22)
-    before_dwell_s = (1.30, 0.35, 0.65, 2.3)
-    after_dwell_s = (0.86, 0.35, 0.30, 1.6)
 
     def build_body(self, asset: ET.Element, body: ET.Element, config: AppConfig) -> None:
         del asset

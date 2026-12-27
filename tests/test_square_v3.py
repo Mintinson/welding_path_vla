@@ -145,7 +145,7 @@ def test_square_balance_motion_and_collision_free() -> None:
             spd = np.linalg.norm(np.diff(pos_arr, axis=0), axis=1) * 20.0 * 1000.0
             phase = np.array([frame.phase.value for frame in sample.expert.frames])
             prog = np.array([frame.seam_progress for frame in sample.expert.frames])
-            assert max(spd[:6]) < 2.0 and max(spd[-3:]) < 2.0
+            assert spd[0] < 2.0 and spd[-1] < 2.0 and max(spd[:8]) > 5.0
             straight_mask = (phase == "track") & ((prog < 0.35) | (prog > 0.65))
             corner_mask = (phase == "track") & (prog > 0.45) & (prog < 0.55)
             assert np.median(spd[straight_mask]) == pytest.approx(10.0, abs=0.4)

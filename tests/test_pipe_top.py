@@ -118,7 +118,8 @@ def test_pipe_top_direction_balance_and_motion_profile() -> None:
             assert not info["collision_pairs"]
             positions.append(env.tcp_pose().position)
         speed = np.linalg.norm(np.diff(positions, axis=0), axis=1) * config.timing.policy_hz * 1000
-        assert max(speed[:6]) < 2 and max(speed[-3:]) < 2
+        # 短暂起止静止（≤0.25 s）且在首段执行窗口内必须启动，避免首帧静止陷阱。
+        assert speed[0] < 2 and speed[-1] < 2 and max(speed[:8]) > 5.0
         assert 38 < max(speed) < 46
         phase = np.array([frame.phase.value for frame in sample.expert.frames])
         cruise = speed[phase == "track"][15:-15]
