@@ -298,15 +298,21 @@ def ingest_episode(env, buffer, runtime, final_observation, decisions):
     windows = list(demo_windows(env))
     counts = {"alignment": 0, "tracking": 0}
     candidates, usable = counts.copy(), counts.copy()
-    packets = (
-        runtime.extract_rl_inputs_batch(
+    packets = []
+    if windows and getattr(runtime, "uses_memory", False):
+        # 接管期间只记录实测运动。停稳后从自主段起点重建，避免把孤立示范当作新回合。
+        observations = [frame.observation for frame in env.frames]
+        observations.extend(sample.frame.observation for sample in env.hil_samples)
+        positions = {id(obs): i for i, obs in enumerate(observations)}
+        indices = [positions[id(window[1])] for window in windows]
+        replay = runtime.replay_rl_inputs(observations, set(indices), cfg.feature_mode)
+        packets = [replay[i] for i in indices]
+    elif windows:
+        packets = runtime.extract_rl_inputs_batch(
             [w[1] for w in windows],
             batch_size=cfg.feature_batch_size,
             feature_mode=cfg.feature_mode,
         )
-        if windows
-        else []
-    )
     for (phase, _, offset, actions), packet in zip(windows, packets, strict=True):
         candidates[phase] += len(actions)
         base = packet.ref_chunk[offset : offset + cfg.chunk_len]

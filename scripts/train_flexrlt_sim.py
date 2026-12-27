@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""基于冻结 VLA-Adapter 的 FlexRLT 仿真在线强化学习训练脚本。"""
+"""基于冻结策略的 FlexRLT 仿真在线强化学习训练脚本。"""
 
 import json
 import logging
@@ -14,7 +14,7 @@ from common import cli
 
 from welding_path_vla.core.config import AppConfig
 from welding_path_vla.policies.runtime import LeRobotRuntime, RLReferencePacket
-from welding_path_vla.policies.spec import VLA_ADAPTER
+from welding_path_vla.policies.spec import get_policy_spec
 from welding_path_vla.rl.buffer import ChunkReplayBuffer, EpisodeFrame, ingest_episode_transitions
 from welding_path_vla.rl.config import FlexRLTConfig
 from welding_path_vla.rl.networks import FlexRLTAgent
@@ -91,6 +91,10 @@ def run_chunk_episode(
             in_rl_phase=in_rl_phase,
             is_intervention=False,
         )
+        # 动作复用期间仍保留实际 TCP 历史，不能用提案末端替代执行结果。
+        if getattr(runtime.policy.config, "use_state_history", False):
+            for frame in chunk_frames:
+                runtime.record_state(frame.observation)
         frames.extend(chunk_frames)
 
     summary = env.summarize_episode()
@@ -190,7 +194,7 @@ def append_jsonl(path: Path, record: dict[str, Any]) -> None:
 
 @cli
 def main(config: FlexRLTConfig) -> None:
-    """启动基于冻结 VLA-Adapter 的 FlexRLT 仿真训练主流程。"""
+    """启动基于冻结策略的 FlexRLT 仿真训练主流程。"""
     set_global_seeds(config.seed)
     output_dir = Path(config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -219,7 +223,7 @@ def main(config: FlexRLTConfig) -> None:
         raise ValueError("必须通过 base_checkpoint 或 app_config.policy.checkpoint 指定基座权重")
 
     logger.info(
-        "Loading frozen VLA-Adapter from %s (device=%s, dtype=%s, noise_scale=%.2f)",
+        "Loading frozen policy from %s (device=%s, dtype=%s, noise_scale=%.2f)",
         checkpoint_path,
         config.device,
         config.inference_dtype,
@@ -228,7 +232,7 @@ def main(config: FlexRLTConfig) -> None:
     runtime = LeRobotRuntime.from_pretrained(
         checkpoint=checkpoint_path,
         device=config.device,
-        spec=VLA_ADAPTER,
+        spec=get_policy_spec(app_config.policy.family),
         action_steps=config.chunk_len,
         inference_steps=config.inference_steps,
         inference_dtype=config.inference_dtype,
@@ -243,9 +247,7 @@ def main(config: FlexRLTConfig) -> None:
     if config.eval_scene_bank:
         bank = load_scene_bank(config.eval_scene_bank)
         scenes = [
-            scene
-            for scene in bank["scenes"]
-            if scene.get("task_id") == app_config.task.task_id
+            scene for scene in bank["scenes"] if scene.get("task_id") == app_config.task.task_id
         ]
         logger.info("Loaded %d fixed eval scenes for task=%s", len(scenes), app_config.task.task_id)
 

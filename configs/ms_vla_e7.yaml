@@ -1,0 +1,9 @@
+# FlexRLT 仿真对照。使用对应监督实验的最终 checkpoint，保持动作消费和回放步距一致。
+app_config: configs/ms_vla_e5.yaml
+base_checkpoint: outputs/train/ms_vla_e5/checkpoints/last/pretrained_model
+output_dir: outputs/flexrlt/ms_vla_e7
+feature_mode: control
+flow_noise_scale: 1.0
+chunk_len: 8
+subsample_stride: 8
+feature_batch_size: 1

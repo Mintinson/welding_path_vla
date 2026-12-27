@@ -138,6 +138,7 @@ class FlexRLTConfig:
         if self.feature_mode not in {
             "auto",
             "prefix_state",
+            "control",
             "action_chunk",
             "query_mean",
             "query_and_raw",

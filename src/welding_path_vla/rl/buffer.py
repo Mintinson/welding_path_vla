@@ -252,7 +252,12 @@ def ingest_episode_transitions(
 
     packet_map: dict[int, RLReferencePacket] = dict(cached_packets or {})
     missing_indices = [index for index in needed_indices if index not in packet_map]
-    if missing_indices:
+    if missing_indices and getattr(runtime, "uses_memory", False):
+        # 保留真实决策时已经缓存的特征，缺失点从回合起点按时间顺序重建。
+        packet_map.update(
+            runtime.replay_rl_inputs(all_observations, set(missing_indices), feature_mode)
+        )
+    elif missing_indices:
         extracted = runtime.extract_rl_inputs_batch(
             [all_observations[index] for index in missing_indices],
             batch_size=feature_batch_size,
