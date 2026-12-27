@@ -672,6 +672,7 @@ class TrajectoryFlowModel(nn.Module):
         noise: Tensor | None = None,
         time: Tensor | None = None,
         action_padding_mask: Tensor | None = None,
+        context: TokenSequence | None = None,
     ) -> FlowMatchingOutput:
         """返回未约简 loss 及其所有构造中间量。
 
@@ -696,13 +697,10 @@ class TrajectoryFlowModel(nn.Module):
         noisy_actions = interpolation * noise + (1 - interpolation) * actions
         # 直线插值路径的解析速度就是两个端点之差，与 t 无关
         target_velocity = noise - actions
-        context = self.encode_context(
-            images,
-            image_masks,
-            language_tokens,
-            language_mask,
-            state,
-        )
+        if context is None:
+            context = self.encode_context(
+                images, image_masks, language_tokens, language_mask, state
+            )
         context = self.attach_action_context(context, actions, action_padding_mask)
         action_tokens = self.encode_action_tokens(noisy_actions, time)
         prediction = self.predict_velocity_output(context, action_tokens)
@@ -778,6 +776,7 @@ class TrajectoryFlowModel(nn.Module):
         actions: Tensor,
         time: Tensor,
         action_condition: Tensor | None = None,
+        diagnostics: dict[str, Tensor] | None = None,
     ) -> Tensor:
         """在一个时间点计算 Euler 更新所需的速度场。
 
@@ -803,7 +802,7 @@ class TrajectoryFlowModel(nn.Module):
         # 位置编号接在 prefix 之后：offset = prefix 有效 token 数
         offsets = prefix_padding_mask.sum(dim=-1)[:, None]
         positions = offsets + torch.cumsum(tokens.padding_mask, dim=1) - 1
-        outputs, _, _ = self.backbone_forward(
+        outputs, _, auxiliary = self.backbone_forward(
             attention_mask=attention,
             position_ids=positions,
             past_key_values=cache,
@@ -811,6 +810,9 @@ class TrajectoryFlowModel(nn.Module):
             use_cache=self.config.use_cache,
             fill_kv_cache=False,
         )
+        if diagnostics is not None and "view_weights" in auxiliary:
+            # 仅记录最后一次去噪的最后一层权重，不在模块中保留跨观测状态。
+            diagnostics["view_weights"] = auxiliary["view_weights"]
         expert_output = outputs[1]
         if expert_output is None:
             raise ValueError("action expert did not produce hidden states")
@@ -832,6 +834,7 @@ class TrajectoryFlowModel(nn.Module):
         inference_delay: int | None = None,
         prev_chunk_left_over: Tensor | None = None,
         execution_horizon: int | None = None,
+        context: TokenSequence | None = None,
     ) -> Tensor:
         """用 Euler 法从高斯噪声积分得到完整动作轨迹。
 
@@ -849,6 +852,7 @@ class TrajectoryFlowModel(nn.Module):
             language_mask: 语言 padding mask。
             state: 补齐后的机器人状态。
             noise: 可选固定噪声，用于可复现实验。
+            context: 可选的已编码观测，复用本次递归产生的条件。
             on_step: 每一步完成后调用的诊断或干预回调。
             rtc_prefix: TT-RTC 中每轮积分都固定的干净动作前缀。
             rtc_processor: 可选 IT-RTC 处理器，启用时施加伪逆前缀引导。
@@ -867,13 +871,10 @@ class TrajectoryFlowModel(nn.Module):
                 state.device,
             )
         # 先编码上下文并缓存 prefix KV，整个去噪循环只算一次
-        context = self.encode_context(
-            images,
-            image_masks,
-            language_tokens,
-            language_mask,
-            state,
-        )
+        if context is None:
+            context = self.encode_context(
+                images, image_masks, language_tokens, language_mask, state
+            )
         cache = self.cache_context(context)
         # 时间从 1 反向走到 0，每步步长为 -1/num_steps
         step_size = -1.0 / self.config.num_steps
@@ -897,6 +898,15 @@ class TrajectoryFlowModel(nn.Module):
                     return self.predict_velocity(
                         context,
                         self.encode_action_tokens(current_actions, current_time),
+                    )
+                if getattr(self.config, "use_view_router", False):
+                    return self.denoise_step(
+                        context.padding_mask,
+                        cache,
+                        current_actions,
+                        current_time,
+                        context.action_condition,
+                        context.auxiliary_outputs,
                     )
                 if context.action_condition is None:
                     return self.denoise_step(

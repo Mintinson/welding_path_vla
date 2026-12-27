@@ -104,6 +104,20 @@ class TrajVLAQwenConfig(PreTrainedConfig):
     use_task_condition_attention: bool = False
     # 每个 direct CA 读取当前 Qwen 层更新后的完整视觉/文本/状态；默认关闭。
     use_full_context_attention: bool = False
+    # MS-VLA 消融开关。记忆以决策为单位，每步跨 n_action_steps 帧。
+    use_task_memory: bool = False
+    memory_tokens: int = 8
+    memory_dim: int = 256
+    # 设为 None 时从回合开头完整重建，按 unroll 大小分块预热。
+    memory_burn_in: int | None = 16
+    memory_unroll: int = 16
+    # 分别对应阶段交叉熵、进度 Huber 和跟踪完成二分类。
+    memory_loss_weights: tuple[float, float, float] = (0.1, 0.1, 0.05)
+    use_view_router: bool = False
+    use_control_readout: bool = False
+    control_queries: int = 8
+    # 直接从控制特征预测归一化动作块，缺省只通过 Flow Matching 学习。
+    control_loss_weight: float = 0.0
     # PAIR 关闭时不构造新参数；阶段一教师与旧 grounding 两阶段完全独立。
     use_pair_bridge: bool = False
     pair_teacher_checkpoint: str | None = None
@@ -199,6 +213,11 @@ class TrajVLAQwenConfig(PreTrainedConfig):
     compile_model: bool = False
     compile_mode: str = "max-autotune"
 
+    @property
+    def use_ms_vla(self) -> bool:
+        """仅开启至少一个实验模块时才引入新的参数和输入约束。"""
+        return self.use_task_memory or self.use_view_router or self.use_control_readout
+
     def __post_init__(self) -> None:
         """验证层配对、视觉网格和训练范围。"""
         super().__post_init__()
@@ -259,6 +278,31 @@ class TrajVLAQwenConfig(PreTrainedConfig):
                 raise ValueError("full context attention requires direct geometry attention")
             if self.use_task_condition_attention:
                 raise ValueError("full context and task condition attention are mutually exclusive")
+        if self.use_ms_vla:
+            if self.geometry_attention_mode != "direct":
+                raise ValueError("MS-VLA requires direct geometry attention")
+            if (
+                min(
+                    self.n_action_steps,
+                    self.memory_tokens,
+                    self.memory_dim,
+                    self.memory_unroll,
+                    self.control_queries,
+                )
+                < 1
+                or (self.memory_burn_in is not None and self.memory_burn_in < 0)
+                or self.memory_dim % self.geometry_num_heads
+            ):
+                raise ValueError("Invalid memory size, attention heads or window length")
+            if len(self.memory_loss_weights) != 3 or any(
+                not isfinite(w) or w < 0
+                for w in (*self.memory_loss_weights, self.control_loss_weight)
+            ):
+                raise ValueError("Invalid MS-VLA loss weights")
+            if self.use_pair_bridge:
+                raise ValueError("MS-VLA and PAIR require separate action conditioning")
+        if self.control_loss_weight and not self.use_control_readout:
+            raise ValueError("Control supervision requires use_control_readout")
         if self.use_pair_bridge:
             if self.training_stage != "standard" or self.use_motion_latent:
                 raise ValueError("PAIR requires standard training without motion latent slots")
@@ -356,6 +400,11 @@ class TrajVLAQwenConfig(PreTrainedConfig):
                 type=FeatureType.VISUAL,
                 shape=(3, 480, 640),
             )
+        if self.use_ms_vla and (
+            set(self.image_features) != set(self.geometry_camera_keys)
+            or self.geometry_camera_keys[1] != self.wrist_roi_camera_key
+        ):
+            raise ValueError("MS-VLA expects global and wrist camera features")
         if not self.image_features:
             raise ValueError("TrajVLA-Qwen requires at least one image feature")
         if self.action_feature is None:

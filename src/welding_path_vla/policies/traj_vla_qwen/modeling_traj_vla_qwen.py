@@ -18,6 +18,7 @@ from welding_path_vla.policies.traj_vla_qwen.geometry_grounding import (
     GeometryGroundingHeads,
     geometry_grounding_losses,
 )
+from welding_path_vla.policies.traj_vla_qwen.memory_data import TARGETS, VALID, WINDOW
 from welding_path_vla.policies.traj_vla_qwen.pair import (
     ActionAEConfig,
     ActionBridge,
@@ -30,6 +31,11 @@ from welding_path_vla.policies.traj_vla_qwen.processor_traj_vla_qwen import (
 )
 from welding_path_vla.policies.traj_vla_qwen.qwen_with_expert import (
     PrismaticQwenWithExpert,
+)
+from welding_path_vla.policies.traj_vla_qwen.temporal_memory import (
+    PolicyOutput,
+    SpatialCondition,
+    auxiliary_losses,
 )
 from welding_path_vla.policies.trajectory_vla.flow_matching import (
     FlowMatchingOutput,
@@ -50,6 +56,14 @@ class QwenTrajectoryFlowModel(TrajectoryFlowModel):
         self.zero_pair_residual = False
         backbone = PrismaticQwenWithExpert(config)
         super().__init__(config, vlm_with_expert=backbone)
+        self.spatial = None
+        if config.use_ms_vla:
+            self.spatial = SpatialCondition(
+                config,
+                backbone.language_hidden_size,
+                backbone.vision_encoder.dino_hidden_size,
+                backbone.expert_hidden_size,
+            )
         if config.use_state_history:
             # 非零初始化、无标量门控，使动作损失从第一步即可到达运动编码器。
             width = self.state_proj.out_features
@@ -130,6 +144,11 @@ class QwenTrajectoryFlowModel(TrajectoryFlowModel):
         language_tokens: Tensor,
         language_mask: Tensor,
         state: Tensor,
+        *,
+        previous: Tensor | None = None,
+        valid: Tensor | None = None,
+        memory_only: bool = False,
+        reuse_memory: bool = False,
     ) -> TokenSequence:
         """局部图像位于列表末尾，只生成专家 memory，保持全图 Context 长度不变。"""
         local = self.config.use_wrist_roi
@@ -140,12 +159,20 @@ class QwenTrajectoryFlowModel(TrajectoryFlowModel):
             language_mask,
             state,
         )
-        if local:
+        if local and not memory_only:
             tokens = self.vlm_with_expert.vision_encoder.forward_dino(images[-1])
             context.expert_context.wrist_roi_tokens = tokens
             context.expert_context.wrist_roi_mask = image_masks[-1][:, None].expand(
                 -1, tokens.shape[1]
             )
+        if self.spatial is not None:
+            if valid is None and not reuse_memory:
+                valid = torch.ones((len(state), 1), device=state.device, dtype=torch.bool)
+            (
+                context.action_condition,
+                context.expert_context.route_condition,
+                context.auxiliary_outputs,
+            ) = self.spatial(context, previous, valid, memory_only)
         if self.config.use_pair_bridge:
             context.action_condition, context.auxiliary_outputs = self.pair_bridge(
                 context.embeddings, context.padding_mask, align=self.pair_teacher is not None
@@ -236,6 +263,8 @@ class QwenTrajectoryFlowModel(TrajectoryFlowModel):
     ) -> VelocityPrediction:
         """复用 Flow Matching 前向，并在训练期附加 grounding predictions。"""
         prediction = super().predict_velocity_output(context, action_tokens)
+        if self.config.use_view_router and not self.training:
+            context.auxiliary_outputs["view_weights"] = prediction.auxiliary_outputs["view_weights"]
         return VelocityPrediction(
             prediction.velocity,
             self.add_grounding_predictions(
@@ -345,7 +374,20 @@ class TrajVLAQwenPolicy(TrajectoryVLAPolicy):
         """把全图缩放到 224×224；开启 ROI 时另从原图裁剪并缩放局部输入。"""
         images: list[Tensor] = []
         masks: list[Tensor] = []
-        present = [key for key in self.config.image_features if key in batch]
+        # 固定全局/腕部顺序，缺失相机以显式 mask 表示，禁止错位。
+        if self.config.use_ms_vla:
+            keys = self.config.geometry_camera_keys
+            source = next((batch[key] for key in keys if key in batch), None)
+            if source is None:
+                raise ValueError("all configured image features are missing")
+            batch = dict(batch)
+            for key in keys:
+                if key not in batch:
+                    batch[key] = torch.zeros_like(source)
+                    batch[f"{key}_padding_mask"] = source.new_zeros(len(source), dtype=torch.bool)
+        else:
+            keys = self.config.image_features
+        present = [key for key in keys if key in batch]
         missing = [key for key in self.config.image_features if key not in batch]
         if not present:
             raise ValueError("all configured image features are missing")
@@ -395,6 +437,137 @@ class TrajVLAQwenPolicy(TrajectoryVLAPolicy):
             masks.append(masks[present.index(key)])
         return images, masks
 
+    @torch.no_grad()
+    def predict_output(self, batch, previous=None, reuse_memory=False, **options) -> PolicyOutput:
+        """一次编码同时获取动作和控制表征，不在策略对象内提交记忆。"""
+        self.eval()
+        inputs = self.model_inputs(batch)
+        context = self.model.encode_context(*inputs, previous=previous, reuse_memory=reuse_memory)
+        actions = self.model.sample_trajectory(
+            *inputs, context=context, rtc_processor=self.rtc_processor, **options
+        )
+        output = context.auxiliary_outputs
+        completion = output.get("completion_logits")
+        return PolicyOutput(
+            action_chunk=actions[..., : self.config.action_feature.shape[0]],
+            rl_features=output.get("rl_features"),
+            phase_logits=output.get("phase_logits"),
+            progress=output.get("progress"),
+            completion=completion.sigmoid() if completion is not None else None,
+            view_weights=output.get("view_weights"),
+            next_memory=output.get("next_memory"),
+        )
+
+    @torch.no_grad()
+    def evaluate_decision(self, batch, previous):
+        """离线评测共用观测条件，动作标签只送入流匹配损失。"""
+        inputs = self.model_inputs(batch)
+        context = self.model.encode_context(*inputs, previous=previous)
+        actions = self.model.sample_trajectory(*inputs, context=context)
+        output = self.model.flow_matching_output(
+            *inputs,
+            self.prepare_action(batch),
+            action_padding_mask=batch.get("action_is_pad"),
+            context=context,
+        )
+        loss = self.reduce_losses(output.losses, output.action_loss_mask, "mean")
+        return (
+            loss,
+            actions[..., : self.config.action_feature.shape[0]],
+            context.auxiliary_outputs["next_memory"],
+        )
+
+    @torch.no_grad()
+    def observe_memory(self, batch, previous=None):
+        """离线重放或人工接管时只重建任务状态，不产生动作。"""
+        self.eval()
+        context = self.model.encode_context(
+            *self.model_inputs(batch), previous=previous, memory_only=True
+        )
+        return context.auxiliary_outputs["next_memory"]
+
+    def predict_action_chunk_with_features(self, batch, *, feature_mode="auto", **options):
+        """遵守 FlexRLT 原生接口，返回同一次预测的控制特征。"""
+        if not self.config.use_control_readout or feature_mode not in {
+            "auto",
+            "control",
+            "query_mean",
+        }:
+            raise ValueError("MS-VLA features require use_control_readout and feature_mode=control")
+        output = self.predict_output(batch, **options)
+        return output.action_chunk, output.rl_features
+
+    def forward_spatial(self, batch, noise, time, reduction):
+        """在历史段无梯度恢复记忆，在训练段跨决策反传，仍用官方逐帧处理器。"""
+        config = self.config
+        previous, targets = None, None
+        valid = None
+        if config.use_task_memory:
+            if VALID not in batch or TARGETS not in batch:
+                raise ValueError("Task memory training requires DecisionWindows and memory targets")
+            burn, steps = config.memory_burn_in, config.memory_unroll
+            if burn is None:
+                burn = int(batch[WINDOW][0]) - steps
+            flags = batch[VALID].reshape(-1, burn + steps)
+            indices = torch.arange(flags.numel(), device=flags.device).reshape_as(flags)
+
+            def frames(selection):
+                """只取模型所需张量，保持每个序列独立的时间顺序。"""
+                return {
+                    key: value[selection.flatten()]
+                    for key, value in batch.items()
+                    if isinstance(value, Tensor) and value.ndim and len(value) == flags.numel()
+                }
+
+            with torch.no_grad():
+                for start in range(0, burn, steps):
+                    end = min(start + steps, burn)
+                    history = self.model.encode_context(
+                        *self.model_inputs(frames(indices[:, start:end])),
+                        previous=previous,
+                        valid=flags[:, start:end],
+                        memory_only=True,
+                    )
+                    previous = history.auxiliary_outputs["next_memory"]
+                    del history
+            valid = flags[:, burn:]
+            batch = frames(indices[:, burn:])
+            targets = batch[TARGETS]
+
+        inputs = self.model_inputs(batch)
+        context = self.model.encode_context(*inputs, previous=previous, valid=valid)
+        output = self.model.flow_matching_output(
+            *inputs,
+            self.prepare_action(batch),
+            noise,
+            time,
+            batch.get("action_is_pad"),
+            context=context,
+        )
+        losses = auxiliary_losses(
+            output.auxiliary_outputs, targets, batch["action"], batch.get("action_is_pad")
+        )
+        weights = dict(
+            zip(("phase", "progress", "completion"), config.memory_loss_weights, strict=True)
+        )
+        weights["control"] = config.control_loss_weight
+        flow = self.reduce_losses(output.losses, output.action_loss_mask, "none")
+        total = flow + sum(weights[name] * value for name, value in losses.items())
+
+        def reduce_frames(values):
+            """尾部补齐帧不计入分子和分母，逐序列约简供样本加权。"""
+            if valid is None:
+                return values
+            return (values.reshape_as(valid) * valid).sum(1) / valid.sum(1).clamp_min(1)
+
+        info = {
+            f"{name}_loss": float(reduce_frames(value).mean().detach())
+            for name, value in {"flow": flow, **losses}.items()
+        }
+        loss = reduce_frames(total)
+        info["loss"] = float(loss.mean().detach())
+        return loss if reduction == "none" else loss.mean(), info
+
     def get_optim_params(self) -> Any:
         """只返回显式解冻的模块参数。"""
         if self.config.use_pair_bridge:
@@ -414,7 +587,7 @@ class TrajVLAQwenPolicy(TrajectoryVLAPolicy):
     def prepare_for_inference(self) -> None:
         """删除只在训练期使用的 grounding heads 与 motion posterior。"""
         self.model.geometry_grounding_heads = None
-        if self.config.use_pair_bridge:
+        if hasattr(self.model, "pair_teacher"):
             self.model.pair_teacher = None
         if hasattr(self.model.vlm_with_expert.decoder, "motion_latent"):
             motion = self.model.vlm_with_expert.decoder.motion_latent
@@ -439,6 +612,8 @@ class TrajVLAQwenPolicy(TrajectoryVLAPolicy):
         reduction: str = "mean",
     ) -> tuple[Tensor, dict[str, Any]]:
         """按训练阶段组合 Flow Matching、几何辅助损失和诊断日志。"""
+        if self.config.use_task_memory or self.config.use_control_readout:
+            return self.forward_spatial(batch, noise, time, reduction)
         output: FlowMatchingOutput | None = None
         if self.config.training_stage == "grounding_warmup":
             auxiliary = self.forward_grounding_intermediates(batch)
@@ -546,6 +721,10 @@ class TrajVLAQwenPolicy(TrajectoryVLAPolicy):
             "model.action_time_mlp_in",
             "model.action_time_mlp_out",
         ]
+        if self.config.use_ms_vla:
+            modules_to_save.append("model.spatial")
+        if self.config.use_view_router:
+            modules_to_save.append("model.vlm_with_expert.decoder.view_router")
         if self.config.use_pair_bridge:
             modules_to_save.extend(["model.pair_bridge", "model.pair_teacher"])
         if self.config.train_state_proj:

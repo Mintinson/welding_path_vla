@@ -20,6 +20,7 @@ from welding_path_vla.policies.traj_vla_qwen.prismatic import (
     SeamQueryOutput,
     SeamQueryResampler,
 )
+from welding_path_vla.policies.traj_vla_qwen.view_router import ViewRouter
 from welding_path_vla.policies.transformer import expert_intermediate_size
 
 
@@ -436,6 +437,7 @@ class InterleavedSACADecoder(PairedLayerDecoder):
         use_wrist_roi: bool = False,
         use_task_condition_attention: bool = False,
         use_full_context_attention: bool = False,
+        use_view_router: bool = False,
     ) -> None:
         super().__init__(
             language_model,
@@ -445,6 +447,7 @@ class InterleavedSACADecoder(PairedLayerDecoder):
             checkpoint_expert,
         )
         self.self_attn_every_n_layers = self_attn_every_n_layers
+        self.view_router = ViewRouter(expert_model.config.hidden_size) if use_view_router else None
         self.geometry_resampler = (
             SeamQueryResampler(
                 geometry_input_size,
@@ -692,6 +695,7 @@ class InterleavedSACADecoder(PairedLayerDecoder):
         cache: dict[int, dict[str, Tensor]] | None,
         fill_kv_cache: bool,
         expert_context: DenseGeometryContext | None = None,
+        diagnostics: dict[str, Tensor] | None = None,
     ) -> tuple[list[Tensor | None], dict[int, dict[str, Tensor]] | None]:
         """读取 latent 或完整 patch；direct 使用各 CA 层独立 K/V，不依赖门控。"""
         expert_layer = self.expert_model.layers[layer_index]
@@ -719,6 +723,8 @@ class InterleavedSACADecoder(PairedLayerDecoder):
             )
             if isinstance(geometry, DirectGeometryMemory):
                 dense_states["geometry_patch_mask"] = geometry.mask
+                if self.view_router is not None:
+                    dense_states["route_condition"] = expert_context.route_condition
                 if self.full_context_kv:
                     # 读取本层更新后的全部 prefix，不包含带噪动作；末端 Qwen 输出也可达动作。
                     context_key, context_value = self.run_checkpointed(
@@ -821,14 +827,37 @@ class InterleavedSACADecoder(PairedLayerDecoder):
                 device=action.device,
             )
         )
-        attended = self.run_checkpointed(
-            attend_dense_geometry if direct else self.attention,
-            query,
-            geometry_key,
-            geometry_value,
-            geometry_mask,
-            enabled=self.checkpoint_expert,
-        )
+        if self.view_router is not None:
+            weights = self.view_router(action, dense_states["route_condition"], geometry_mask)
+            # 两路分别归一化，复用同一组 K/V 投影和原有 GQA 实现。
+            views = [
+                self.run_checkpointed(
+                    attend_dense_geometry,
+                    query,
+                    key,
+                    value,
+                    mask,
+                    enabled=self.checkpoint_expert,
+                )
+                for key, value, mask in zip(
+                    geometry_key.chunk(2, dim=2),
+                    geometry_value.chunk(2, dim=2),
+                    geometry_mask.chunk(2, dim=1),
+                    strict=True,
+                )
+            ]
+            attended = (torch.stack(views, 2) * weights.to(query.dtype)[..., None]).sum(2)
+            if diagnostics is not None:
+                diagnostics["view_weights"] = weights
+        else:
+            attended = self.run_checkpointed(
+                attend_dense_geometry if direct else self.attention,
+                query,
+                geometry_key,
+                geometry_value,
+                geometry_mask,
+                enabled=self.checkpoint_expert,
+            )
         if self.full_context_kv:
             # 独立 softmax 保留原几何路径；V 已携带可学习门控，多步去噪只复用缓存。
             attended = attended + self.run_checkpointed(
@@ -890,7 +919,7 @@ class InterleavedSACADecoder(PairedLayerDecoder):
         context, action = self.prepare_inputs(inputs_embeds)
         cache = {} if use_cache and past_key_values is None else past_key_values
         geometry: SeamQueryOutput | DirectGeometryMemory | None = None
-        motion_auxiliary: dict[str, Tensor] = {}
+        decoder_auxiliary: dict[str, Tensor] = {}
         motion_injected = False
         for layer_index in range(len(self.language_model.layers)):
             if self.uses_self_attention(layer_index):
@@ -930,7 +959,7 @@ class InterleavedSACADecoder(PairedLayerDecoder):
                     if geometry is not None and context is not None and expert_context is not None:
                         motion = self.motion_latent(context, expert_context, geometry)
                         motion_token = motion.token
-                        motion_auxiliary = motion.auxiliary_outputs
+                        decoder_auxiliary = motion.auxiliary_outputs
                         if cache is not None and fill_kv_cache:
                             cache[-1] = {
                                 "motion_token": motion.token,
@@ -956,6 +985,7 @@ class InterleavedSACADecoder(PairedLayerDecoder):
                     cache,
                     fill_kv_cache,
                     expert_context,
+                    decoder_auxiliary,
                 )
             else:
                 (context, action), cache = self.cross_attention_layer(
@@ -971,7 +1001,7 @@ class InterleavedSACADecoder(PairedLayerDecoder):
         if self.geometry_resampler is None and self.direct_geometry_encoder is None:
             return outputs, cache
         auxiliary = geometry.auxiliary_outputs() if geometry is not None else {}
-        auxiliary.update(motion_auxiliary)
+        auxiliary.update(decoder_auxiliary)
         return outputs, cache, auxiliary
 
     def forward_geometry(
@@ -1028,6 +1058,7 @@ def make_expert_decoder(
             use_wrist_roi=config.use_wrist_roi,
             use_task_condition_attention=config.use_task_condition_attention,
             use_full_context_attention=config.use_full_context_attention,
+            use_view_router=config.use_view_router,
             dense_geometry_attention_layers=(
                 config.dense_geometry_attention_layers
                 if config.use_dense_geometry_attention

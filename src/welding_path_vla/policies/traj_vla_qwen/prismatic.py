@@ -36,6 +36,8 @@ class DenseGeometryContext:
     wrist_roi_tokens: Tensor | None = None
     wrist_roi_mask: Tensor | None = None
     condition_start: int = 0
+    # 可选的语言与记忆路由条件，随几何 K/V 缓存。
+    route_condition: Tensor | None = None
 
 
 @dataclass(slots=True)
