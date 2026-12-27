@@ -270,9 +270,7 @@ def build_dataset_observation(
     }
     raw_state = sample["observation.state"]
     state = (
-        raw_state.detach().cpu().numpy()
-        if hasattr(raw_state, "detach")
-        else np.asarray(raw_state)
+        raw_state.detach().cpu().numpy() if hasattr(raw_state, "detach") else np.asarray(raw_state)
     ).astype(np.float64)
     raw_timestamp = sample["timestamp"]
     timestamp = (
@@ -384,7 +382,8 @@ def infer_rtc_chunk(
 
     with torch.no_grad():
         with runtime.autocast_context():
-            actions = runtime.policy.predict_action_chunk(
+            actions, _ = runtime.predict_processed(
+                observation,
                 processed_obs,
                 inference_delay=delay,
                 prev_chunk_left_over=prev_left_over,
@@ -528,6 +527,16 @@ def evaluate_open_loop_episode(
     inference_ms: list[float] = []
     task_text = ""
     direction_text: str | None = None
+    diagnostics: dict[str, list[np.ndarray]] = {}
+
+    def record_prediction():
+        """诊断数组与 chunk_starts 对齐，额外的 CPU 复制不计入推理耗时。"""
+        result = getattr(runtime, "last_prediction", None)
+        if result is not None:
+            for name in ("phase_logits", "progress", "completion", "view_weights"):
+                value = getattr(result, name)
+                if value is not None:
+                    diagnostics.setdefault(name, []).append(value[0].detach().float().cpu().numpy())
 
     if options.mode == "rtc":
         assert rtc_config is not None
@@ -575,6 +584,7 @@ def evaluate_open_loop_episode(
             )
             inference_ms.append(elapsed_ms)
             chunk_starts.append(pos)
+            record_prediction()
             last_recorded_row = row
 
             # 推理耗时 delay 步期间继续消费旧队列动作，随后用新块替换队列。
@@ -619,6 +629,7 @@ def evaluate_open_loop_episode(
             chunk = runtime.predict_absolute_chunk(observation)
             inference_ms.append((perf_counter() - started) * 1000.0)
             chunk_starts.append(pos)
+            record_prediction()
             if pos > 0:
                 switch_indices.append(pos)
             last_recorded_row = row
@@ -649,6 +660,7 @@ def evaluate_open_loop_episode(
         "rot_error_deg": rot_error_deg,
         "pred_base_xyz_mm": pred_base_mm,
         "gt_base_xyz_mm": gt_base_mm,
+        **{name: np.stack(values) for name, values in diagnostics.items()},
     }
     trajectory_path = None
     if options.output_dir is not None:

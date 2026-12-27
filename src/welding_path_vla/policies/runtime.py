@@ -186,6 +186,11 @@ class LeRobotRuntime:
     inference_dtype: str | None = None
     action_queue: deque[np.ndarray] = field(default_factory=deque, init=False)
     state_history: RobotStateHistory | None = field(default=None, init=False)
+    # 持久状态只属于当前运行时，同帧 RTC 重算仅读取已提交的记忆。
+    memory: Tensor | None = field(default=None, init=False)
+    memory_timestamp: float | None = field(default=None, init=False)
+    memory_task: tuple | None = field(default=None, init=False)
+    last_prediction: Any = field(default=None, init=False)
     # 由部署选择硬前缀推理，训练覆盖范围始终从 checkpoint 读取。
     trained_rtc: bool = field(default=False, init=False)
     # 针对不自带 init_rtc_processor 的上游 Flow-Matching 策略（如原生 xVLA）保存引导配置。
@@ -296,6 +301,8 @@ class LeRobotRuntime:
         self.action_queue.clear()
         self.prediction_count = 0
         self.queue_clear_count = 0
+        self.memory = self.last_prediction = None
+        self.memory_timestamp = self.memory_task = None
         if self.state_history is not None:
             self.state_history.samples.clear()
 
@@ -350,8 +357,83 @@ class LeRobotRuntime:
         for timestamp, state in samples:
             self.state_history.record(float(timestamp), state)
 
+    @property
+    def uses_memory(self) -> bool:
+        """旧策略无任务记忆，保留原有批量前向。"""
+        return getattr(getattr(self.policy, "config", None), "use_task_memory", False)
+
+    def predict_processed(self, observation, processed, feature_mode=None, **options):
+        """从实测观测提交一次记忆。重复推理复用已提交的快照，RTC 前缀不写入记忆。"""
+        if not getattr(getattr(self.policy, "config", None), "use_ms_vla", False):
+            if feature_mode is not None:
+                return predict_with_features(
+                    self.policy, processed, feature_mode=feature_mode, **options
+                )
+            return self.policy.predict_action_chunk(processed, **options), None
+        repeated = self.uses_memory and self.memory_timestamp == observation.timestamp
+        result = self.policy.predict_output(
+            processed, previous=self.memory, reuse_memory=repeated, **options
+        )
+        features = result.rl_features
+        if feature_mode == "action_chunk":
+            features = result.action_chunk.flatten(1)
+        elif feature_mode is not None and (
+            features is None or feature_mode not in {"auto", "control", "query_mean"}
+        ):
+            raise ValueError("Use control with a trained MS-VLA readout or action_chunk")
+        if self.uses_memory and not repeated:
+            self.memory = result.next_memory
+            self.memory_timestamp = observation.timestamp
+        self.last_prediction = result
+        return result.action_chunk, features
+
+    def replay_rl_inputs(self, observations, indices, feature_mode):
+        """按轨迹重建记忆，仅在请求位置生成动作。回放结束不保留离线状态。"""
+        import torch
+
+        self.reset()
+        packets = {}
+        try:
+            with torch.no_grad(), self.autocast_context():
+                for index, obs in enumerate(observations):
+                    anchor = index % self.policy.config.n_action_steps == 0
+                    if index in indices:
+                        # 额外抽样点读取当前历史，但不改变原决策时钟。
+                        memory, timestamp = self.memory, self.memory_timestamp
+                        packets[index] = self.extract_rl_inputs(obs, feature_mode)
+                        if not anchor:
+                            self.memory, self.memory_timestamp = memory, timestamp
+                    elif anchor:
+                        processed = self.preprocessor(self.observation_sample(obs))
+                        self.memory = self.policy.observe_memory(processed, self.memory)
+                        self.memory_timestamp = obs.timestamp
+                    else:
+                        self.record_state(obs)
+        finally:
+            self.reset()
+        return packets
+
     def record_state(self, observation: Observation) -> None:
         """只记录轻量机器人状态，动作复用期间不处理图像或调用模型。"""
+        # 开环评估补喂的中间状态不携带指令或图像，不能触发任务切换。
+        if self.uses_memory and (observation.instruction or observation.images):
+            task = (
+                observation.instruction,
+                observation.direction,
+                observation.welding_speed_mps,
+                observation.work_angle_deg,
+                observation.travel_angle_deg,
+                observation.tool_roll_deg,
+            )
+            if task != self.memory_task:
+                self.memory = self.last_prediction = None
+                self.memory_timestamp = None
+                self.memory_task = task
+                self.action_queue.clear()
+                if self.state_history is not None:
+                    self.state_history.samples.clear()
+            if self.memory_timestamp is not None and observation.timestamp < self.memory_timestamp:
+                raise ValueError("Out-of-order observation: reset before replaying an episode")
         config = getattr(self.policy, "config", None)
         if not getattr(config, "use_state_history", False):
             return
@@ -497,7 +579,7 @@ class LeRobotRuntime:
                         execution_horizon=execution_horizon,
                     )
                 else:
-                    actions = self.policy.predict_action_chunk(processed, **rtc_kwargs)
+                    actions, _ = self.predict_processed(observation, processed, **rtc_kwargs)
             original = actions[0].detach().to(torch.float32).cpu()
             absolute = self.postprocessor(actions)[0].detach().to(torch.float64).cpu()
         return original, absolute
@@ -563,8 +645,8 @@ class LeRobotRuntime:
                     )
                     features = actions.flatten(1)
                 else:
-                    actions, features = predict_with_features(
-                        self.policy,
+                    actions, features = self.predict_processed(
+                        observation,
                         processed,
                         feature_mode=feature_mode,
                         prev_chunk_left_over=prefix,
@@ -584,7 +666,7 @@ class LeRobotRuntime:
         processed = self.preprocessor(self.observation_sample(observation))
         with torch.inference_mode():
             with self.autocast_context():
-                relative_chunk = self.policy.predict_action_chunk(processed)
+                relative_chunk, _ = self.predict_processed(observation, processed)
             # 退出 autocast 后由 postprocessor 在 FP32 中反归一化并恢复世界系位姿。
             absolute_chunk: torch.Tensor = self.postprocessor(relative_chunk)
         count = min(self.policy.config.n_action_steps, absolute_chunk.shape[1])
@@ -653,6 +735,14 @@ class LeRobotRuntime:
         if not observations:
             return []
         packets: list[RLReferencePacket] = []
+        if self.uses_memory:
+            # 递归模型必须保留决策顺序，不能把时间维当作独立 batch。
+            with torch.no_grad(), self.autocast_context():
+                for obs in observations:
+                    processed = self.preprocessor(self.observation_sample(obs))
+                    actions, features = self.predict_processed(obs, processed, feature_mode)
+                    packets.extend(self.rl_reference_packets([obs], processed, actions, features))
+            return packets
         start, working_size = 0, max(1, batch_size)
         while start < len(observations):
             window = observations[start : start + working_size]

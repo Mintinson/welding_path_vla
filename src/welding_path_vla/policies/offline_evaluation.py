@@ -10,6 +10,8 @@ import numpy as np
 from welding_path_vla.core.config import AppConfig
 from welding_path_vla.policies.data import (
     balanced_frame_indices,
+    dataset_feature_array,
+    episode_row_ranges,
     held_out_episode_indices,
     make_dataset,
     metadata,
@@ -66,6 +68,19 @@ def task_distribution(
     return episode_counts, frame_counts
 
 
+def memory_schedule(dataset, selected, stride):
+    """补入从回合起点开始的决策观测。评分用的额外帧只读取历史，不改变采样节奏。"""
+    selected = set(selected)
+    episodes = dataset_feature_array(dataset, "episode_index", np.int64)
+    for _, start, end in episode_row_ranges(episodes):
+        targets = {i for i in selected if start <= i < end}
+        if not targets:
+            continue
+        anchors = set(range(start, max(targets) + 1, stride))
+        for row in sorted(targets | anchors):
+            yield row, row == start, row in anchors, row in targets
+
+
 def evaluate_checkpoint(
     config: AppConfig,
     checkpoint: str,
@@ -99,9 +114,13 @@ def evaluate_checkpoint(
     sample_limit = config.policy_evaluation.max_batches * config.policy_evaluation.batch_size
     frame_indices = balanced_frame_indices(dataset, sample_limit)
     episode_counts, frame_counts = task_distribution(config, episodes, dataset, frame_indices)
+    schedule = None
+    if runtime.uses_memory:
+        schedule = list(memory_schedule(dataset, frame_indices, policy_config.action_steps))
+        frame_indices = [entry[0] for entry in schedule]
     loader = DataLoader(
         torch.utils.data.Subset(dataset, frame_indices),
-        batch_size=config.policy_evaluation.batch_size,
+        batch_size=1 if schedule else config.policy_evaluation.batch_size,
         num_workers=config.policy_evaluation.num_workers,
         shuffle=False,
         pin_memory=config.policy.device.startswith("cuda"),
@@ -112,13 +131,25 @@ def evaluate_checkpoint(
     samples = 0
     set_seed(config.training.seed)
     runtime.policy.eval()
+    memory = None
     with torch.inference_mode():
         for batch_index, batch in enumerate(loader):
-            if batch_index >= config.policy_evaluation.max_batches:
-                break
             processed = runtime.preprocessor(scale_uint8_images(batch))
-            loss, values = runtime.policy.forward(processed)
-            predicted = runtime.policy.predict_action_chunk(processed)
+            if schedule is not None:
+                _, reset, commit, score = schedule[batch_index]
+                if reset:
+                    memory = None
+                if not score:
+                    memory = runtime.policy.observe_memory(processed, memory)
+                    continue
+                # 与基线对齐，只评估动作流匹配损失；评测集无需任何进度标签。
+                loss, predicted, updated = runtime.policy.evaluate_decision(processed, memory)
+                if commit:
+                    memory = updated
+                values = {}
+            else:
+                loss, values = runtime.policy.forward(processed)
+                predicted = runtime.policy.predict_action_chunk(processed)
             valid = ~processed["action_is_pad"].unsqueeze(-1)
             error = (predicted - processed["action"]).abs() * valid
             totals["loss"].append(float(loss.detach()))
