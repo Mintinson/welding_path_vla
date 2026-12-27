@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import CDLL
 from dataclasses import asdict, dataclass, replace
 from gc import collect
@@ -23,7 +24,11 @@ from tqdm import tqdm
 
 from welding_path_vla.core.config import LeRobotExportConfig
 from welding_path_vla.core.domain import EpisodeStatus
-from welding_path_vla.core.geometry import relative_ee_actions_from_absolute
+from welding_path_vla.core.geometry import (
+    quaternion_to_matrix,
+    relative_ee_actions_from_absolute,
+    rotation_from_6d_rows,
+)
 from welding_path_vla.dataset.actions import (
     ABSOLUTE_ACTION_NAMES,
     build_absolute_actions,
@@ -214,6 +219,18 @@ def write_manifest(destination: Path, manifest: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+def idle_trim_metadata(options: LeRobotExportConfig) -> dict[str, Any] | None:
+    """返回写入清单的首尾静止裁剪契约；未启用裁剪时返回 ``None``。"""
+    if options.trim_leading_idle_frames is None and options.trim_trailing_idle_frames is None:
+        return None
+    return {
+        "leading_frames": options.trim_leading_idle_frames,
+        "trailing_frames": options.trim_trailing_idle_frames,
+        "translation_threshold_m": options.idle_translation_threshold_m,
+        "rotation_threshold_deg": options.idle_rotation_threshold_deg,
+    }
+
+
 def select_video_storage(
     manifest: dict[str, Any], options: LeRobotExportConfig, existing_count: int
 ) -> None:
@@ -230,6 +247,14 @@ def select_video_storage(
     if existing_count and recorded is None and options.video_passthrough:
         raise ValueError("旧目标数据集没有 passthrough 标记, 不能安全追加 H.264 packet")
     manifest.setdefault("video_storage", {"mode": requested})
+    trim_meta = idle_trim_metadata(options)
+    recorded_trim = manifest.get("idle_trim")
+    if existing_count and recorded_trim != trim_meta:
+        raise ValueError(
+            f"目标数据集静止帧裁剪配置不一致: existing={recorded_trim}, requested={trim_meta}"
+        )
+    if trim_meta is not None:
+        manifest["idle_trim"] = trim_meta
 
 
 def features(camera: dict[str, Any], save_images: bool) -> dict[str, dict[str, object]]:
@@ -324,16 +349,104 @@ def open_lerobot_dataset(
     )
 
 
-def video_frame_pairs(path: Path, count: int) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-    """逐帧解码双相机视频，避免把整个 episode 放入内存。"""
+def idle_trim_bounds(
+    states: np.ndarray,
+    actions: np.ndarray,
+    options: LeRobotExportConfig,
+) -> tuple[int, int]:
+    """按单步平移与姿态变化检测首尾静止停留段，返回裁剪后的半开区间 ``[start, end)``。
+
+    Args:
+        states: 形状 ``(N, 13)`` 的观测状态数组（6 关节 + TCP 位置 + wxyz 四元数）。
+        actions: 形状 ``(N, 9)`` 的世界系绝对末端动作数组（位置 + 6D 旋转）。
+        options: 包含首尾保留帧上限与静止阈值的导出配置。
+
+    Returns:
+        裁剪后的起止帧索引 ``(start, end)``；未启用裁剪或整段静止时返回 ``(0, N)``。
+    """
+    count = len(actions)
+    if (
+        count == 0
+        or (options.trim_leading_idle_frames is None and options.trim_trailing_idle_frames is None)
+    ):
+        return 0, count
+    translation_m = np.linalg.norm(actions[:, :3] - states[:, 6:9], axis=1)
+    current_rot = quaternion_to_matrix(states[:, 9:13].astype(np.float64))
+    action_rot = rotation_from_6d_rows(actions[:, 3:9].astype(np.float64))
+    trace = np.einsum("nij,nij->n", current_rot, action_rot)
+    rotation_deg = np.degrees(np.arccos(np.clip((trace - 1.0) * 0.5, -1.0, 1.0)))
+    moving = (translation_m > options.idle_translation_threshold_m) | (
+        rotation_deg > options.idle_rotation_threshold_deg
+    )
+    if not np.any(moving):
+        return 0, count
+    first_moving = int(np.argmax(moving))
+    last_moving = count - 1 - int(np.argmax(moving[::-1]))
+    start = (
+        max(0, first_moving - options.trim_leading_idle_frames)
+        if options.trim_leading_idle_frames is not None
+        else 0
+    )
+    end = (
+        min(count, last_moving + 1 + options.trim_trailing_idle_frames)
+        if options.trim_trailing_idle_frames is not None
+        else count
+    )
+    return start, max(start + 1, end)
+
+
+def h264_keyframe_indices(source: Path, max_index: int) -> set[int]:
+    """扫描前 ``max_index + 1`` 个 H.264 packet，返回其中全部关键帧索引。"""
+    keyframes: set[int] = set()
+    packet_index = 0
+    with av.open(str(source), "r") as container:
+        stream = container.streams.video[0]
+        for packet in container.demux(stream):
+            if packet.dts is None:
+                continue
+            if packet.is_keyframe:
+                keyframes.add(packet_index)
+            if packet_index >= max_index:
+                break
+            packet_index += 1
+    return keyframes
+
+
+def align_passthrough_start(episode_path: Path, start_frame: int) -> int:
+    """将 H.264 无损裁剪起点向下对齐到双相机共同的最近关键帧。
+
+    Args:
+        episode_path: 原始 episode 目录，包含 ``global.mp4`` 与 ``wrist.mp4``。
+        start_frame: 目标裁剪起始帧索引。
+
+    Returns:
+        不大于 ``start_frame`` 且在双路视频中均为 IDR 关键帧的最大索引。
+    """
+    if start_frame <= 0:
+        return 0
+    common = h264_keyframe_indices(episode_path / "global.mp4", start_frame) & (
+        h264_keyframe_indices(episode_path / "wrist.mp4", start_frame)
+    )
+    return max(common) if common else 0
+
+
+def video_frame_pairs(
+    path: Path,
+    count: int,
+    start_frame: int = 0,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """逐帧解码双相机视频（支持跳过开头裁剪帧），避免把整个 episode 放入内存。"""
     captures = [cv2.VideoCapture(str(path / f"{name}.mp4")) for name in ("global", "wrist")]
     if not all(capture.isOpened() for capture in captures):
         raise RuntimeError(f"cannot open episode videos: {path}")
     try:
+        for skipped in range(start_frame):
+            if not all(capture.grab() for capture in captures):
+                raise ValueError(f"video ended while skipping frame {skipped}: {path.name}")
         for index in range(count):
             frames = [capture.read() for capture in captures]
             if not all(ok for ok, _ in frames):
-                raise ValueError(f"video ended before action {index}: {path.name}")
+                raise ValueError(f"video ended before action {start_frame + index}: {path.name}")
             global_frame = cv2.cvtColor(frames[0][1], cv2.COLOR_BGR2RGB)
             wrist_frame = cv2.cvtColor(frames[1][1], cv2.COLOR_BGR2RGB)
             yield global_frame, wrist_frame
@@ -342,22 +455,32 @@ def video_frame_pairs(path: Path, count: int) -> Iterator[tuple[np.ndarray, np.n
             capture.release()
 
 
-def remux_h264_frames(source: Path, destination: Path, frame_count: int, fps: int) -> None:
-    """把 H.264 的前 N 个 packet 原样重封装为独立 MP4。
+def remux_h264_frames(
+    source: Path,
+    destination: Path,
+    frame_count: int,
+    fps: int,
+    start_frame: int = 0,
+) -> None:
+    """把 H.264 从 ``start_frame`` 起的 ``frame_count`` 个 packet 原样重封装为独立 MP4。
 
     Args:
         source: raw episode 中的相机 MP4。
         destination: 交给 LeRobot writer 的临时 MP4。
-        frame_count: 与动作对齐的目标帧数；raw 末尾状态帧不会写入。
+        frame_count: 与动作对齐的目标帧数；raw 末尾状态帧及被裁剪帧不会写入。
         fps: 数据集策略频率，用于校验视频时间基。
+        start_frame: 裁剪起始帧索引；非零时该帧必须为 H.264 关键帧。
 
     Raises:
         ValueError: 输入不是项目 passthrough 契约要求的 H.264、无 B 帧视频，
-            或 packet 数不足。
+            起点不是关键帧，或 packet 数不足。
     """
     destination.parent.mkdir(parents=True, exist_ok=True)
     written = 0
+    packet_index = 0
     presentation_ordered = True
+    base_dts: int | None = None
+    base_pts: int | None = None
     with av.open(str(source), "r") as input_video:
         stream = input_video.streams.video[0]
         if stream.codec_context.codec.canonical_name != "h264":
@@ -375,8 +498,20 @@ def remux_h264_frames(source: Path, destination: Path, frame_count: int, fps: in
                 # 跳过没有解码时间戳的 packet，通常是 flush 包或无效包。
                 if packet.dts is None:
                     continue
+                if packet_index < start_frame:
+                    packet_index += 1
+                    continue
                 if written == frame_count:
                     break
+                if written == 0:
+                    if start_frame > 0 and not packet.is_keyframe:
+                        destination.unlink(missing_ok=True)
+                        raise ValueError(
+                            f"video_passthrough trim start_frame={start_frame} is not a keyframe: "
+                            f"{source}"
+                        )
+                    base_dts = packet.dts
+                    base_pts = packet.pts if packet.pts is not None else packet.dts
                 reordered = (
                     packet.pts is not None
                     and previous_pts is not None
@@ -385,9 +520,14 @@ def remux_h264_frames(source: Path, destination: Path, frame_count: int, fps: in
                 if reordered:
                     presentation_ordered = False
                 previous_pts = packet.pts
+                if base_dts:
+                    packet.dts -= base_dts
+                if packet.pts is not None and base_pts:
+                    packet.pts -= base_pts
                 packet.stream = output_stream
                 output_video.mux(packet)
                 written += 1
+                packet_index += 1
     if not presentation_ordered:
         destination.unlink(missing_ok=True)
         raise ValueError(f"video_passthrough requires H.264 without B-frames: {source}")
@@ -411,15 +551,15 @@ class PassthroughEpisodeEncoder:
 
     def finish_episode(self) -> dict[str, tuple[Path, dict[str, np.ndarray]]]:
         """返回临时视频和 raw 统计，归一化由 LeRobot writer 统一完成。"""
-        return {
-            key: (
-                path,
-                self.statistics[key]
-                if self.statistics
-                else compute_video_stats(path, self.frame_count),
-            )
-            for key, path in self.videos.items()
-        }
+        if self.statistics is not None:
+            return {key: (path, self.statistics[key]) for key, path in self.videos.items()}
+        # 裁剪后双路视频并行重算精确统计，缩短整库导出耗时。
+        with ThreadPoolExecutor(max_workers=len(self.videos)) as executor:
+            futures = {
+                key: executor.submit(compute_video_stats, path, self.frame_count)
+                for key, path in self.videos.items()
+            }
+            return {key: (path, futures[key].result()) for key, path in self.videos.items()}
 
     def cancel_episode(self) -> None:
         """兼容 LeRobot 清理接口；文件由 writer 或调用方清理。"""
@@ -453,7 +593,7 @@ def passthrough_episode_buffer(
 ) -> dict[str, Any]:
     """直接构造 LeRobot episode buffer，避免为视频调用逐帧接口。"""
     writer = dataset.writer
-    count = episode.action_count
+    count = len(states)
     buffer = writer._create_episode_buffer()
     buffer["size"] = count
     buffer["task"] = [episode.metadata["instruction"]] * count
@@ -477,9 +617,11 @@ def add_passthrough_episode(
     actions: np.ndarray,
     task_values: dict[str, Any],
     statistics: dict[str, dict[str, np.ndarray]] | None,
+    start_frame: int = 0,
 ) -> None:
     """原样重封装 H.264，仅为统计解码 RGB，再交给 LeRobot writer。"""
     episode_index = dataset.meta.total_episodes
+    frame_count = len(states)
     # 为当前 episode 创建两个临时输出路径
     videos = {
         key: dataset.root / f".passthrough-{episode_index:06d}-{name}" / "episode.mp4"
@@ -491,15 +633,14 @@ def add_passthrough_episode(
             remux_h264_frames(
                 episode.path / f"{name}.mp4",
                 videos[key],
-                episode.action_count,
+                frame_count,
                 dataset.meta.fps,
+                start_frame=start_frame,
             )
         # 临时替换 LeRobot writer 的 encoder
         writer = dataset.writer
         previous_encoder = writer._streaming_encoder
-        writer._streaming_encoder = PassthroughEpisodeEncoder(
-            videos, episode.action_count, statistics
-        )
+        writer._streaming_encoder = PassthroughEpisodeEncoder(videos, frame_count, statistics)
         try:
             dataset.save_episode(
                 passthrough_episode_buffer(dataset, episode, states, actions, task_values),
@@ -527,13 +668,14 @@ def release_encoder_memory() -> None:
         CDLL(None).malloc_trim(0)
 
 
-def add_episode(
-    dataset: Any,
-    episode: EpisodeReader,
-    options: LeRobotExportConfig,
-    show_progress: bool = False,
-) -> None:
-    """批量计算数值特征，并流式送入 LeRobot writer。"""
+def episode_export_data(
+    episode: EpisodeReader, options: LeRobotExportConfig
+) -> tuple[np.ndarray, np.ndarray, slice]:
+    """统一计算视频、状态、动作及监督标签共用的原始帧区间。
+
+    Returns:
+        未裁剪的状态和绝对动作，以及按双相机关键帧对齐后的导出切片。
+    """
     trajectory = episode.trajectory
     count = episode.action_count
     states = np.concatenate(
@@ -546,20 +688,42 @@ def add_episode(
     ).astype(np.float32)
     action_source = episode.metadata["resolved_config"]["policy"]["action_source"]
     actions = build_absolute_actions(episode, source=action_source)
+    start, end = idle_trim_bounds(states, actions, options)
+    if options.video_passthrough and start > 0:
+        start = align_passthrough_start(episode.path, start)
+    return states, actions, slice(start, end)
+
+
+def add_episode(
+    dataset: Any,
+    episode: EpisodeReader,
+    options: LeRobotExportConfig,
+    show_progress: bool = False,
+) -> tuple[int, int]:
+    """向 LeRobot 写入裁剪后的回合，返回同步裁剪阶段标签的源帧半开区间。"""
+    states, actions, frames = episode_export_data(episode, options)
+    start, end = frames.start, frames.stop
+    trimmed = start > 0 or end < len(actions)
+    states = states[frames]
+    actions = actions[frames]
+    kept_count = len(states)
     task_values = task_feature_values(episode.metadata)
     if options.video_passthrough:
+        # 仅在未裁剪时复用原视频 sidecar；裁剪后按实际保留片段重算精确像素统计。
+        stats = None if trimmed else passthrough_statistics(episode)
         add_passthrough_episode(
             dataset,
             episode,
             states,
             actions,
             task_values,
-            passthrough_statistics(episode),
+            stats,
+            start_frame=start,
         )
-        return
+        return start, end
     frames = tqdm(
-        video_frame_pairs(episode.path, count),
-        total=count,
+        video_frame_pairs(episode.path, kept_count, start_frame=start),
+        total=kept_count,
         desc=f"  {episode.path.name}",
         unit="frame",
         leave=False,
@@ -580,6 +744,7 @@ def add_episode(
         dataset.save_episode(parallel_encoding=options.parallel_video_encoding)
     finally:
         release_encoder_memory()
+    return start, end
 
 
 def remove_video_image_tree(destination: Path) -> None:
@@ -691,7 +856,7 @@ def export_lerobot(
             "existing LeRobot dataset is missing meta/phase_index.npz; "
             "run scripts/build_phase_index.py before incremental export"
         )
-    if existing_count:
+    if existing_info is not None and existing_count:
         existing_phase = load_phase_index(phase_index_path(destination))
         if len(existing_phase) != int(existing_info["total_frames"]):
             raise ValueError(
@@ -727,7 +892,7 @@ def export_lerobot(
             episode_number(selected[-1]),
         )
 
-    if options.video_passthrough:
+    if options.video_passthrough and idle_trim_metadata(options) is None:
         for path in pending:
             passthrough_statistics(EpisodeReader(path))
 
@@ -746,8 +911,8 @@ def export_lerobot(
         ):
             episode = EpisodeReader(path)
             phase = phase_values(episode.trajectory)
-            add_episode(dataset, episode, options, show_progress)
-            phase_chunks.append(phase)
+            start, end = add_episode(dataset, episode, options, show_progress)
+            phase_chunks.append(phase[start:end])
             saved.append(path.name)
     finally:
         dataset.finalize()

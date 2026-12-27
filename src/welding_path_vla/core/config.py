@@ -468,6 +468,10 @@ class LeRobotExportConfig:
         video_codec: 新数据集默认使用更注重视频质量的 AV1 编码。
         hub_upload_attempts: Hub 网络连接失败时的总尝试次数。
         hub_retry_wait_s: Hub 网络连接失败后的重试等待时间。
+        trim_leading_idle_frames: 开头连续静止段最多保留的帧数；``None`` 表示不裁剪。
+        trim_trailing_idle_frames: 末尾连续静止段最多保留的帧数；``None`` 表示不裁剪。
+        idle_translation_threshold_m: 判定单步静止的 TCP 平移阈值（米）。
+        idle_rotation_threshold_deg: 判定单步静止的 TCP 旋转角阈值（度）。
     """
 
     incremental: bool = False
@@ -488,6 +492,19 @@ class LeRobotExportConfig:
     video_codec: str = "libsvtav1"
     video_quality: int = 30
     video_preset: str | int | None = "12"
+    trim_leading_idle_frames: int | None = None
+    trim_trailing_idle_frames: int | None = None
+    idle_translation_threshold_m: float = 0.0001
+    idle_rotation_threshold_deg: float = 0.1
+
+    def __post_init__(self) -> None:
+        """校验首尾静止帧裁剪参数均为非负数。"""
+        if self.trim_leading_idle_frames is not None and self.trim_leading_idle_frames < 0:
+            raise ValueError("trim_leading_idle_frames must be nonnegative")
+        if self.trim_trailing_idle_frames is not None and self.trim_trailing_idle_frames < 0:
+            raise ValueError("trim_trailing_idle_frames must be nonnegative")
+        if self.idle_translation_threshold_m < 0 or self.idle_rotation_threshold_deg < 0:
+            raise ValueError("idle trim thresholds must be nonnegative")
 
 
 @dataclass(slots=True)

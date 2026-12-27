@@ -672,3 +672,184 @@ def test_existing_dataset_upload_retries_connection_failure(
 
     assert calls == 3
     assert hub_url == "https://huggingface.co/datasets/test/welding-retry"
+
+
+def write_dwell_episode(
+    root: Path,
+    index: int,
+    leading_idle: int,
+    moving_count: int,
+    trailing_idle: int,
+    *,
+    h264_gop2: bool = False,
+) -> Path:
+    """创建带首尾连续静止段的原始 episode，用于验证静止帧裁剪与关键帧对齐。"""
+    path = root / "episodes" / f"episode_{index:06d}"
+    path.mkdir(parents=True)
+    action_count = leading_idle + moving_count + trailing_idle
+    # 构造首尾静止 + 中间匀速平移的 TCP 轨迹。
+    lead_x = np.zeros(leading_idle)
+    move_x = np.linspace(0.0, 0.002 * moving_count, moving_count + 1)
+    trail_x = np.full(trailing_idle, move_x[-1])
+    xs = np.concatenate([lead_x, move_x, trail_x])
+    positions = np.column_stack((xs, np.zeros((action_count + 1, 2))))
+    quaternions = np.tile([1.0, 0.0, 0.0, 0.0], (action_count + 1, 1))
+    phases = np.array(
+        ["approach"] * leading_idle
+        + ["track"] * moving_count
+        + ["retreat"] * trailing_idle
+    )
+    np.savez_compressed(
+        path / "trajectory.npz",
+        command_delta_pose_seam=np.zeros((action_count, 6)),
+        phase=phases,
+        # 每条命令使用唯一进度，以检测裁剪后的首帧是否仍取原始上一条命令。
+        seam_progress=np.arange(1, action_count + 1) / action_count,
+        joint_position=np.zeros((action_count + 1, 6)),
+        tcp_position=positions,
+        tcp_quaternion_wxyz=quaternions,
+        safe_command_position=positions[1:],
+        safe_command_quaternion_wxyz=quaternions[1:],
+    )
+    metadata = {
+        "dataset_format": "weldpath_raw_v2",
+        "instruction": "Weld along the trimmed seam.",
+        "direction": "forward",
+        "task_parameters": {
+            "direction": "forward",
+            "speed_mps": 0.01,
+            "work_angle_deg": 0.0,
+            "travel_angle_deg": 0.0,
+            "tool_roll_deg": 0.0,
+        },
+        "quality": {"status": "valid_success"},
+        "resolved_config": {
+            "camera": {"height": 24, "width": 32},
+            "timing": {"policy_hz": 20},
+            "policy": {"action_source": "safe_command"},
+        },
+    }
+    (path / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    for name, base in (("global", 20), ("wrist", 80)):
+        if h264_gop2:
+            with av.open(str(path / f"{name}.mp4"), "w") as container:
+                stream = container.add_stream(
+                    "libx264", rate=20, options={"bf": "0", "g": "2", "keyint_min": "2"}
+                )
+                stream.width, stream.height, stream.pix_fmt = 32, 24, "yuv420p"
+                for frame_idx in range(action_count + 1):
+                    frame = av.VideoFrame.from_ndarray(
+                        np.full((24, 32, 3), base + frame_idx * 3, dtype=np.uint8),
+                        format="rgb24",
+                    )
+                    for packet in stream.encode(frame):
+                        container.mux(packet)
+                for packet in stream.encode():
+                    container.mux(packet)
+        else:
+            write_video(path / f"{name}.mp4", action_count + 1, base)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("passthrough", "leading", "trailing", "start", "end"),
+    [(True, 2, 3, 8, 20), (False, 2, 3, 9, 20), (False, None, None, 0, 26)],
+)
+def test_memory_targets_follow_exported_frames(
+    tmp_path: Path,
+    passthrough: bool,
+    leading: int | None,
+    trailing: int | None,
+    start: int,
+    end: int,
+) -> None:
+    """检查共同关键帧回退、精确裁剪和旧版无裁剪三种导出下的原始观测索引。"""
+    source, output = tmp_path / "raw", tmp_path / "lerobot"
+    write_dwell_episode(source, 0, 11, 6, 9, h264_gop2=True)
+    options = LeRobotExportConfig(
+        video_passthrough=passthrough,
+        trim_leading_idle_frames=leading,
+        trim_trailing_idle_frames=trailing,
+    )
+    export_lerobot(source, output, "test/memory", options, action_horizon=4, show_progress=False)
+    subprocess.run(
+        [sys.executable, "scripts/build_memory_targets.py", "--dataset-root", str(output)],
+        check=True,
+    )
+    phase = np.array([0] * 11 + [2] * 6 + [3] * 9)[start:end]
+    with np.load(output / "meta/memory_targets.npz") as targets:
+        np.testing.assert_array_equal(targets["phase"], phase)
+        np.testing.assert_allclose(targets["progress"], np.arange(start, end) / 26)
+        np.testing.assert_array_equal(targets["completion"], phase == 3)
+
+
+def test_export_trims_leading_and_trailing_idle_frames_with_passthrough(tmp_path: Path) -> None:
+    """H.264 无损导出裁剪首尾静止段时应对齐关键帧并保持视频、动作与 phase 严格同步。"""
+    source, output = tmp_path / "raw", tmp_path / "lerobot"
+    episode = write_dwell_episode(
+        source,
+        0,
+        leading_idle=11,
+        moving_count=6,
+        trailing_idle=9,
+        h264_gop2=True,
+    )
+    options = LeRobotExportConfig(
+        video_passthrough=True,
+        trim_leading_idle_frames=2,
+        trim_trailing_idle_frames=3,
+    )
+    export_lerobot(
+        source,
+        output,
+        "test/welding-trim-passthrough",
+        options,
+        action_horizon=4,
+        show_progress=False,
+    )
+
+    # first_moving=11, 11-2=9 为奇数，对齐到 GOP=2 关键帧 start=8（保留 3 帧开头静止），
+    # last_moving=16, end=16+1+3=20（保留 3 帧末尾静止），共 12 帧。
+    info = json.loads((output / "meta/info.json").read_text(encoding="utf-8"))
+    assert info["total_frames"] == 12
+    manifest = json.loads(
+        (output / "meta/welding_path_vla_export.json").read_text(encoding="utf-8")
+    )
+    assert manifest["idle_trim"]["leading_frames"] == 2
+    assert manifest["idle_trim"]["trailing_frames"] == 3
+    with np.load(output / "meta/phase_index.npz", allow_pickle=False) as sidecar:
+        assert sidecar["phase"].tolist() == [0] * 3 + [1] * 6 + [2] * 3
+
+    # 验证导出视频首帧像素对应源视频第 8 帧，且时间戳从 0 开始。
+    exported_global = next((output / "videos/observation.images.global").rglob("*.mp4"))
+    with av.open(str(episode / "global.mp4")) as src_vid:
+        src_frames = [frame.to_ndarray(format="rgb24") for frame in src_vid.decode(video=0)]
+    with av.open(str(exported_global)) as dst_vid:
+        dst_frames = [frame.to_ndarray(format="rgb24") for frame in dst_vid.decode(video=0)]
+    assert len(dst_frames) == 12
+    assert np.allclose(dst_frames[0], src_frames[8], atol=2)
+    assert np.allclose(dst_frames[-1], src_frames[19], atol=2)
+
+
+def test_export_trims_idle_frames_in_encoded_mode(tmp_path: Path) -> None:
+    """标准解码重编码路径裁剪首尾静止段应精确按帧数切分。"""
+    source, output = tmp_path / "raw", tmp_path / "lerobot"
+    write_dwell_episode(source, 0, leading_idle=8, moving_count=4, trailing_idle=6)
+    options = LeRobotExportConfig(
+        video_passthrough=False,
+        trim_leading_idle_frames=2,
+        trim_trailing_idle_frames=2,
+    )
+    export_lerobot(
+        source,
+        output,
+        "test/welding-trim-encoded",
+        options,
+        action_horizon=3,
+        show_progress=False,
+    )
+
+    info = json.loads((output / "meta/info.json").read_text(encoding="utf-8"))
+    assert info["total_frames"] == 8
+    with np.load(output / "meta/phase_index.npz", allow_pickle=False) as sidecar:
+        assert sidecar["phase"].tolist() == [0, 0, 1, 1, 1, 1, 2, 2]
