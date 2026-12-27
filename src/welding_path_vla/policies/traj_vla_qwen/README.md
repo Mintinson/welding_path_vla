@@ -1,5 +1,7 @@
 # Trajectory-VLA Qwen
 
+记忆、分视角路由、腕部控制读出和 FlexRLT 实验见 [MS-VLA 分阶段实验](../../../../docs/ms-vla.md)。
+
 该策略把 MiniVLA 的预对齐 Prismatic 视觉—语言主干与 Trajectory-VLA 的
 Flow Matching 动作生成结合起来，并从现有冻结 DINOv2-L 分叉独立的稠密几何支路。
 Full-Token + Direct Geometry 支持视觉末端 LoRA 和独立任务条件注意力；默认 latent 模式结构如下：
