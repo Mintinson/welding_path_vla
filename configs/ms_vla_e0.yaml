@@ -1,0 +1,33 @@
+includes:
+  - traj_vla_qwen_task_condition_a100.yaml
+
+# 四任务 v3 基线。20 Hz 采样，动作块 1 秒，每次消费 8 帧。
+timing:
+  policy_hz: 20
+policy:
+  action_horizon: 20
+  action_steps: 8
+  action_source: executed
+  welding_prompt_fields: [direction]
+  parameters:
+    use_state_history: true
+    state_history_offsets_s: [-0.4, -0.2, 0.0]
+    gradient_checkpointing_qwen: true
+    gradient_checkpointing_expert: true
+    scheduler_warmup_steps: 1000
+    scheduler_decay_steps: 100000
+
+training:
+  dataset_repo_id: huayan/weldpath_all_v3
+  dataset_root: datasets/lerobot/weldpath_all_v3
+  include_tasks: []
+  output_dir: outputs/train/ms_vla_e0
+  batch_size: 16
+  num_workers: 2
+  steps: 100000
+  eval_split: 0.1
+  eval_steps: 5000
+  max_eval_samples: 0
+  save_freq: 10000
+deployment:
+  include_tasks: [pipe_top, square_tube_corner, trihedral_vertical, path_plate]

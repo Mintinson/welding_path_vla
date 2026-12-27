@@ -106,7 +106,9 @@ def make_policy_config(policy: PolicyConfig, spec: LeRobotPolicySpec) -> Any:
         validate_rtc_training_delay(delay, policy.action_horizon)
         if delay or config_class is rtc_config_class:
             # 保留官方 checkpoint 的主干、精度和特征配置，用新的策略类型承接同一组权重。
-            values = {field.name: getattr(config, field.name) for field in fields(config) if field.init}
+            values = {
+                field.name: getattr(config, field.name) for field in fields(config) if field.init
+            }
             config = rtc_config_class(**values)
         else:
             parameters.pop("rtc_training_max_delay", None)
@@ -350,6 +352,8 @@ def train(policy: PolicyConfig, training: TrainingConfig, spec: LeRobotPolicySpe
 
     from lerobot.scripts.lerobot_train import train as lerobot_train
 
+    from welding_path_vla.policies.traj_vla_qwen.memory_data import decision_windows
+
     config = make_train_config(policy, training, spec)
     accelerator = None
     if spec.explicit_mixed_precision:
@@ -386,6 +390,7 @@ def train(policy: PolicyConfig, training: TrainingConfig, spec: LeRobotPolicySpe
         lerobot_training_log(Path(training.output_dir) / "train.log"),
         synchronized_lerobot_config_validation(config, accelerator),
         lerobot_task_filter(policy),
+        decision_windows(config, training.phase_sampling),
         relative_processor_factory(policy.welding_prompt_fields),
         gpu_image_augmentation(training, image_transforms_config(training.image_aug)),
         phase_balanced_sampler(

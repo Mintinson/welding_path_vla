@@ -1,0 +1,7 @@
+includes:
+  - ms_vla_e1.yaml
+training:
+  output_dir: outputs/train/ms_vla_e3
+policy:
+  parameters:
+    use_view_router: true

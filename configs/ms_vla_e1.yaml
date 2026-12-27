@@ -1,0 +1,14 @@
+includes:
+  - ms_vla_e0.yaml
+policy:
+  parameters:
+    use_task_memory: true
+    memory_tokens: 8
+    memory_dim: 256
+    memory_burn_in: 16
+    memory_unroll: 16
+    memory_loss_weights: [0.1, 0.1, 0.05]
+training:
+  output_dir: outputs/train/ms_vla_e1
+  # 每卡一条序列；16 个监督决策与 E0 的有效帧数对齐，另有 16 个预热决策。
+  batch_size: 1

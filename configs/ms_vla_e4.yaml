@@ -1,0 +1,10 @@
+includes:
+  - ms_vla_e0.yaml
+training:
+  output_dir: outputs/train/ms_vla_e4
+policy:
+  parameters:
+    use_wrist_roi: true
+    use_control_readout: true
+    control_queries: 8
+    control_loss_weight: 0.0
