@@ -256,8 +256,11 @@ class RandomizationConfig:
     max_sampling_attempts: int = 30
     initial_tcp_m: float = 0.0
     recovery_probability: float = 0.0
-    recovery_position_m: float = 0.003
-    recovery_rotation_deg: float = 2.0
+    recovery_position_m: float = 0.004
+    recovery_rotation_deg: float = 3.0
+    recovery_approach_lateral_m: float = 0.016
+    recovery_approach_height_m: float = 0.014
+    recovery_entry_probability: float = 0.40
     work_angle_range_deg: float = 0.0
     travel_angle_range_deg: float = 0.0
     tool_roll_range_deg: float = 0.0
@@ -689,6 +692,15 @@ class AppConfig:
             raise ValueError("scene vectors must contain three values")
         if not 0 <= self.randomization.recovery_probability <= 1:
             raise ValueError("recovery_probability must be in [0, 1]")
+        if not 0 <= self.randomization.recovery_entry_probability <= 1:
+            raise ValueError("recovery_entry_probability must be in [0, 1]")
+        if (
+            self.randomization.recovery_position_m < 0
+            or self.randomization.recovery_rotation_deg < 0
+            or self.randomization.recovery_approach_lateral_m < 0
+            or self.randomization.recovery_approach_height_m < 0
+        ):
+            raise ValueError("recovery randomization magnitudes must be nonnegative")
         if not 0 <= self.randomization.reverse_probability <= 1:
             raise ValueError("reverse_probability must be in [0, 1]")
         task_randomization_ranges = (

@@ -483,3 +483,71 @@ def test_stage_for_task_succeeds_for_every_v3_workpiece() -> None:
             assert not simulation.collision
         finally:
             simulation.close()
+
+
+@pytest.mark.parametrize("config_path", V3_CONFIGS)
+@pytest.mark.parametrize("entry_prob", [0.0, 1.0])
+def test_recovery_pre_align_and_entry_recovery_are_collision_free(
+    config_path: str, entry_prob: float
+) -> None:
+    """四类 v3 任务在起焊预对准（不降 Z 先横移）与入缝纠偏模式下均应连续无碰撞且通过质量门。"""
+    base = AppConfig.load(config_path)
+    base.randomization.recovery_probability = 1.0
+    base.randomization.recovery_entry_probability = entry_prob
+    config = sample_episode_task_config(base, 0)
+    simulation = WeldingEnv(config, seed=77, camera_observations=False, ignore_done=True)
+    try:
+        sample = sample_feasible_trajectory(simulation, config, np.random.default_rng(77))
+        assert sample.recovery is True
+        expected_mode = "entry_recovery" if entry_prob == 1.0 else "pre_align"
+        assert sample.expert.recovery_mode == expected_mode
+        rec_frames = [f for f in sample.expert.frames if f.recovery]
+        assert len(rec_frames) >= 8
+        if expected_mode == "pre_align":
+            # 预对准阶段严格不降 Z（末帧 Z >= 首帧 Z - 0.5 mm），先横移对齐再下探。
+            assert rec_frames[-1].pose.position[2] >= rec_frames[0].pose.position[2] - 0.0005
+
+        phases, cross_track, orientation, progress = [], [], [], []
+        collisions, collision_pairs, ik_residuals, rec_flags = [], [], [], []
+        for frame in sample.expert.frames:
+            _, _, _, info = simulation.step(
+                np.concatenate([frame.pose.position, frame.pose.quaternion_wxyz])
+            )
+            state = simulation.state()
+            phases.append(frame.phase.value)
+            cross_track.append(
+                sample.seam.project(state.tcp.position, frame.seam_progress).distance_m
+            )
+            orientation.append(
+                float(
+                    np.degrees(
+                        np.linalg.norm(
+                            rotation_error(frame.pose.quaternion_wxyz, state.tcp.quaternion_wxyz)
+                        )
+                    )
+                )
+            )
+            progress.append(frame.seam_progress)
+            collisions.append(bool(info["collision"]))
+            collision_pairs.append("|".join(f"{a}:{b}" for a, b in info["collision_pairs"]))
+            ik_residuals.append(float(info["ik_residual_m"]))
+            rec_flags.append(frame.recovery)
+
+        report = report_from_arrays(
+            {
+                "phase": np.asarray(phases),
+                "cross_track_error": np.asarray(cross_track),
+                "orientation_error_deg": np.asarray(orientation),
+                "seam_progress": np.asarray(progress),
+                "collision": np.asarray(collisions),
+                "collision_pairs": np.asarray(collision_pairs),
+                "ik_residual": np.asarray(ik_residuals),
+                "recovery_window": np.asarray(rec_flags),
+            },
+            config.quality,
+            recovery=True,
+        )
+        assert report.valid, report.as_dict()
+        assert report.status.value == "valid_recovery"
+    finally:
+        simulation.close()

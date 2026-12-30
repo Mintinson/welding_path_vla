@@ -43,6 +43,7 @@ class TrajectorySample:
     initial_tcp_offset_m: np.ndarray
     tcp_sampling_attempts: int
     initial_tcp_offset_applied: bool
+    recovery: bool = False
 
 
 def sample_task_config(
@@ -198,6 +199,7 @@ def sample_feasible_trajectory(
     rng: np.random.Generator,
 ) -> TrajectorySample:
     """重采样场景和初态，直到完整专家运动轨迹通过连续 IK 与碰撞预检。"""
+    recovery = bool(rng.random() < config.randomization.recovery_probability)
     last_error: RuntimeError | None = None
     for motion_attempt in range(1, config.randomization.max_sampling_attempts + 1):
         simulation.reset()
@@ -213,7 +215,9 @@ def sample_feasible_trajectory(
             tcp_offset, tcp_attempts, tcp_applied = sample_initial_tcp_offset(
                 simulation, config, rng
             )
-            expert = ExpertTrajectory(config, simulation.tcp_pose(), seam, rng=rng)
+            expert = ExpertTrajectory(
+                config, simulation.tcp_pose(), seam, rng=rng, recovery=recovery
+            )
             joint_trajectory, planning_residual = preflight_trajectory(simulation, expert)
         except RuntimeError as error:
             last_error = error
@@ -231,6 +235,7 @@ def sample_feasible_trajectory(
             tcp_offset,
             tcp_attempts,
             tcp_applied,
+            recovery,
         )
     raise RuntimeError(
         "cannot sample a continuous collision-free trajectory after "

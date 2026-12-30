@@ -71,7 +71,7 @@ def collect_episode(config: AppConfig, episode_index: int, seed: int) -> Path:
     expert = sample.expert
     root = Path(config.collection.dataset_root)
     recorder = EpisodeRecorder(root, episode_index, config)
-    recovery = bool(rng.random() < config.randomization.recovery_probability)
+    recovery = sample.recovery
 
     try:
         state = simulation.state()
@@ -86,36 +86,11 @@ def collect_episode(config: AppConfig, episode_index: int, seed: int) -> Path:
             simulation.images_from_observation(observation),
         )
 
-        # --- 阶段 5: 逐帧跟踪专家轨迹 ---
-        recovery_step = len(expert.frames) // 2  # 恢复扰动施加在轨迹中点
-
+        # --- 阶段 5: 逐帧跟踪专家轨迹（含避障预对准与入缝平滑纠偏帧） ---
         for index, frame in enumerate(expert.frames):
             # 圆弧任务中切向与法向会随进度变化，所有局部量都使用当前焊缝标架。
             seam_frame = seam.sample(frame.seam_progress)
-            seam_tangent = seam_frame.tangent
-            seam_normal = seam_frame.normal
-            seam_binormal = np.cross(seam_normal, seam_tangent)
             seam_rotation = seam_frame.rotation
-
-            # ---- 可选的恢复扰动: 在轨迹中点施加位置/姿态偏移 ----
-            if recovery and index == recovery_step:
-                # 沿法向 + 切向 + 副法向三个方向叠加随机偏移
-                magnitude = config.randomization.recovery_position_m
-                offset = (
-                    seam_normal * rng.uniform(0.5 * magnitude, magnitude)
-                    + seam_tangent * rng.uniform(-0.5 * magnitude, 0.5 * magnitude)
-                    + seam_binormal * rng.uniform(-0.25 * magnitude, 0.25 * magnitude)
-                )
-                # 叠加随机姿态旋转
-                rotation = np.radians(
-                    rng.uniform(
-                        -config.randomization.recovery_rotation_deg,
-                        config.randomization.recovery_rotation_deg,
-                        size=3,
-                    )
-                )
-                simulation.perturb_tcp(offset, rotation)
-                state = simulation.state()
 
             # ---- 计算三种坐标系下的动作增量命令 ----
             # 世界坐标系: 当前位姿 → 目标位姿的 delta pose
@@ -174,7 +149,7 @@ def collect_episode(config: AppConfig, episode_index: int, seed: int) -> Path:
                 ik_residual,
                 bool(collision_pairs),
                 "|".join(f"{first}:{second}" for first, second in collision_pairs),
-                recovery and recovery_step <= index < recovery_step + 10,
+                frame.recovery,
             )
 
             # ---- 记录执行后的状态 (t > 0) ----
@@ -237,6 +212,7 @@ def collect_episode(config: AppConfig, episode_index: int, seed: int) -> Path:
                 "command_delta_pose_seam": "seam",
             },
             "recovery": recovery,
+            "recovery_mode": expert.recovery_mode,
             # 工件最终位姿 (可用于域随机化分析)
             "workpiece_position": simulation.mj_model.body_pos[simulation.workpiece_id].tolist(),
             "workpiece_quaternion_wxyz": simulation.mj_model.body_quat[

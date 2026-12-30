@@ -87,8 +87,11 @@ randomization:
   max_sampling_attempts: 30
   initial_tcp_m: 0.0
   recovery_probability: 0.0
-  recovery_position_m: 0.003
-  recovery_rotation_deg: 2.0
+  recovery_position_m: 0.004
+  recovery_rotation_deg: 3.0
+  recovery_approach_lateral_m: 0.016
+  recovery_approach_height_m: 0.014
+  recovery_entry_probability: 0.40
   work_angle_range_deg: 0.0
   travel_angle_range_deg: 0.0
   tool_roll_range_deg: 0.0
