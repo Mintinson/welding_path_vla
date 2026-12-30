@@ -2,9 +2,10 @@ includes:
   - deploy/smolvla_pipe_top.yaml
 
 policy:
-  checkpoint: outputs/train/smolvla_real_pipe_top_full_eager/checkpoints/030000
+  checkpoint: outputs/train/smolvla_real_pipe_top_laptop_rtc/checkpoints/280000
+  # checkpoint: outputs/train/smolvla_real_pipe_top_laptop/checkpoints/280000
   action_steps: 10
 
 task:
   # 与圆管顶部采集配置的当前方向一致，作为模型的结构化方向条件。
-  direction: reverse
+  direction: forward

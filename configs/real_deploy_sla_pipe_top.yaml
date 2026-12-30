@@ -1,0 +1,15 @@
+includes:
+  - base.yaml
+  - tasks/pipe_top.yaml
+  - policies/sla.yaml
+
+policy:
+  checkpoint: outputs/train/sla_pipe_top_a100_action_expert/27000
+  action_steps: 8
+
+deployment:
+  inference_dtype: bfloat16
+
+task:
+  # 与圆管顶部采集配置的当前方向一致，作为模型的结构化方向条件。
+  direction: reverse

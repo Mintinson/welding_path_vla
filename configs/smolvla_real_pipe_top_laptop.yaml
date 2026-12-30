@@ -13,10 +13,11 @@ policy:
     scheduler_decay_steps: 280000
 
 training:
-  dataset_root: datasets/lerobot/weldpath_pipe_top_calibrated_v2
+  dataset_root: datasets/real/elfin_welding_pipe_top_fix
+  # dataset_root: datasets/lerobot/weldpath_pipe_top_calibrated_v2
   # dataset_repo_id: huayan/elfin_welding_path_v1
   # dataset_root: datasets/real/elfin_welding_pipe_top
-  output_dir: outputs/train/smolvla_real_pipe_top_laptop_sim
+  output_dir: outputs/train/smolvla_real_pipe_top_laptop_rtc
   batch_size: 8
   num_workers: 4
   # 90 个训练回合在 batch 4 下约为一次数据遍历。

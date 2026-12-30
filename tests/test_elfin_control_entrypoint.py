@@ -1453,10 +1453,16 @@ def test_rtc_engine_accepts_numpy_chunks_from_sla_runtime():
     from lerobot.policies.rtc import ActionQueue, LatencyTracker
     from lerobot_robot_welding.rollout import WeldingRTCInferenceEngine
 
-    from welding_path_vla.core.config import TaskConfig
+    from welding_path_vla.core.config import AppConfig
     from welding_path_vla.policies.rtc import make_rtc_config
 
-    task = TaskConfig(task_id="pipe_top", direction="reverse")
+    # 同时校验 real_deploy_sla_pipe_top.yaml 已正确指向 pipe_top 任务与 bfloat16 推理。
+    app = AppConfig.load("configs/real_deploy_sla_pipe_top.yaml")
+    assert app.policy.family == "sla"
+    assert app.deployment.inference_dtype == "bfloat16"
+    assert app.task.task_id == "pipe_top"
+    assert app.task.direction == "reverse"
+
     rtc = make_rtc_config(
         "guided", execution_horizon=15, max_guidance_weight=10.0, prefix_attention_schedule="EXP"
     )
@@ -1481,7 +1487,7 @@ def test_rtc_engine_accepts_numpy_chunks_from_sla_runtime():
             abs_chunk.setflags(write=False)
             return orig, abs_chunk
 
-    robot = SimpleNamespace(cameras={}, task=task, servo=None)
+    robot = SimpleNamespace(cameras={}, task=app.task, servo=None)
     keys = [f"{name}.pos" for name in ABSOLUTE_ACTION_NAMES]
     hw_features = {
         "observation.state": {
@@ -1495,7 +1501,7 @@ def test_rtc_engine_accepts_numpy_chunks_from_sla_runtime():
 
     engine = WeldingRTCInferenceEngine(
         runtime=NumpySLARuntime(),
-        task=task.instruction,
+        task=app.task.instruction,
         robot=robot,
         hw_features=hw_features,
         keys=keys,
