@@ -846,9 +846,7 @@ def test_checkpoint_cli_rtc_requires_checkpoint(monkeypatch, devices):
         command.main()
 
 
-def test_native_rollout_vla_adapter_peft_merges_and_runs_rtc_bf16(
-    monkeypatch, devices, tmp_path
-):
+def test_native_rollout_vla_adapter_peft_merges_and_runs_rtc_bf16(monkeypatch, devices, tmp_path):
     """lerobot-rollout 应能直接加载 PEFT VLA-Adapter、CPU 合并权重并以 bfloat16 跑 RTC。"""
     import torch
     from lerobot.configs import FeatureType, PolicyFeature
@@ -1518,3 +1516,124 @@ def test_rtc_engine_accepts_numpy_chunks_from_sla_runtime():
     engine.infer_once(raw_obs, queue, tracker, 1.0 / 30.0)
     action = engine.get_action(None)
     assert action is not None and action.shape == (9,)
+
+
+def test_rollout_servo_eager_start_avoids_initial_backlog(devices, monkeypatch):
+    """start_servo(fps) 应预先完成 HRIF_StartServo 就绪，避免首拍初始化耗时造成常驻 backlog=1。"""
+    from time import sleep
+
+    from lerobot_robot_welding import ElfinWelding, ElfinWeldingConfig
+
+    cps, _ = devices
+    robot = ElfinWelding(ElfinWeldingConfig(active=True, fps=20))
+    with robot:
+        robot.start_servo(20)
+        # 在首次 send_action 之前，ServoP 已完成初始化并进入 100 Hz 保持循环。
+        assert robot.rollout_servo is not None
+        assert robot.rollout_servo.ready.is_set()
+        assert cps.calls and cps.calls[0] == "start"
+
+        def pose_action(dx_mm: float):
+            pos = robot.reader.base_rotation @ (np.array([-250.0 + dx_mm, 320.0, 200.0]) / 1000.0)
+            pos += robot.reader.base_position
+            return dict(zip(ABSOLUTE_ACTION_NAMES, (*pos, 1, 0, 0, 0, 1, 0), strict=True))
+
+        backlogs: list[int] = []
+        for idx in range(4):
+            robot.send_action(pose_action(float(idx)))
+            sleep(0.05)
+            backlogs.append(robot.rollout_servo.pending_count())
+        assert max(backlogs) == 0
+
+    # 启动阶段控制器报错时，start_servo() 应立即抛出而非阻塞或推迟到 submit()。
+    cps_err = ElfinWelding(ElfinWeldingConfig(active=True, fps=20))
+    monkeypatch.setattr(cps, "HRIF_StartServo", lambda *a, **kw: 20001)
+    with cps_err, pytest.raises(RuntimeError, match="HRIF_StartServo failed"):
+        cps_err.start_servo(20)
+
+
+def test_rtc_engine_event_wakeup_without_polling_delay(monkeypatch):
+    """RTC 后台线程应由 wakeup_event 即时唤醒，而不受兜底超时 RTC_IDLE_SLEEP_S 拖慢。"""
+    from threading import Event
+    from time import perf_counter, sleep
+
+    import lerobot_robot_welding.rollout as rollout_mod
+    import torch
+    from lerobot_robot_welding.rollout import WeldingRTCInferenceEngine
+
+    from welding_path_vla.core.config import TaskConfig
+    from welding_path_vla.policies.rtc import make_rtc_config
+
+    # 将兜底等待超时放大到 5 秒；若仍依赖轮询休眠，下列断言会立即超时失败。
+    monkeypatch.setattr(rollout_mod, "RTC_IDLE_SLEEP_S", 5.0)
+    first_done = Event()
+    second_done = Event()
+    call_count = 0
+
+    class FastRTCRuntime:
+        def runtime_info(self):
+            return {"policy_type": "smolvla", "chunk_size": 10, "rtc_training_max_delay": 0}
+
+        def reset(self):
+            pass
+
+        def predict_rtc_chunk(self, observation, *, prev_abs=None, prev_orig=None, **kwargs):
+            nonlocal call_count
+            del observation, prev_abs, prev_orig, kwargs
+            call_count += 1
+            chunk = torch.tensor([0.3, 0.0, 0.4, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).repeat(10, 1)
+            if call_count == 1:
+                first_done.set()
+            elif call_count >= 2:
+                second_done.set()
+            return chunk.float(), chunk.double()
+
+    rtc = make_rtc_config(
+        "guided", execution_horizon=5, max_guidance_weight=10.0, prefix_attention_schedule="EXP"
+    )
+    robot = SimpleNamespace(cameras={}, task=TaskConfig(), servo=None)
+    keys = [f"{name}.pos" for name in ABSOLUTE_ACTION_NAMES]
+    hw_features = {
+        "observation.state": {
+            "dtype": "float32",
+            "shape": (13,),
+            "names": [f"s{i}" for i in range(13)],
+        }
+    }
+    raw_obs = {f"s{i}": 0.0 for i in range(13)}
+    raw_obs["s9"] = 1.0
+
+    engine = WeldingRTCInferenceEngine(
+        runtime=FastRTCRuntime(),
+        task="weld",
+        robot=robot,
+        hw_features=hw_features,
+        keys=keys,
+        rtc_config=rtc,
+        fps=20.0,
+        queue_threshold=5,
+    )
+    engine.start()
+    try:
+        engine.resume()
+        sleep(0.02)  # 确保工作线程已进入 wakeup_event.wait(5.0) 阻塞态。
+
+        t0 = perf_counter()
+        engine.notify_observation(raw_obs)
+        assert first_done.wait(timeout=0.5)
+        assert perf_counter() - t0 < 0.5
+
+        # 等待队列合并完成（长度 10 > 阈值 5），再消费 5 步触发下一次即时唤醒。
+        assert engine.action_queue is not None
+        deadline = perf_counter() + 0.5
+        while engine.action_queue.qsize() < 10 and perf_counter() < deadline:
+            sleep(0.002)
+        t1 = perf_counter()
+        for _ in range(5):
+            assert engine.get_action(None) is not None
+        assert second_done.wait(timeout=0.5)
+        assert perf_counter() - t1 < 0.5
+    finally:
+        t2 = perf_counter()
+        engine.stop()
+        assert perf_counter() - t2 < 0.5

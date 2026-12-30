@@ -100,23 +100,32 @@ class TCPInterpolation:
 class CPSServo:
     """独立控制会话，复用采集端的基座外参与当前工具标定。"""
 
-    def __init__(self, reader: CPSStateReader) -> None:
+    def __init__(
+        self,
+        reader: CPSStateReader,
+        lookahead_s: float = SERVO_LOOKAHEAD_S,
+        servo_param: float | None = None,
+    ) -> None:
         self.reader = reader
+        self.lookahead_s = float(lookahead_s)
+        # HR6.5.19+ 中 HRIF_StartServo 第 3 参在 0~1 为更新周期(s)，>=1 为刚度增益系数(推荐 8000)。
+        self.servo_param = 1 / SERVO_HZ if servo_param is None else float(servo_param)
         self.active = False
         self.last_euler: np.ndarray | None = None
 
     def start(self) -> None:
-        """启动 ServoP，等待控制器初始化后再发首个目标。"""
+        """启动 ServoP，按不超过前瞻时间一半且上限 12 ms 的短等待完成初始化。"""
         reader = self.reader
         reader.check(
             reader.client.HRIF_StartServo(
-                reader.box_id, reader.rbt_id, 1 / SERVO_HZ, SERVO_LOOKAHEAD_S
+                reader.box_id, reader.rbt_id, self.servo_param, self.lookahead_s
             ),
             "HRIF_StartServo",
         )
         self.last_euler = None
         self.active = True
-        sleep(0.025)
+        # 避免固定 25 ms 等待超过短前瞻时间或 2 个周期，导致首拍前掉出伺服态报 40071。
+        sleep(max(0.0, min(0.012, 0.5 * self.lookahead_s)))
 
     def send_pose(self, target: Pose) -> None:
         """转换为示教器 Base 坐标，在 PushServoP 前检查目标 XYZ。"""
@@ -315,15 +324,23 @@ class RolloutServo:
         self.last_submitted_target: np.ndarray | None = None
         self.last_commanded_pose: np.ndarray | None = None
         self.error: Exception | None = None
+        self.ready = Event()
         self.ending = Event()
         self.thread = Thread(target=self.run, name="elfin-rollout-servo")
+
+    def start(self) -> None:
+        """预先启动 100 Hz 伺服线程并等待 HRIF_StartServo 就绪，避免首拍积压排队。"""
+        if self.thread.ident is None:
+            self.thread.start()
+        self.ready.wait()
+        self.check_error()
 
     def pending_count(self) -> int:
         """返回尚未被 100 Hz 插值线程消费的排队目标数量。"""
         return int(self.targets.qsize())
 
     def submit(self, target: np.ndarray) -> Future[None]:
-        """首个动作到达后才启动伺服，按接收顺序播放目标。"""
+        """按接收顺序提交目标；若尚未显式调用 start() 则在首拍时惰性启动线程。"""
         self.check_error()
         self.last_submitted_target = np.asarray(target, dtype=np.float64).copy()
         self.completion = Future()
@@ -359,10 +376,13 @@ class RolloutServo:
                 return
             self.servo.start()
             started_servo = True
+            self.ready.set()
             segment = None
             completion = None
             started = perf_counter()
             period = 1 / SERVO_HZ
+            # 使用绝对截止时间锁相下发 100 Hz，消除 Linux 睡眠过冲导致的 ~98.4 Hz 拍频漂移。
+            next_tick = started
             next_check = started
             while not self.ending.is_set():
                 tick = perf_counter()
@@ -373,7 +393,8 @@ class RolloutServo:
                 if self.ending.is_set():
                     break
                 finished = None
-                if segment is None or tick - started >= segment.duration:
+                # 1 ms 容差可避免 100 Hz 定时微小提前导致 50 ms 段多延 1 拍（+10 ms）。
+                if segment is None or tick - started >= segment.duration - 1e-3:
                     if segment is not None:
                         last = segment.sample(segment.duration)
                         finished = completion
@@ -394,10 +415,16 @@ class RolloutServo:
                 self.servo.send_pose(absolute_ee_action_to_pose(last))
                 if finished is not None:
                     finished.set_result(None)
-                self.ending.wait(max(0.0, tick + period - perf_counter()))
+                next_tick += period
+                now = perf_counter()
+                if next_tick < now - period:
+                    # 单拍异常卡顿超过 1 个周期时重新锚定，避免连续追赶爆发连发。
+                    next_tick = now
+                self.ending.wait(max(0.0, next_tick - now))
         except Exception as error:
             self.error = error
         finally:
+            self.ready.set()
             try:
                 self.servo.stop(force=self.check_motion is not None and not started_servo)
             except Exception as error:

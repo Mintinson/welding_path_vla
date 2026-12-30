@@ -63,7 +63,7 @@ from .adapter import ElfinWelding, ElfinWeldingConfig
 
 logger = logging.getLogger(__name__)
 
-# RTC 后台线程空闲或队列充足时的轮询间隔（秒）。
+# RTC 后台线程事件等待的兜底超时（秒）；正常运行时由 wakeup_event 即时唤醒。
 RTC_IDLE_SLEEP_S = 0.01
 # RTC 单次瞬时推理异常后的重试退避时间（秒）。
 RTC_ERROR_RETRY_DELAY_S = 0.5
@@ -415,6 +415,7 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         self.policy_active = Event()
         self.compile_warmup_done = Event()
         self.shutdown_event = Event()
+        self.wakeup_event = Event()
         self.rtc_error = Event()
         self.worker_thread: Thread | None = None
         if not self.use_torch_compile:
@@ -436,6 +437,7 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         self.latest_obs = None
         self.telemetry.clear()
         self.shutdown_event.clear()
+        self.wakeup_event.clear()
         self.rtc_error.clear()
         self.worker_thread = Thread(target=self.run_loop, daemon=True, name="WeldingRTCInference")
         self.worker_thread.start()
@@ -444,6 +446,7 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         """通知后台 RTC 线程退出并等待收尾，同时释放远端连接。"""
         self.shutdown_event.set()
         self.policy_active.clear()
+        self.wakeup_event.set()
         if self.worker_thread is not None and self.worker_thread.is_alive():
             self.worker_thread.join(timeout=RTC_JOIN_TIMEOUT_S)
             if self.worker_thread.is_alive():
@@ -458,8 +461,9 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         self.policy_active.clear()
 
     def resume(self) -> None:
-        """恢复后台推理。"""
+        """恢复后台推理并立即唤醒后台线程。"""
         self.policy_active.set()
+        self.wakeup_event.set()
 
     def reset(self) -> None:
         """重置策略、处理器状态及已缓存动作队列。"""
@@ -468,6 +472,7 @@ class WeldingRTCInferenceEngine(InferenceEngine):
             self.telemetry.clear()
             if self.action_queue is not None:
                 self.action_queue.clear()
+        self.wakeup_event.set()
 
     def read_servo_snapshot(
         self,
@@ -653,16 +658,20 @@ class WeldingRTCInferenceEngine(InferenceEngine):
         )
 
     def notify_observation(self, obs: dict) -> None:
-        """缓存主控循环读取的最新硬件观测供后台推理消费。"""
+        """缓存主控循环读取的最新硬件观测，并在条件满足时即时唤醒后台推理线程。"""
         with self.obs_lock:
             self.latest_obs = obs
+        self.wakeup_event.set()
 
     def get_action(self, obs_frame: dict | None) -> torch.Tensor | None:
-        """从动作队列无阻塞弹出下一帧世界系动作，队列为空时返回 ``None``。"""
+        """从动作队列无阻塞弹出下一帧世界系动作；余量跌破阈值时即时唤醒后台线程。"""
         if self.action_queue is None:
             return None
         with self.queue_lock:
             action = self.action_queue.get()
+            should_wake = self.action_queue.qsize() <= self.queue_threshold
+        if should_wake:
+            self.wakeup_event.set()
         if action is None:
             return None
         return action[self.order]
@@ -860,14 +869,18 @@ class WeldingRTCInferenceEngine(InferenceEngine):
             consecutive_errors = 0
 
             while not self.shutdown_event.is_set():
+                # 先清事件再检查条件，避免通知与 wait 交错造成丢唤醒（lost wakeup）。
+                self.wakeup_event.clear()
                 if not self.policy_active.is_set():
-                    sleep(RTC_IDLE_SLEEP_S)
+                    if not self.shutdown_event.is_set():
+                        self.wakeup_event.wait(timeout=RTC_IDLE_SLEEP_S)
                     continue
                 queue = self.action_queue
                 with self.obs_lock:
                     raw_obs = self.latest_obs
                 if queue is None or raw_obs is None or queue.qsize() > self.queue_threshold:
-                    sleep(RTC_IDLE_SLEEP_S)
+                    if not self.shutdown_event.is_set():
+                        self.wakeup_event.wait(timeout=RTC_IDLE_SLEEP_S)
                     continue
 
                 try:

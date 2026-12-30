@@ -315,13 +315,21 @@ class ElfinWelding(Robot):
         )
 
     def start_servo(self, action_hz: float | None = None) -> None:
-        """开启主动控制；提供动作频率时由执行线程插值下发。"""
+        """开启主动控制；提供动作频率时预先启动插值线程并等待 ServoP 就绪。"""
         if self.servo is None or not self.connected:
             raise RuntimeError("请先连接主动控制设备")
         if action_hz is None:
             self.servo.start()
         else:
-            self.rollout_servo = RolloutServo(self.servo, action_hz)
+            rollout_servo = RolloutServo(self.servo, action_hz)
+            try:
+                rollout_servo.start()
+            except BaseException:
+                rollout_servo.ending.set()
+                if rollout_servo.thread.ident is not None:
+                    rollout_servo.thread.join()
+                raise
+            self.rollout_servo = rollout_servo
 
     def wait_for_actions(self) -> None:
         """等到已提交的最后一个动作完成，供有限时长测试收尾。"""
