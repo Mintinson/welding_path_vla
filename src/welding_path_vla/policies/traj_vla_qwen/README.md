@@ -1,6 +1,8 @@
 # Trajectory-VLA Qwen
 
-记忆、分视角路由、腕部控制读出和 FlexRLT 实验见 [MS-VLA 分阶段实验](../../../../docs/ms-vla.md)。
+当前 E5 采用非对称视觉编码。Qwen 读取全局 64 个、腕部 256 个视觉 token。几何分支保留两路完整网格，336 × 336 的腕部 ROI 另外提供 576 个局部位置。双相机的视觉末端分开训练 LoRA，腕部全图和局部图共享腕部 DINO 适配器。下文的 Full-Token 和 latent 结构是其他配置。
+
+参见 [MS-VLA 架构说明](../../../../docs/ms-vla-architecture.md)、[可编辑架构图](../../../../docs/ms-vla-network.drawio) 和 [双卡训练命令](../../../../docs/ms-vla.md)。
 
 该策略把 MiniVLA 的预对齐 Prismatic 视觉—语言主干与 Trajectory-VLA 的
 Flow Matching 动作生成结合起来，并从现有冻结 DINOv2-L 分叉独立的稠密几何支路。
@@ -861,6 +863,11 @@ episode 起始不足的历史和超过预期间隔两倍的时间断层标为无
 相对动作的 TCP 锚点、状态统计和动作统计保持当前帧契约。历史配置随 processor 和模型
 checkpoint 保存，新增编码器纳入 PEFT 保存；训练、恢复、离线评估和部署共用这一契约。
 `use_state_history` 默认关闭，关闭时不创建新参数，已有配置和 checkpoint 使用原路径。
+
+启用历史后可设置 `state_history_dropout`（默认 0，范围 0 到 1）。训练前向时按样本
+随机将整个运动向量置零，不缩放保留值。启用记忆时，每个窗口的预热和监督段共享
+一次采样。当前位姿、动作锚点及原始 batch 不变。评测和部署关闭随机屏蔽。
+20 Hz 的 E0 对照和 T3 接管测试见 [MS-VLA 训练说明](../../../../docs/ms-vla.md)。
 
 本配置新增参数为 241,024 个，标准双相机 prefix 从 673 增至 674 token；视觉前向次数不变。
 这是低计算增量的状态分支，不能保证改善视觉定位误差，也不能单凭它检测焊缝偏离。

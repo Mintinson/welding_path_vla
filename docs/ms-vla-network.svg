@@ -1,0 +1,386 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" width="2240" height="1760" viewBox="0 0 2240 1760" role="img">
+  <title>MS-VLA 焊接轨迹策略网络</title>
+  <desc>上方是 E5 多模态观测、记忆、动作生成和执行。下方显示监督训练与可选的 FlexRLT 仿真训练。</desc>
+  <rect width="2240" height="1760" fill="#FFFFFF" />
+  <g data-module="title">
+    <polyline points="65,39 97,29 129,39 97,49 65,39" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#2B5FC1" stroke-width="5" fill="none" />
+    <polyline points="65,56 97,46 129,56 97,66 65,56" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="5" fill="none" />
+    <polyline points="65,73 97,63 129,73 97,83 65,73" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#7045B2" stroke-width="5" fill="none" />
+    <text x="156" y="76.34" text-anchor="start" font-size="53" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">MS-VLA</text>
+    <text x="393" y="72.69" text-anchor="start" font-size="43" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">焊接轨迹策略网络</text>
+    <rect x="783" y="32" width="2" height="51" rx="0" stroke="none" stroke-width="0" fill="#D8E3EB" />
+    <text x="811" y="65.86" text-anchor="start" font-size="27" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">E5  非对称视觉编码</text>
+    <polyline points="1270,56 1327.32,56.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#465F78" stroke-width="3.3" fill="none" />
+    <polygon points="1322.0,50.0 1336,56 1322.0,62.0" fill="#465F78" />
+    <text x="1352" y="63.39" text-anchor="start" font-size="23" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">前向数据流</text>
+    <polyline points="1495,56 1552.32,56.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10 8" stroke="#7045B2" stroke-width="3.3" fill="none" />
+    <polygon points="1547.0,50.0 1561,56 1547.0,62.0" fill="#7045B2" />
+    <text x="1577" y="63.39" text-anchor="start" font-size="23" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">状态与迭代反馈</text>
+    <polyline points="1800,56 1857.32,56.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10 8" stroke="#AD3963" stroke-width="3.3" fill="none" />
+    <polygon points="1852.0,50.0 1866,56 1852.0,62.0" fill="#AD3963" />
+    <text x="1882" y="63.39" text-anchor="start" font-size="23" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">训练与评价</text>
+    <rect x="64" y="111" width="2112" height="2" rx="0" stroke="none" stroke-width="0" fill="#D8E3EB" />
+  </g>
+  <g data-module="vision">
+    <rect x="64" y="150" width="606" height="136" rx="18" stroke="#AFCBF4" stroke-width="2" fill="#EBF3FF" />
+    <rect x="92" y="198" width="62" height="44" rx="7" stroke="#2B5FC1" stroke-width="3" fill="#EBF3FF" />
+    <rect x="105" y="190" width="27" height="11" rx="3" stroke="none" stroke-width="0" fill="#2B5FC1" />
+    <ellipse cx="123.0" cy="220.0" rx="14.0" ry="14.0" stroke="#2B5FC1" stroke-width="3" fill="#FFFFFF" />
+    <ellipse cx="123.0" cy="220.0" rx="6.0" ry="6.0" stroke="none" stroke-width="2" fill="#2B5FC1" />
+    <ellipse cx="145.0" cy="207.0" rx="2.6" ry="2.6" stroke="none" stroke-width="2" fill="#2B5FC1" />
+    <text x="184" y="188.85" text-anchor="start" font-size="27" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">全局与腕部全图  ·  224 × 224</text>
+    <text x="184" y="230.03" text-anchor="start" font-size="22" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">共享 DINOv2-L + SigLIP</text>
+    <text x="184" y="266.3" text-anchor="start" font-size="20" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">末端 4 个块按视角分别训练 LoRA</text>
+  </g>
+  <g data-module="sensors">
+    <rect x="730" y="150" width="792" height="136" rx="18" stroke="#AFCBF4" stroke-width="2" fill="#EBF3FF" />
+    <rect x="756" y="192" width="54" height="42" rx="6" stroke="#2B5FC1" stroke-width="2.6" fill="#EBF3FF" />
+    <rect x="766" y="201" width="32" height="3" rx="1" stroke="none" stroke-width="0" fill="#2B5FC1" />
+    <rect x="766" y="211" width="26" height="3" rx="1" stroke="none" stroke-width="0" fill="#2B5FC1" />
+    <rect x="766" y="221" width="18" height="3" rx="1" stroke="none" stroke-width="0" fill="#2B5FC1" />
+    <polyline points="768,233 768,246 781,233" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#2B5FC1" stroke-width="2.5" fill="none" />
+    <text x="832" y="201.85" text-anchor="start" font-size="27" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">任务指令 + 方向</text>
+    <text x="832" y="246.66" text-anchor="start" font-size="21" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">Qwen 分词  ·  最多 160</text>
+    <rect x="1091" y="174" width="2" height="88" rx="0" stroke="none" stroke-width="0" fill="#AFCBF4" />
+    <rect x="1118" y="239" width="56" height="7" rx="3" stroke="none" stroke-width="0" fill="#2B5FC1" />
+    <polyline points="1133,237 1148,211 1130,195 1168,195 1178,207" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#2B5FC1" stroke-width="7" fill="none" />
+    <ellipse cx="1133.0" cy="235.0" rx="6.0" ry="6.0" stroke="#2B5FC1" stroke-width="3" fill="#FFFFFF" />
+    <ellipse cx="1148.0" cy="211.0" rx="6.0" ry="6.0" stroke="#2B5FC1" stroke-width="3" fill="#FFFFFF" />
+    <ellipse cx="1130.0" cy="195.0" rx="6.0" ry="6.0" stroke="#2B5FC1" stroke-width="3" fill="#FFFFFF" />
+    <ellipse cx="1168.0" cy="195.0" rx="6.0" ry="6.0" stroke="#2B5FC1" stroke-width="3" fill="#FFFFFF" />
+    <text x="1200" y="201.85" text-anchor="start" font-size="27" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">当前状态 + 短时运动</text>
+    <text x="1200" y="246.66" text-anchor="start" font-size="21" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">13 维 + 34 维  ·  最近 0.4 s</text>
+  </g>
+  <g data-module="wrist">
+    <rect x="1582" y="150" width="594" height="136" rx="18" stroke="#A4DCD2" stroke-width="2" fill="#E3F6F1" />
+    <polyline points="1629,189 1613,189 1613,205" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="3.5" fill="none" />
+    <polyline points="1655,189 1671,189 1671,205" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="3.5" fill="none" />
+    <polyline points="1655,247 1671,247 1671,231" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="3.5" fill="none" />
+    <polyline points="1629,247 1613,247 1613,231" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="3.5" fill="none" />
+    <rect x="1625" y="201" width="34" height="34" rx="4" stroke="#007D79" stroke-width="1.8" fill="#A4DCD2" />
+    <polyline points="1627,223 1639,221 1645,213 1657,212" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="3" fill="none" />
+    <text x="1701" y="188.85" text-anchor="start" font-size="27" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">腕部原图 ROI  ·  336 × 336</text>
+    <text x="1701" y="230.03" text-anchor="start" font-size="22" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">固定裁剪 256 × 256 后缩放</text>
+    <text x="1701" y="266.3" text-anchor="start" font-size="20" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">复用腕部 DINO 和腕部 LoRA</text>
+  </g>
+  <g data-module="geo">
+    <rect x="64" y="356" width="436" height="318" rx="18" stroke="#A4DCD2" stroke-width="2" fill="#FFFFFF" />
+    <rect x="88" y="379" width="132" height="36" rx="9" stroke="none" stroke-width="0" fill="#E3F6F1" />
+    <text x="154.0" y="404.03" text-anchor="middle" font-size="22" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">几何路径</text>
+    <ellipse cx="452.0" cy="398.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#007D79" />
+    <text x="452" y="403.94" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">G</text>
+    <rect x="129" y="453" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#A4DCD2" />
+    <rect x="145" y="453" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#A4DCD2" />
+    <rect x="161" y="453" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#007D79" />
+    <rect x="129" y="469" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#A4DCD2" />
+    <rect x="145" y="469" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#007D79" />
+    <rect x="161" y="469" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#A4DCD2" />
+    <rect x="129" y="485" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#A4DCD2" />
+    <rect x="145" y="485" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#007D79" />
+    <rect x="161" y="485" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#A4DCD2" />
+    <rect x="204" y="453" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#A4DCD2" />
+    <rect x="220" y="453" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#A4DCD2" />
+    <rect x="236" y="453" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#007D79" />
+    <rect x="204" y="469" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#A4DCD2" />
+    <rect x="220" y="469" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#007D79" />
+    <rect x="236" y="469" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#A4DCD2" />
+    <rect x="204" y="485" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#A4DCD2" />
+    <rect x="220" y="485" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#007D79" />
+    <rect x="236" y="485" width="13" height="13" rx="2" stroke="none" stroke-width="0" fill="#A4DCD2" />
+    <text x="274" y="483.12" text-anchor="start" font-size="25" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">2 × 256 块</text>
+    <text x="282" y="558.59" text-anchor="middle" font-size="29" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">DINO 稠密几何编码</text>
+    <text x="282" y="601.39" text-anchor="middle" font-size="23" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">二维坐标 + 相机身份编码</text>
+    <text x="282" y="644.03" text-anchor="middle" font-size="22" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">512 × 672  ·  保留空间位置</text>
+  </g>
+  <g data-module="qwen">
+    <rect x="550" y="356" width="510" height="318" rx="18" stroke="#AFCBF4" stroke-width="2" fill="#FFFFFF" />
+    <rect x="574" y="379" width="132" height="36" rx="9" stroke="none" stroke-width="0" fill="#EBF3FF" />
+    <text x="640.0" y="404.03" text-anchor="middle" font-size="22" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">语义路径</text>
+    <rect x="723" y="379" width="305" height="36" rx="9" stroke="none" stroke-width="0" fill="#EBF3FF" />
+    <text x="875.5" y="402.94" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">Prismatic 投影前分路处理</text>
+    <rect x="577" y="437" width="200" height="36" rx="9" stroke="none" stroke-width="0" fill="#EBF3FF" />
+    <text x="677.0" y="461.67" text-anchor="middle" font-size="21" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">全局 256 → 64</text>
+    <rect x="789" y="437" width="244" height="36" rx="9" stroke="none" stroke-width="0" fill="#E3F6F1" />
+    <text x="911.0" y="461.67" text-anchor="middle" font-size="21" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">腕部保留 256</text>
+    <text x="805" y="516.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">320 个视觉 token + 文本 + 状态 + 运动</text>
+    <polyline points="805,535 805.0,553.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#2B5FC1" stroke-width="3" fill="none" />
+    <polygon points="811.0,548.0 805,562 799.0,548.0" fill="#2B5FC1" />
+    <rect x="577" y="570" width="456" height="84" rx="10" stroke="none" stroke-width="0" fill="#EBF3FF" />
+    <text x="805" y="603.49" text-anchor="middle" font-size="26" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">Qwen2.5-0.5B 上下文流</text>
+    <text x="805" y="639.66" text-anchor="middle" font-size="21" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">前 16 层  ·  宽度 896  ·  冻结</text>
+  </g>
+  <g data-module="summary">
+    <rect x="1110" y="356" width="450" height="112" rx="18" stroke="#CDB9F0" stroke-width="2" fill="#F3EEFD" />
+    <text x="1335" y="399.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#7045B2">五类观测摘要</text>
+    <text x="1335" y="438.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">双路 DINO、语言、状态、运动</text>
+  </g>
+  <g data-module="memory">
+    <rect x="1110" y="520" width="450" height="154" rx="18" stroke="#CDB9F0" stroke-width="2" fill="#FFFFFF" />
+    <ellipse cx="1146.0" cy="557.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#7045B2" />
+    <text x="1146" y="562.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">M</text>
+    <text x="1345" y="566.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#7045B2">门控任务记忆</text>
+    <text x="1335" y="611.39" text-anchor="middle" font-size="23" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">8 × 256 维记忆  →  256 维读出</text>
+    <text x="1335" y="651.66" text-anchor="middle" font-size="21" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">每次新决策更新一次</text>
+  </g>
+  <g data-module="local">
+    <rect x="1620" y="356" width="556" height="112" rx="18" stroke="#A4DCD2" stroke-width="2" fill="#FFFFFF" />
+    <ellipse cx="1657.0" cy="397.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#007D79" />
+    <text x="1657" y="402.94" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">R</text>
+    <text x="1898" y="399.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">局部网格  ·  24 × 24 = 576</text>
+    <text x="1898" y="438.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">语言与记忆引导 8 × 512 维控制查询</text>
+  </g>
+  <g data-module="control">
+    <rect x="1620" y="520" width="556" height="154" rx="18" stroke="#A4DCD2" stroke-width="2" fill="#FFFFFF" />
+    <ellipse cx="1657.0" cy="557.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#007D79" />
+    <text x="1657" y="562.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">C</text>
+    <text x="1898" y="565.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">512 维控制特征</text>
+    <rect x="1640" y="581" width="125" height="36" rx="9" stroke="none" stroke-width="0" fill="#EBF3FF" />
+    <text x="1702.5" y="605.3" text-anchor="middle" font-size="20" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">观测 128</text>
+    <rect x="1772" y="581" width="129" height="36" rx="9" stroke="none" stroke-width="0" fill="#F3EEFD" />
+    <text x="1836.5" y="605.3" text-anchor="middle" font-size="20" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#7045B2">记忆 128</text>
+    <rect x="1908" y="581" width="248" height="36" rx="9" stroke="none" stroke-width="0" fill="#E3F6F1" />
+    <text x="2032.0" y="605.3" text-anchor="middle" font-size="20" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">腕部局部 256</text>
+    <text x="1898" y="651.66" text-anchor="middle" font-size="21" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">投影至 672 维，注入所有动作位置</text>
+  </g>
+  <g data-module="expertpanel">
+    <rect x="64" y="750" width="1496" height="422" rx="24" stroke="#B6CBE3" stroke-width="2" fill="#F2F6FC" />
+    <text x="109" y="799.22" text-anchor="start" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">交织式动作专家</text>
+    <text x="385" y="799.03" text-anchor="start" font-size="22" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">16 层  ·  宽度 672  ·  SA 与 CA 交替 8 组</text>
+  </g>
+  <g data-module="geokv">
+    <rect x="103" y="840" width="390" height="119" rx="18" stroke="#A4DCD2" stroke-width="2" fill="#FFFFFF" />
+    <ellipse cx="136.0" cy="872.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#007D79" />
+    <text x="136" y="877.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">G</text>
+    <text x="298" y="888.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">分视角注意力</text>
+    <text x="298" y="927.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">全局、腕部各自归一化</text>
+  </g>
+  <g data-module="sa">
+    <rect x="550" y="840" width="510" height="119" rx="18" stroke="#122C45" stroke-width="2" fill="#122C45" />
+    <text x="805" y="887.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">SA   联合自注意力</text>
+    <text x="805" y="931.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#D6E9F9">读取上下文、当前及更早的动作</text>
+  </g>
+  <g data-module="router">
+    <rect x="1110" y="840" width="411" height="119" rx="18" stroke="#CDB9F0" stroke-width="2" fill="#FFFFFF" />
+    <text x="1315" y="888.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#7045B2">逐动作视角路由</text>
+    <text x="1315" y="927.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">动作隐状态 + 语言 + 记忆</text>
+  </g>
+  <g data-module="ca">
+    <rect x="103" y="1020" width="1418" height="114" rx="14" stroke="#BED1E5" stroke-width="2" fill="#FFFFFF" />
+    <rect x="103" y="1020" width="295" height="114" rx="14" stroke="none" stroke-width="0" fill="#2B5FC1" />
+    <text x="250" y="1066.49" text-anchor="middle" font-size="26" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">CA   交叉注意力</text>
+    <text x="250" y="1108.66" text-anchor="middle" font-size="21" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#E0EEFF">三路相加后投影</text>
+    <text x="568" y="1065.12" text-anchor="middle" font-size="25" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">加权几何</text>
+    <text x="568" y="1107.66" text-anchor="middle" font-size="21" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">全局与腕部按权重融合</text>
+    <text x="944" y="1065.12" text-anchor="middle" font-size="25" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">独立任务条件</text>
+    <text x="944" y="1107.66" text-anchor="middle" font-size="21" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">文本、状态和运动</text>
+    <text x="1327" y="1065.12" text-anchor="middle" font-size="25" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">局部几何</text>
+    <text x="1327" y="1107.66" text-anchor="middle" font-size="21" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">门控读取 576 个局部块</text>
+    <text x="748" y="1089.41" text-anchor="middle" font-size="34" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#62788D">+</text>
+    <text x="1130" y="1089.41" text-anchor="middle" font-size="34" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#62788D">+</text>
+    <ellipse cx="1210.0" cy="1057.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#007D79" />
+    <text x="1210" y="1062.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">R</text>
+  </g>
+  <g data-module="noise">
+    <rect x="1620" y="750" width="509" height="209" rx="18" stroke="#F2C499" stroke-width="2" fill="#FFF2E4" />
+    <text x="1874" y="800.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#AB4C15">流匹配  ·  动作与时间编码</text>
+    <text x="1874" y="862.49" text-anchor="middle" font-size="26" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">带噪动作块 + 去噪时刻 t</text>
+    <text x="1874" y="905.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">拼接时间编码，融合控制特征</text>
+    <text x="1874" y="941.66" text-anchor="middle" font-size="21" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#AB4C15">20 个动作 token × 672 维</text>
+  </g>
+  <g data-module="velocity">
+    <rect x="1620" y="1020" width="509" height="152" rx="18" stroke="#F2C499" stroke-width="2" fill="#FFF2E4" />
+    <ellipse cx="1655.0" cy="1055.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#AB4C15" />
+    <text x="1655" y="1060.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">V</text>
+    <text x="1874" y="1065.49" text-anchor="middle" font-size="26" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#AB4C15">速度场预测与欧拉积分</text>
+    <text x="1874" y="1109.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">从高斯噪声开始  ·  t 从 1 到 0</text>
+    <text x="1874" y="1151.03" text-anchor="middle" font-size="22" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">整块更新 10 轮  ·  复用 KV 缓存</text>
+  </g>
+  <g data-module="chunk">
+    <rect x="1620" y="1230" width="509" height="119" rx="18" stroke="#AB4C15" stroke-width="2" fill="#AB4C15" />
+    <text x="1875" y="1276.59" text-anchor="middle" font-size="29" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">20 × 9  相对动作块</text>
+    <text x="1875" y="1321.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFF2E4">3 维平移 + 6 维旋转  ·  约 1 s</text>
+  </g>
+  <g data-module="decode">
+    <rect x="1092" y="1230" width="468" height="119" rx="18" stroke="#F2C499" stroke-width="2" fill="#FFFFFF" />
+    <text x="1326" y="1277.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#AB4C15">还原世界系目标</text>
+    <text x="1326" y="1316.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">反归一化  ·  共享当前 TCP 锚点</text>
+  </g>
+  <g data-module="execute">
+    <rect x="560" y="1230" width="472" height="119" rx="18" stroke="#F2C499" stroke-width="2" fill="#FFFFFF" />
+    <text x="796" y="1274.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">执行前 8 步</text>
+    <rect x="611.0" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#AB4C15" />
+    <rect x="629.7" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#AB4C15" />
+    <rect x="648.4" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#AB4C15" />
+    <rect x="667.1" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#AB4C15" />
+    <rect x="685.8" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#AB4C15" />
+    <rect x="704.5" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#AB4C15" />
+    <rect x="723.2" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#AB4C15" />
+    <rect x="741.9" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#AB4C15" />
+    <rect x="760.6" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#F6D6BA" />
+    <rect x="779.3" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#F6D6BA" />
+    <rect x="798.0" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#F6D6BA" />
+    <rect x="816.7" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#F6D6BA" />
+    <rect x="835.4" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#F6D6BA" />
+    <rect x="854.1" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#F6D6BA" />
+    <rect x="872.8" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#F6D6BA" />
+    <rect x="891.5" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#F6D6BA" />
+    <rect x="910.2" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#F6D6BA" />
+    <rect x="928.9" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#F6D6BA" />
+    <rect x="947.5999999999999" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#F6D6BA" />
+    <rect x="966.3" y="1303" width="14" height="21" rx="3" stroke="none" stroke-width="0" fill="#F6D6BA" />
+  </g>
+  <g data-module="next">
+    <rect x="64" y="1230" width="436" height="119" rx="18" stroke="#AFCBF4" stroke-width="2" fill="#EBF3FF" />
+    <text x="282" y="1277.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">再次观测</text>
+    <text x="282" y="1316.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">20 Hz 采样  ·  约 0.4 s 后再决策</text>
+  </g>
+  <polyline points="282,286 282.0,347.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="3.2" fill="none" />
+  <polygon points="288.0,342.0 282,356 276.0,342.0" fill="#007D79" />
+  <polyline points="608,286 608.0,347.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#2B5FC1" stroke-width="3.2" fill="none" />
+  <polygon points="614.0,342.0 608,356 602.0,342.0" fill="#2B5FC1" />
+  <polyline points="890,286 890.0,347.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#2B5FC1" stroke-width="3.2" fill="none" />
+  <polygon points="896.0,342.0 890,356 884.0,342.0" fill="#2B5FC1" />
+  <polyline points="1446,286 1446.0,347.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#7045B2" stroke-width="3.2" fill="none" />
+  <polygon points="1452.0,342.0 1446,356 1440.0,342.0" fill="#7045B2" />
+  <polyline points="649,286 649,321 1206,321 1206.0,347.32" fill="none" stroke="#FFFFFF" stroke-width="11" stroke-linejoin="round" />
+  <polyline points="649,286 649,321 1206,321 1206.0,347.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#7045B2" stroke-width="3.2" fill="none" />
+  <polygon points="1212.0,342.0 1206,356 1200.0,342.0" fill="#7045B2" />
+  <polyline points="1898,286 1898.0,347.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="3.2" fill="none" />
+  <polygon points="1904.0,342.0 1898,356 1892.0,342.0" fill="#007D79" />
+  <polyline points="1450,468 1450,500 1708,500 1708.0,511.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="3.2" fill="none" />
+  <polygon points="1714.0,506.0 1708,520 1702.0,506.0" fill="#007D79" />
+  <polyline points="1335,468 1335.0,511.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#7045B2" stroke-width="3.2" fill="none" />
+  <polygon points="1341.0,506.0 1335,520 1329.0,506.0" fill="#7045B2" />
+  <polyline points="1898,468 1898.0,511.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="3.2" fill="none" />
+  <polygon points="1904.0,506.0 1898,520 1892.0,506.0" fill="#007D79" />
+  <polyline points="1560,597 1611.32,597.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#7045B2" stroke-width="3.2" fill="none" />
+  <polygon points="1606.0,591.0 1620,597 1606.0,603.0" fill="#7045B2" />
+  <polyline points="1110,631 1085,631 1085,493 1175,493 1175.0,511.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10 8" stroke="#7045B2" stroke-width="3.0" fill="none" />
+  <polygon points="1181.0,506.0 1175,520 1169.0,506.0" fill="#7045B2" />
+  <polyline points="1497,520 1497,483 1600,483 1600,413 1611.32,413.0" fill="none" stroke="#FFFFFF" stroke-width="11" stroke-linejoin="round" />
+  <polyline points="1497,520 1497,483 1600,483 1600,413 1611.32,413.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#7045B2" stroke-width="3.2" fill="none" />
+  <polygon points="1606.0,407.0 1620,413 1606.0,419.0" fill="#7045B2" />
+  <polyline points="282,674 282,711 84,711 84,899 94.32,899.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="3.2" fill="none" />
+  <polygon points="89.0,893.0 103,899 89.0,905.0" fill="#007D79" />
+  <polyline points="915,674 915.0,831.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#2B5FC1" stroke-width="3.2" fill="none" />
+  <polygon points="921.0,826.0 915,840 909.0,826.0" fill="#2B5FC1" />
+  <polyline points="1315,674 1315.0,831.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#7045B2" stroke-width="3.2" fill="none" />
+  <polygon points="1321.0,826.0 1315,840 1309.0,826.0" fill="#7045B2" />
+  <polyline points="1874,674 1874.0,741.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="3.2" fill="none" />
+  <polygon points="1880.0,736.0 1874,750 1868.0,736.0" fill="#007D79" />
+  <polyline points="1620,809 1015,809 1015.0,831.32" fill="none" stroke="#FFFFFF" stroke-width="11" stroke-linejoin="round" />
+  <polyline points="1620,809 1015,809 1015.0,831.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#AB4C15" stroke-width="3.2" fill="none" />
+  <polygon points="1021.0,826.0 1015,840 1009.0,826.0" fill="#AB4C15" />
+  <polyline points="550,899 501.68,899.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#465F78" stroke-width="3.2" fill="none" />
+  <polygon points="507.0,905.0 493,899 507.0,893.0" fill="#465F78" />
+  <polyline points="1060,899 1101.32,899.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#465F78" stroke-width="3.2" fill="none" />
+  <polygon points="1096.0,893.0 1110,899 1096.0,905.0" fill="#465F78" />
+  <polyline points="297,959 297,986 480,986 480.0,1011.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#007D79" stroke-width="3.2" fill="none" />
+  <polygon points="486.0,1006.0 480,1020 474.0,1006.0" fill="#007D79" />
+  <polyline points="925,959 925.0,1011.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#2B5FC1" stroke-width="3.2" fill="none" />
+  <polygon points="931.0,1006.0 925,1020 919.0,1006.0" fill="#2B5FC1" />
+  <polyline points="1315,959 1315,986 661,986 661.0,1011.32" fill="none" stroke="#FFFFFF" stroke-width="11" stroke-linejoin="round" />
+  <polyline points="1315,959 1315,986 661,986 661.0,1011.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#7045B2" stroke-width="3.2" fill="none" />
+  <polygon points="667.0,1006.0 661,1020 655.0,1006.0" fill="#7045B2" />
+  <polyline points="1521,1077 1611.32,1077.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#AB4C15" stroke-width="3.2" fill="none" />
+  <polygon points="1606.0,1071.0 1620,1077 1606.0,1083.0" fill="#AB4C15" />
+  <g data-module="routerWeight">
+    <rect x="1054" y="970" width="149" height="32" rx="0" stroke="none" stroke-width="0" fill="#F2F6FC" />
+    <text x="1128" y="992.3" text-anchor="middle" font-size="20" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#7045B2">双视角权重</text>
+  </g>
+  <polyline points="2129,1101 2171,1101 2171,855 2137.68,855.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10 8" stroke="#7045B2" stroke-width="3.2" fill="none" />
+  <polygon points="2143.0,861.0 2129,855 2143.0,849.0" fill="#7045B2" />
+  <g data-module="noiseNote">
+    <rect x="1193" y="792" width="104" height="33" rx="0" stroke="none" stroke-width="0" fill="#F2F6FC" />
+    <text x="1245" y="814.3" text-anchor="middle" font-size="20" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#AB4C15">动作输入</text>
+  </g>
+  <polyline points="1874,1172 1874.0,1221.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#AB4C15" stroke-width="3.2" fill="none" />
+  <polygon points="1880.0,1216.0 1874,1230 1868.0,1216.0" fill="#AB4C15" />
+  <polyline points="1620,1290 1568.68,1290.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#AB4C15" stroke-width="3.2" fill="none" />
+  <polygon points="1574.0,1296.0 1560,1290 1574.0,1284.0" fill="#AB4C15" />
+  <polyline points="1092,1290 1040.68,1290.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#AB4C15" stroke-width="3.2" fill="none" />
+  <polygon points="1046.0,1296.0 1032,1290 1046.0,1284.0" fill="#AB4C15" />
+  <polyline points="560,1290 508.68,1290.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#AB4C15" stroke-width="3.2" fill="none" />
+  <polygon points="514.0,1296.0 500,1290 514.0,1284.0" fill="#AB4C15" />
+  <g data-module="trainpanel">
+    <rect x="64" y="1410" width="901" height="288" rx="21" stroke="#E9B4C9" stroke-width="2" fill="#FDF0F5" />
+    <text x="91" y="1459.39" text-anchor="start" font-size="23" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#AD3963">A</text>
+    <text x="137" y="1461.22" text-anchor="start" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">监督学习</text>
+    <text x="324" y="1459.66" text-anchor="start" font-size="21" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#AD3963">E5  ·  预热 16 个决策，再对 16 个决策反向传播</text>
+  </g>
+  <g data-module="aux">
+    <rect x="90" y="1500" width="487" height="105" rx="12" stroke="#E9B4C9" stroke-width="2" fill="#FFFFFF" />
+    <ellipse cx="121.0" cy="1530.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#7045B2" />
+    <text x="121" y="1535.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">M</text>
+    <text x="151" y="1538.39" text-anchor="start" font-size="23" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">阶段、进度与完成概率预测</text>
+    <text x="112" y="1582.66" text-anchor="start" font-size="21" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">辅助损失权重依次为 0.10、0.10、0.05</text>
+  </g>
+  <g data-module="fm">
+    <rect x="612" y="1500" width="327" height="105" rx="12" stroke="#E9B4C9" stroke-width="2" fill="#FFFFFF" />
+    <ellipse cx="645.0" cy="1530.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#AB4C15" />
+    <text x="645" y="1535.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">V</text>
+    <text x="677" y="1538.76" text-anchor="start" font-size="24" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">流匹配损失</text>
+    <text x="776" y="1582.3" text-anchor="middle" font-size="20" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">目标速度 = 噪声 − 专家动作</text>
+  </g>
+  <g data-module="trainpanel">
+    <text x="514" y="1661.12" text-anchor="middle" font-size="25" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#AD3963">总损失 = 流匹配损失 + 记忆辅助损失</text>
+    <text x="594" y="1562.86" text-anchor="middle" font-size="27" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#AD3963">+</text>
+  </g>
+  <g data-module="rlpanel">
+    <rect x="1000" y="1410" width="1176" height="288" rx="21" stroke="#C5D6E7" stroke-width="2" fill="#EDF3FA" />
+    <text x="1029" y="1459.39" text-anchor="start" font-size="23" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">B</text>
+    <text x="1075" y="1461.22" text-anchor="start" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">FlexRLT 仿真强化学习</text>
+    <text x="1460" y="1459.66" text-anchor="start" font-size="21" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">冻结基座  ·  仅更新 Actor 与双 Critic</text>
+  </g>
+  <g data-module="rlinput">
+    <rect x="1025" y="1500" width="355" height="134" rx="12" stroke="#AFCBF4" stroke-width="2" fill="#FFFFFF" />
+    <text x="1044" y="1541.03" text-anchor="start" font-size="22" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">E6   E0 动作展平  ·  180 维</text>
+    <ellipse cx="1058.0" cy="1571.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#007D79" />
+    <text x="1058" y="1576.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">C</text>
+    <text x="1085" y="1578.66" text-anchor="start" font-size="21" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">E7   E5 控制特征  ·  512 维</text>
+    <text x="1044" y="1616.93" text-anchor="start" font-size="19" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">另输入状态、方向与 8 步参考动作</text>
+  </g>
+  <g data-module="actor">
+    <rect x="1425" y="1500" width="277" height="134" rx="12" stroke="#AFCBF4" stroke-width="2" fill="#FFFFFF" />
+    <text x="1563" y="1542.49" text-anchor="middle" font-size="26" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">Actor</text>
+    <text x="1563" y="1579.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">修正 8 步动作</text>
+    <text x="1563" y="1613.93" text-anchor="middle" font-size="19" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">限制与参考块的偏差</text>
+  </g>
+  <g data-module="sim">
+    <rect x="1747" y="1500" width="403" height="58" rx="12" stroke="#AFCBF4" stroke-width="2" fill="#FFFFFF" />
+    <text x="1948" y="1536.03" text-anchor="middle" font-size="22" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">仿真执行  →  奖励与回放</text>
+  </g>
+  <g data-module="critic">
+    <rect x="1747" y="1590" width="403" height="62" rx="12" stroke="#E9B4C9" stroke-width="2" fill="#FFFFFF" />
+    <text x="1948" y="1628.03" text-anchor="middle" font-size="22" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#AD3963">双 Critic 估计长期收益</text>
+  </g>
+  <polyline points="1380,1567 1416.32,1567.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#2B5FC1" stroke-width="3.2" fill="none" />
+  <polygon points="1411.0,1561.0 1425,1567 1411.0,1573.0" fill="#2B5FC1" />
+  <polyline points="1702,1529 1738.32,1529.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#2B5FC1" stroke-width="3.2" fill="none" />
+  <polygon points="1733.0,1523.0 1747,1529 1733.0,1535.0" fill="#2B5FC1" />
+  <polyline points="1948,1558 1948.0,1581.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10 8" stroke="#AD3963" stroke-width="3.2" fill="none" />
+  <polygon points="1954.0,1576.0 1948,1590 1942.0,1576.0" fill="#AD3963" />
+  <polyline points="1747,1621 1724,1621 1724,1668 1563,1668 1563.0,1642.68" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10 8" stroke="#AD3963" stroke-width="3.2" fill="none" />
+  <polygon points="1557.0,1648.0 1563,1634 1569.0,1648.0" fill="#AD3963" />
+  <g data-module="legend">
+    <text x="65" y="1737.3" text-anchor="start" font-size="20" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#62788D">相同字母表示同一路数据</text>
+    <ellipse cx="490.0" cy="1731.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#007D79" />
+    <text x="490" y="1736.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">G</text>
+    <text x="520" y="1737.3" text-anchor="start" font-size="20" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">双路几何</text>
+    <ellipse cx="776.0" cy="1731.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#7045B2" />
+    <text x="776" y="1736.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">M</text>
+    <text x="806" y="1737.3" text-anchor="start" font-size="20" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">任务记忆</text>
+    <ellipse cx="1062.0" cy="1731.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#007D79" />
+    <text x="1062" y="1736.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">R</text>
+    <text x="1092" y="1737.3" text-anchor="start" font-size="20" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">腕部局部特征</text>
+    <ellipse cx="1394.0" cy="1731.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#007D79" />
+    <text x="1394" y="1736.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">C</text>
+    <text x="1424" y="1737.3" text-anchor="start" font-size="20" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">控制特征</text>
+    <ellipse cx="1690.0" cy="1731.0" rx="16.0" ry="16.0" stroke="none" stroke-width="2" fill="#AB4C15" />
+    <text x="1690" y="1736.93" text-anchor="middle" font-size="19" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#FFFFFF">V</text>
+    <text x="1720" y="1737.3" text-anchor="start" font-size="20" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">预测速度场</text>
+  </g>
+  <polyline points="64,1290 25,1290 25,217 55.32,217.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="10 8" stroke="#7045B2" stroke-width="2.7" fill="none" />
+  <polygon points="50.0,211.0 64,217 50.0,223.0" fill="#7045B2" />
+</svg>
