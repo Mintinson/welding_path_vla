@@ -1,0 +1,18 @@
+includes:
+  - smolvla_sim_all_v3.yaml
+
+# 基于 smolvla_sim_all_v3/checkpoints/130000 在去首尾静止停留的 weldpath_all_v3 上续训微调。
+policy:
+  checkpoint: outputs/train/smolvla_sim_all_v3/checkpoints/130000/pretrained_model
+  parameters:
+    # 30,000 步约覆盖全量 153,661 帧约 3.1 个 epoch，温和微调动作专家与状态投影。
+    scheduler_warmup_steps: 500
+    scheduler_decay_steps: 30000
+
+training:
+  output_dir: outputs/train/smolvla_sim_all_v3_ft
+  steps: 30000
+  lr: 0.00003
+  save_freq: 5000
+  log_freq: 100
+  resume: false

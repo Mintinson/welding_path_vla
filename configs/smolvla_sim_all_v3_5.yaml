@@ -1,0 +1,45 @@
+includes:
+  - base.yaml
+  - policies/smolvla.yaml
+  - real_training.yaml
+
+# v3.5 四任务合并仿真数据（920 条、425,050 帧、20 Hz，已裁剪开头静止帧并含 43.3% 避障预对准与入缝纠偏）。
+timing:
+  policy_hz: 20
+
+policy:
+  action_horizon: 20
+  action_steps: 8
+  action_source: executed
+  # 仅保留任务指令与方向（forward/reverse），与真机部署提示完全一致。
+  welding_prompt_fields: [direction]
+  parameters:
+    load_vlm_weights: false
+    freeze_vision_encoder: true
+    train_expert_only: true
+    train_state_proj: true
+    resize_imgs_with_padding: [512, 512]
+    compile_model: false
+    # 全量 425,050 帧、batch_size=16 下每轮约 26,566 步；200,000 步约 7.53 个 epoch（320 万样本步）。
+    scheduler_warmup_steps: 3000
+    scheduler_decay_steps: 200000
+
+training:
+  dataset_repo_id: huayan/weldpath_all_v3_5
+  dataset_root: datasets/lerobot/weldpath_all_v3_5
+  output_dir: outputs/train/smolvla_sim_all_v3_5
+  batch_size: 16
+  num_workers: 4
+  video_backend: torchcodec
+  steps: 200000
+  lr: 0.0001
+  image_aug: true
+  image_aug_backend: dataloader
+  amp_dtype: bfloat16
+  eval_split: 0.0
+  eval_steps: 0
+  max_eval_samples: 0
+  log_freq: 100
+  save_freq: 10000
+  wandb: false
+  resume: false

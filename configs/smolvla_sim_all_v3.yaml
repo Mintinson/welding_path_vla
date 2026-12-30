@@ -1,0 +1,52 @@
+includes:
+  - base.yaml
+  - policies/smolvla.yaml
+  - real_training.yaml
+
+# v3 四任务完整仿真数据为 20 Hz；动作块 20 步覆盖未来 1.0 s，与真机采集/部署契约一致。
+timing:
+  policy_hz: 20
+
+policy:
+  action_horizon: 20
+  action_steps: 8
+  action_source: executed
+  # 仅保留任务指令与方向（forward/reverse），与真机部署提示完全一致，便于直接迁移。
+  welding_prompt_fields: [direction]
+  parameters:
+    # 加载完整 lerobot/smolvla_base 权重（含动作专家），冻结视觉语言主干，训练动作专家与状态投影。
+    load_vlm_weights: false
+    freeze_vision_encoder: true
+    train_expert_only: true
+    train_state_proj: true
+    # 采用 smolvla_base 原生 512×512 输入以保留细焊缝与探针尖几何细节；若显存紧张可改为 [256, 256]。
+    resize_imgs_with_padding: [512, 512]
+    compile_model: false
+    # 全量 168,199 帧、batch_size=16 下每轮约 10,513 步；130,000 步约 12.37 个 epoch。
+    scheduler_warmup_steps: 2500
+    scheduler_decay_steps: 130000
+
+training:
+  dataset_repo_id: huayan/weldpath_all_v3
+  dataset_root: datasets/lerobot/weldpath_all_v3
+  output_dir: outputs/train/smolvla_sim_all_v3
+  # 四任务联合训练将 batch_size 调至 16 以稳定跨任务梯度，同时兼顾单卡显存与吞吐。
+  batch_size: 16
+  num_workers: 4
+  video_backend: torchcodec
+  # 130,000 × 16 = 2,080,000 样本步，相对 168,199 帧约 12.37 个 epoch（确保超过 10 个 epoch）。
+  steps: 130000
+  # batch_size 从 8 提升至 16 后，将动作专家学习率调至 SmolVLA 标准值 1e-4。
+  lr: 0.0001
+  # 在 CPU DataLoader 侧执行亮度、对比度、饱和度和色调增强，节省显存并提升 sim2real 鲁棒性。
+  image_aug: true
+  image_aug_backend: dataloader
+  amp_dtype: bfloat16
+  # 使用全部 320 条完整数据参与训练，每 10,000 步（约 0.95 epoch）保存一次 checkpoint。
+  eval_split: 0.0
+  eval_steps: 0
+  max_eval_samples: 0
+  log_freq: 100
+  save_freq: 10000
+  wandb: false
+  resume: false
