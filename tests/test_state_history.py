@@ -268,14 +268,24 @@ def test_invalid_or_future_history_rejected(offsets):
         TrajVLAQwenConfig(use_state_history=True, state_history_offsets_s=offsets)
 
 
+@pytest.mark.parametrize("probability", [-0.01, 1.1, float("nan")])
+def test_invalid_history_dropout(probability):
+    """拒绝无效的历史屏蔽概率。"""
+    with pytest.raises(ValueError, match="state_history_dropout"):
+        TrajVLAQwenConfig(use_state_history=True, state_history_dropout=probability)
+
+
 def test_history_config_roundtrip_and_legacy_default(tmp_path):
     """新配置可完整恢复；没有历史字段的旧模型仍默认关闭。"""
     import json
 
-    config = TrajVLAQwenConfig(use_state_history=True, state_history_offsets_s=(-0.2, 0.0))
+    config = TrajVLAQwenConfig(
+        use_state_history=True, state_history_dropout=0.5, state_history_offsets_s=(-0.2, 0.0)
+    )
     config.save_pretrained(tmp_path)
     restored = PreTrainedConfig.from_pretrained(tmp_path)
     assert restored.use_state_history and tuple(restored.state_history_offsets_s) == (-0.2, 0.0)
+    assert restored.state_history_dropout == 0.5
     path = tmp_path / "config.json"
     saved = json.loads(path.read_text())
     path.write_text(
@@ -287,7 +297,8 @@ def test_history_config_roundtrip_and_legacy_default(tmp_path):
             }
         )
     )
-    assert not PreTrainedConfig.from_pretrained(tmp_path).use_state_history
+    legacy = PreTrainedConfig.from_pretrained(tmp_path)
+    assert not legacy.use_state_history and legacy.state_history_dropout == 0
 
 
 def test_peft_restored_history_respects_freezing(monkeypatch):

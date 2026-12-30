@@ -4,7 +4,13 @@ training:
   output_dir: outputs/train/ms_vla_e5
 policy:
   parameters:
+    # 只合并全局语义网格，腕部全图及两路几何保留原始 16×16 网格。
+    token_merge_factor: 2
+    merge_global_only: true
+    vision_lora_per_view: true
     use_wrist_roi: true
+    wrist_roi_size: 336
     use_control_readout: true
     control_queries: 8
+    control_query_dim: 512
     control_loss_weight: 0.0

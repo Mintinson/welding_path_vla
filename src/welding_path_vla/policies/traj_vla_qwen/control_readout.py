@@ -9,9 +9,9 @@ class ControlReadout(nn.Module):
 
     def __init__(self, config, patch_dim):
         super().__init__()
-        width = config.memory_dim
+        width = config.control_query_dim or config.memory_dim
         self.queries = nn.Parameter(torch.randn(config.control_queries, width) * 0.02)
-        self.condition = nn.Linear(2 * width, width)
+        self.condition = nn.Linear(2 * config.memory_dim, width)
         # 腕部专属残差适配器，与全局相机共享 DINO 主干。
         self.adapter = nn.Sequential(
             nn.LayerNorm(patch_dim),
@@ -22,8 +22,8 @@ class ControlReadout(nn.Module):
         self.attention = nn.MultiheadAttention(
             width, config.geometry_num_heads, kdim=patch_dim, vdim=patch_dim, batch_first=True
         )
-        self.semantic = nn.Linear(width, 128)
-        self.history = nn.Linear(width, 128)
+        self.semantic = nn.Linear(config.memory_dim, 128)
+        self.history = nn.Linear(config.memory_dim, 128)
         self.local = nn.Linear(width, 256)
         self.predict = None
         if config.control_loss_weight:

@@ -10,7 +10,11 @@ policy:
   action_source: executed
   welding_prompt_fields: [direction]
   parameters:
-    use_state_history: true
+    # E0–E5 的视觉语义和文本输入均保留原始幅值，不额外乘以 √896。
+    scale_context_embeddings: false
+    # E0 默认只使用当前状态。历史对照通过训练命令启用，采样间隔保持不变。
+    use_state_history: false
+    state_history_dropout: 0.0
     state_history_offsets_s: [-0.4, -0.2, 0.0]
     gradient_checkpointing_qwen: true
     gradient_checkpointing_expert: true
@@ -25,8 +29,8 @@ training:
   batch_size: 16
   num_workers: 2
   steps: 100000
-  eval_split: 0.1
-  eval_steps: 5000
+  eval_split: 0.0
+  eval_steps: 0
   max_eval_samples: 0
   save_freq: 10000
 deployment:

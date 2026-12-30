@@ -25,7 +25,7 @@ from welding_path_vla.policies.traj_vla_qwen.pair import (
     ActionTeacher,
     pair_alignment_loss,
 )
-from welding_path_vla.policies.traj_vla_qwen.prismatic import DenseGeometryContext
+from welding_path_vla.policies.traj_vla_qwen.prismatic import DenseGeometryContext, camera_view
 from welding_path_vla.policies.traj_vla_qwen.processor_traj_vla_qwen import (
     QwenPromptProcessorStep,
 )
@@ -130,12 +130,14 @@ class QwenTrajectoryFlowModel(TrajectoryFlowModel):
         # motion 位于 current 后面，可读取当前状态；两者均进入现有条件注意力。
         return torch.stack((current, motion), dim=1)
 
-    def embed_context_image(self, image: Tensor) -> tuple[Tensor, Tensor | None]:
+    def embed_context_image(
+        self, image: Tensor, camera_index: int = 0
+    ) -> tuple[Tensor, Tensor | None]:
         """启用几何支路时同时取得压缩前 DINOv2 patch。"""
         if not self.config.use_geometry_branch:
             return super().embed_context_image(image)
-        semantic, dense = self.vlm_with_expert.embed_image_with_geometry(image)
-        return semantic, dense
+        with camera_view(wrist=camera_index == 1):
+            return self.vlm_with_expert.embed_image_with_geometry(image)
 
     def encode_context(
         self,
@@ -160,7 +162,8 @@ class QwenTrajectoryFlowModel(TrajectoryFlowModel):
             state,
         )
         if local and not memory_only:
-            tokens = self.vlm_with_expert.vision_encoder.forward_dino(images[-1])
+            with camera_view(wrist=True):
+                tokens = self.vlm_with_expert.vision_encoder.forward_dino(images[-1])
             context.expert_context.wrist_roi_tokens = tokens
             context.expert_context.wrist_roi_mask = image_masks[-1][:, None].expand(
                 -1, tokens.shape[1]
@@ -367,11 +370,25 @@ class TrajVLAQwenPolicy(TrajectoryVLAPolicy):
             state = torch.cat((state, batch[MOTION_FEATURES].to(state)), dim=-1)
         return state
 
+    def drop_state_history(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+        """仅在训练时屏蔽完整运动向量，保留当前状态、动作锚点和原始输入。
+
+        记忆窗口按序列展平，在拆分预热段与监督段前共享一次采样。
+        保留的运动特征维持原始尺度，屏蔽值与历史缺失时一致。
+        """
+        probability = self.config.state_history_dropout
+        if not self.training or not probability:
+            return batch
+        motion = batch[MOTION_FEATURES]
+        length = int(batch[WINDOW][0]) if self.config.use_task_memory else 1
+        drop = torch.rand(len(motion) // length, 1, device=motion.device) < probability
+        return {**batch, MOTION_FEATURES: motion.masked_fill(drop.repeat_interleave(length, 0), 0)}
+
     def prepare_images(
         self,
         batch: dict[str, Tensor],
     ) -> tuple[list[Tensor], list[Tensor]]:
-        """把全图缩放到 224×224；开启 ROI 时另从原图裁剪并缩放局部输入。"""
+        """全图和腕部原图裁剪区域分别缩放到各自的编码尺寸。"""
         images: list[Tensor] = []
         masks: list[Tensor] = []
         # 固定全局/腕部顺序，缺失相机以显式 mask 表示，禁止错位。
@@ -428,7 +445,7 @@ class TrajVLAQwenPolicy(TrajectoryVLAPolicy):
             images.append(
                 F.interpolate(
                     crop,
-                    size=target,
+                    size=self.config.wrist_roi_size or target,
                     mode="bicubic",
                     align_corners=False,
                     antialias=True,
@@ -612,6 +629,7 @@ class TrajVLAQwenPolicy(TrajectoryVLAPolicy):
         reduction: str = "mean",
     ) -> tuple[Tensor, dict[str, Any]]:
         """按训练阶段组合 Flow Matching、几何辅助损失和诊断日志。"""
+        batch = self.drop_state_history(batch)
         if self.config.use_task_memory or self.config.use_control_readout:
             return self.forward_spatial(batch, noise, time, reduction)
         output: FlowMatchingOutput | None = None
@@ -706,6 +724,8 @@ class TrajVLAQwenPolicy(TrajectoryVLAPolicy):
             projections = r"attn\.(qkv|proj)"
             if self.config.vision_lora_include_mlp:
                 projections = rf"({projections}|mlp\.(fc1|fc2))"
+            if self.config.vision_lora_per_view:
+                projections += r"\.(global_proj|wrist_proj)"
             for encoder in ("dino", "siglip"):
                 # 只适配参与特征输出的末端 block，早期视觉层仍保持冻结。
                 output_layer = getattr(vision, f"{encoder}_layer")

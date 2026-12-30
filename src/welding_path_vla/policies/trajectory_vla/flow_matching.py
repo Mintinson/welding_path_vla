@@ -383,11 +383,14 @@ class TrajectoryFlowModel(nn.Module):
         """
         return embedding * math.sqrt(embedding.shape[-1])
 
-    def embed_context_image(self, image: Tensor) -> tuple[Tensor, Any | None]:
+    def embed_context_image(
+        self, image: Tensor, camera_index: int = 0
+    ) -> tuple[Tensor, Any | None]:
         """编码一张上下文图像，并允许模型变体返回额外的稠密特征。
 
         Args:
             image: 预处理后的 ``[B,C,H,W]`` RGB 图像。
+            camera_index: 当前视角的顺序编号，供非对称视觉编码选择适配器。
 
         Returns:
             语义视觉 token，以及默认不存在的动作专家附加特征。
@@ -454,7 +457,7 @@ class TrajectoryFlowModel(nn.Module):
         image_features: list[Any | None] = []
 
         # 逐张处理相机图像：与语言/状态同属 prefix 首块（block 编号 0）
-        for image, image_mask in zip(images, image_masks, strict=True):
+        for camera_index, (image, image_mask) in enumerate(zip(images, image_masks, strict=True)):
             if self.config.add_image_special_tokens:
                 # 图像起始边界 token，提示 VLM"接下来是一张图像"
                 special = self.image_special_tokens(image.shape[0], True, image.device)
@@ -463,7 +466,7 @@ class TrajectoryFlowModel(nn.Module):
                 attention_blocks.extend([0] * special.shape[1])
 
             # 视觉塔 + connector 输出语义 token；缩放约定由主干变体决定。
-            image_embedding, image_feature = self.embed_context_image(image)
+            image_embedding, image_feature = self.embed_context_image(image, camera_index)
             image_features.append(image_feature)
             image_embedding = self.scale_context_embedding(image_embedding)
             # image_mask: [B] 该相机是否有效 → 沿 patch 维展开成 [B, num_patches]

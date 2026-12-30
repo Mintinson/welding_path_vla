@@ -19,6 +19,7 @@ from welding_path_vla.policies.traj_vla_qwen.prismatic import (
     DirectGeometryMemory,
     SeamQueryOutput,
     SeamQueryResampler,
+    wrist_view,
 )
 from welding_path_vla.policies.traj_vla_qwen.view_router import ViewRouter
 from welding_path_vla.policies.transformer import expert_intermediate_size
@@ -434,6 +435,7 @@ class InterleavedSACADecoder(PairedLayerDecoder):
         dense_geometry_attention_layers: tuple[int, ...] = (),
         geometry_attention_mode: str = "latent",
         geometry_patch_grid: int = 16,
+        wrist_roi_grid: int | None = None,
         use_wrist_roi: bool = False,
         use_task_condition_attention: bool = False,
         use_full_context_attention: bool = False,
@@ -487,7 +489,10 @@ class InterleavedSACADecoder(PairedLayerDecoder):
         )
         self.wrist_roi_encoder = (
             DirectGeometryEncoder(
-                geometry_input_size, expert_model.config.hidden_size, 1, geometry_patch_grid
+                geometry_input_size,
+                expert_model.config.hidden_size,
+                1,
+                wrist_roi_grid or geometry_patch_grid,
             )
             if use_wrist_roi
             else None
@@ -1055,6 +1060,7 @@ def make_expert_decoder(
             geometry_readout_from_latents=config.geometry_readout_from_latents,
             geometry_attention_mode=config.geometry_attention_mode,
             geometry_patch_grid=config.vision_patch_grid,
+            wrist_roi_grid=config.wrist_roi_grid,
             use_wrist_roi=config.use_wrist_roi,
             use_task_condition_attention=config.use_task_condition_attention,
             use_full_context_attention=config.use_full_context_attention,
@@ -1107,6 +1113,7 @@ class PrismaticQwenWithExpert(nn.Module):
             config.siglip_model_name,
             config.resize_imgs_with_padding[0],
             config.load_base_weights,
+            dynamic_dino=config.wrist_roi_grid != config.vision_patch_grid,
         )
         self.token_merger = SpatialTokenMerger(
             self.vision_encoder.hidden_size,
@@ -1123,6 +1130,10 @@ class PrismaticQwenWithExpert(nn.Module):
                 config.prismatic_checkpoint_file,
             )
 
+        if config.vision_lora_per_view:
+            self.vision_encoder.split_view_projections(
+                config.vision_lora_last_n_blocks, config.vision_lora_include_mlp
+            )
         self.qwen.model.layers = self.qwen.model.layers[: config.num_vlm_layers]
         self.qwen.config.num_hidden_layers = config.num_vlm_layers
         self.qwen.model.config.num_hidden_layers = config.num_vlm_layers
@@ -1222,8 +1233,9 @@ class PrismaticQwenWithExpert(nn.Module):
     def embed_image_with_geometry(self, image: Tensor) -> tuple[Tensor, Tensor]:
         """一次视觉前向同时返回语义 token 与压缩前 DINO patch。"""
         dino, tokens = self.vision_encoder.forward_features(image)
-        # factor=1 且冻结 merger 时为恒等映射，保留全部 DINO+SigLIP 融合 token。
-        tokens = self.token_merger(tokens.to(self.token_merger.projection.weight.dtype))
+        # 只对语义流做 2×2 局部合并，DINO 几何始终保留两个完整网格。
+        if not (self.policy_config.merge_global_only and wrist_view.get()):
+            tokens = self.token_merger(tokens.to(self.token_merger.projection.weight.dtype))
         tokens = self.projector(tokens.to(self.projector.projector[0].weight.dtype))
         semantic = tokens.to(self.qwen.get_input_embeddings().weight.dtype)
         return semantic, dino

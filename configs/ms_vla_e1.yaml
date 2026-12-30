@@ -2,6 +2,7 @@ includes:
   - ms_vla_e0.yaml
 policy:
   parameters:
+    use_state_history: true
     use_task_memory: true
     memory_tokens: 8
     memory_dim: 256

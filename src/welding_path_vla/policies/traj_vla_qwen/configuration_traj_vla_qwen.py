@@ -88,6 +88,9 @@ class TrajVLAQwenConfig(PreTrainedConfig):
     siglip_model_name: str = "vit_so400m_patch14_siglip_224"
     vision_patch_grid: int = 16
     token_merge_factor: int = 2
+    # 非对称编码只压缩全局语义，几何注意力仍逐块读取两张全图。
+    merge_global_only: bool = False
+    vision_lora_per_view: bool = False
     add_image_special_tokens: bool = False
     prefix_length: int = 0
 
@@ -116,6 +119,8 @@ class TrajVLAQwenConfig(PreTrainedConfig):
     use_view_router: bool = False
     use_control_readout: bool = False
     control_queries: int = 8
+    # 未指定时保持旧模型的查询宽度，独立于最终 512 维控制表征。
+    control_query_dim: int | None = None
     # 直接从控制特征预测归一化动作块，缺省只通过 Flow Matching 学习。
     control_loss_weight: float = 0.0
     # PAIR 关闭时不构造新参数；阶段一教师与旧 grounding 两阶段完全独立。
@@ -129,14 +134,18 @@ class TrajVLAQwenConfig(PreTrainedConfig):
     pair_load_teacher_weights: bool = True
     # 仅新增一个运动状态 token；图像仍只采当前帧，旧 checkpoint 默认关闭。
     use_state_history: bool = False
+    # 训练时整条样本或记忆窗口屏蔽运动特征的概率，旧权重默认不屏蔽。
+    state_history_dropout: float = 0.0
     state_history_offsets_s: tuple[float, ...] = (-8 / 30, -4 / 30, 0.0)
     state_history_hidden_dim: int = 256
     # 分别为关节 rad/s、TCP m/s、6D 旋转变化率 1/s 的输入尺度。
     state_history_velocity_scales: tuple[float, float, float] = (0.1, 0.01, 0.1)
     geometry_num_queries: int = 16
     geometry_num_heads: int = 8
-    # 从原始腕部图像裁剪局部区域，仅供动作专家读取，不增加 Qwen token。
+    # 从原图裁剪的局部区域供动作专家和控制读出共享，不增加 Qwen token。
     use_wrist_roi: bool = False
+    # 单独指定局部正方形边长；旧模型默认与全图同尺寸。
+    wrist_roi_size: int | None = None
     wrist_roi_camera_key: str = "observation.images.wrist"
     # 原图归一化边界 (left, top, right, bottom)；640×480 下为尖端附近 256×256。
     wrist_roi_box: tuple[float, float, float, float] = (0.35, 0.25, 0.75, 0.7833333333)
@@ -218,6 +227,18 @@ class TrajVLAQwenConfig(PreTrainedConfig):
         """仅开启至少一个实验模块时才引入新的参数和输入约束。"""
         return self.use_task_memory or self.use_view_router or self.use_control_readout
 
+    @property
+    def wrist_roi_grid(self) -> int:
+        """按全图的物理 patch 边长推导局部图网格，避免复用全图位置编码。"""
+        if self.wrist_roi_size is None:
+            return self.vision_patch_grid
+        patch, remainder = divmod(self.resize_imgs_with_padding[0], self.vision_patch_grid)
+        if remainder or patch < 1:
+            raise ValueError("Full-image resolution must match the vision patch grid")
+        if self.wrist_roi_size <= 0 or self.wrist_roi_size % patch:
+            raise ValueError("wrist_roi_size must be a positive multiple of the patch size")
+        return self.wrist_roi_size // patch
+
     def __post_init__(self) -> None:
         """验证层配对、视觉网格和训练范围。"""
         super().__post_init__()
@@ -278,6 +299,18 @@ class TrajVLAQwenConfig(PreTrainedConfig):
                 raise ValueError("full context attention requires direct geometry attention")
             if self.use_task_condition_attention:
                 raise ValueError("full context and task condition attention are mutually exclusive")
+        if (self.merge_global_only or self.vision_lora_per_view) and not self.use_ms_vla:
+            raise ValueError("Asymmetric encoding requires ordered MS-VLA camera inputs")
+        if self.vision_lora_per_view and (
+            self.lora_target not in {"vision", "all"} or self.train_vision_encoder
+        ):
+            raise ValueError("Per-view LoRA requires frozen vision towers and vision LoRA")
+        if self.control_query_dim is not None and (
+            self.control_query_dim < 1 or self.control_query_dim % self.geometry_num_heads
+        ):
+            raise ValueError(
+                "control_query_dim must be positive and divisible by geometry_num_heads"
+            )
         if self.use_ms_vla:
             if self.geometry_attention_mode != "direct":
                 raise ValueError("MS-VLA requires direct geometry attention")
@@ -314,6 +347,10 @@ class TrajVLAQwenConfig(PreTrainedConfig):
                 raise ValueError("pair_alignment_weight must be finite and nonnegative")
             if self.normalization_mapping["ACTION"] != NormalizationMode.MEAN_STD:
                 raise ValueError("PAIR action teacher requires ACTION MEAN_STD normalization")
+        if not 0 <= self.state_history_dropout <= 1:
+            raise ValueError("state_history_dropout must be in [0, 1]")
+        if self.state_history_dropout and not self.use_state_history:
+            raise ValueError("state_history_dropout requires use_state_history=true")
         if self.use_state_history:
             offsets = self.state_history_offsets_s
             if (
@@ -329,6 +366,8 @@ class TrajVLAQwenConfig(PreTrainedConfig):
                 raise ValueError(
                     "state history hidden dimension and velocity scales must be positive"
                 )
+        if self.wrist_roi_size is not None and (not self.use_wrist_roi or self.wrist_roi_grid < 1):
+            raise ValueError("wrist_roi_size requires a valid wrist ROI")
         if self.use_wrist_roi:
             if not self.use_geometry_branch or self.geometry_attention_mode != "direct":
                 raise ValueError("wrist ROI requires direct geometry attention")

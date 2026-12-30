@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -271,6 +274,34 @@ class SeamQueryResampler(nn.Module):
         )
 
 
+# timm 的注意力层不接收相机标志。只在一次视觉前向内选择视角，不切换 PEFT 训练状态。
+wrist_view = ContextVar("wrist_view", default=False)
+
+
+@contextmanager
+def camera_view(wrist: bool):
+    """隔离并恢复本次前向所用视角，腕部全图和局部图共用一组 LoRA。"""
+    token = wrist_view.set(wrist)
+    try:
+        yield
+    finally:
+        wrist_view.reset(token)
+
+
+class ViewProjection(nn.Module):
+    """只分开需要独立合并 LoRA 的末端投影，其余视觉塔参数共享。"""
+
+    def __init__(self, projection: nn.Linear):
+        super().__init__()
+        self.global_proj = projection
+        # PEFT 部署时原地合并增量，共用同一存储会把两个视角的增量错误地相加。
+        self.wrist_proj = deepcopy(projection)
+
+    def forward(self, inputs: Tensor) -> Tensor:
+        """两个投影从相同预训练权重出发，分别由 PEFT 注入独立的低秩更新。"""
+        return (self.wrist_proj if wrist_view.get() else self.global_proj)(inputs)
+
+
 class PrismaticVisionEncoder(nn.Module):
     """复现 MiniVLA 的 DINOv2 + SigLIP 融合视觉编码器。
 
@@ -287,6 +318,7 @@ class PrismaticVisionEncoder(nn.Module):
         siglip_model_name: str,
         image_size: int,
         load_base_weights: bool,
+        dynamic_dino: bool = False,
     ) -> None:
         super().__init__()
         import timm
@@ -296,6 +328,8 @@ class PrismaticVisionEncoder(nn.Module):
             pretrained=load_base_weights,
             num_classes=0,
             img_size=image_size,
+            # timm 按实际输入网格插值位置嵌入，保留预训练全图权重的形状。
+            dynamic_img_size=dynamic_dino,
         )
         self.siglip_featurizer = timm.create_model(
             siglip_model_name,
@@ -315,6 +349,19 @@ class PrismaticVisionEncoder(nn.Module):
             torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1),
             persistent=False,
         )
+
+    def split_view_projections(self, blocks: int, include_mlp: bool) -> None:
+        """在加载 Prismatic 之后，为两个视觉塔实际输出层之前的末端块分配适配器。"""
+        paths = ["attn.qkv", "attn.proj"]
+        if include_mlp:
+            paths.extend(("mlp.fc1", "mlp.fc2"))
+        for tower, last in (
+            (self.dino_featurizer, self.dino_layer),
+            (self.siglip_featurizer, self.siglip_layer),
+        ):
+            for block in tower.blocks[max(0, last + 1 - blocks) : last + 1]:
+                for path in paths:
+                    block.set_submodule(path, ViewProjection(block.get_submodule(path)))
 
     @property
     def hidden_size(self) -> int:
@@ -342,7 +389,7 @@ class PrismaticVisionEncoder(nn.Module):
         return dino, torch.cat([dino, siglip], dim=-1)
 
     def forward_dino(self, image: Tensor) -> Tensor:
-        """局部视图只运行共享 DINO；复用全图 LoRA，不额外执行 SigLIP。"""
+        """局部视图只运行共享 DINO，复用腕部全图的适配器。"""
         dtype = next(self.dino_featurizer.parameters()).dtype
         normalized = (image.to(dtype) - self.dino_mean.to(dtype)) / self.dino_std.to(dtype)
         return self.patch_tokens(self.dino_featurizer, normalized, self.dino_layer)

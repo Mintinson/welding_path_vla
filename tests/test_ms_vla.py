@@ -15,6 +15,7 @@ from welding_path_vla.policies.base import Observation
 from welding_path_vla.policies.lerobot_training import make_policy_config
 from welding_path_vla.policies.runtime import LeRobotRuntime
 from welding_path_vla.policies.spec import TRAJ_VLA_QWEN
+from welding_path_vla.policies.state_history import MOTION_FEATURES
 from welding_path_vla.policies.traj_vla_qwen import modeling_traj_vla_qwen as modeling
 from welding_path_vla.policies.traj_vla_qwen.memory_data import TARGETS, VALID, DecisionWindows
 from welding_path_vla.policies.traj_vla_qwen.qwen_with_expert import make_expert_decoder
@@ -37,7 +38,7 @@ class TinyBackbone(nn.Module):
         self.project = nn.Linear(12, 32)
 
     def patches(self, image):
-        return image.flatten(1).reshape(len(image), 4, 12)
+        return torch.nn.functional.unfold(image, kernel_size=2, stride=2).transpose(1, 2)
 
     def embed_image_with_geometry(self, image):
         tokens = self.patches(image)
@@ -50,12 +51,12 @@ class TinyBackbone(nn.Module):
         return self.decoder(**kwargs)
 
 
-def policy_for(monkeypatch, stage=5):
+def policy_for(monkeypatch, stage=5, history=False):
     """沿用实验 YAML，以两层小模型覆盖生产训练和缓存推理。"""
     monkeypatch.setattr(modeling, "PrismaticQwenWithExpert", TinyBackbone)
     app = AppConfig.load(f"configs/ms_vla_e{stage}.yaml")
     config = make_policy_config(app.policy, TRAJ_VLA_QWEN)
-    config.use_state_history = False
+    config.use_state_history = history
     config.input_features = {
         key: PolicyFeature(FeatureType.VISUAL, (3, 8, 8))
         for key in reversed(config.geometry_camera_keys)
@@ -63,6 +64,8 @@ def policy_for(monkeypatch, stage=5):
     config.output_features = {"action": PolicyFeature(FeatureType.ACTION, (9,))}
     config.vision_patch_grid = 2
     config.resize_imgs_with_padding = (4, 4)
+    if config.wrist_roi_size is not None:
+        config.wrist_roi_size = 6
     config.chunk_size, config.n_action_steps = 4, 2
     config.memory_dim, config.memory_unroll, config.memory_burn_in = 16, 2, 1
     config.num_vlm_layers = config.num_expert_layers = config.num_steps = 2
@@ -81,6 +84,50 @@ def inputs(n=1):
         "action": torch.randn(n, 4, 9),
         "action_is_pad": torch.zeros(n, 4, dtype=torch.bool),
     }
+
+
+def test_e0_history_defaults():
+    """E0–E5 均关闭语义缩放，只有 E0 默认关闭短时历史。"""
+    for stage in range(6):
+        app = AppConfig.load(f"configs/ms_vla_e{stage}.yaml")
+        config = make_policy_config(app.policy, TRAJ_VLA_QWEN)
+        assert config.scale_context_embeddings is False
+        assert config.use_state_history == (stage != 0)
+        assert config.state_history_dropout == 0
+
+
+@pytest.mark.parametrize("stage", [0, 1])
+def test_history_dropout_in_training(monkeypatch, stage):
+    """捕获编码器的真实输入，验证整向量屏蔽、跨预热段共享及评测关闭。"""
+    from welding_path_vla.policies.traj_vla_qwen.memory_data import WINDOW
+
+    policy = policy_for(monkeypatch, stage, history=True)
+    policy.config.state_history_dropout = 0.5
+    length = 3 if stage else 1
+    batch = inputs(2 * length)
+    batch[MOTION_FEATURES] = torch.ones(2 * length, 34)
+    if stage:
+        batch[WINDOW] = torch.full((6,), length)
+        batch[VALID] = torch.ones(6, dtype=torch.bool)
+        batch[TARGETS] = torch.zeros(6, 3)
+    original = {key: value.clone() for key, value in batch.items()}
+    captured = []
+    policy.model.state_history_encoder.register_forward_pre_hook(
+        lambda module, args: captured.append(args[0].clone())
+    )
+    policy.train()
+    torch.manual_seed(0)  # 两次采样分别低于和高于 0.5。
+    loss, _ = policy(batch)
+    loss.backward()
+    assert loss.isfinite() and len(captured) == (2 if stage else 1)
+    for features in captured:
+        dropped, kept = features.chunk(2)
+        assert not dropped.any() and (kept == 1).all()
+    torch.testing.assert_close(batch, original)
+    captured.clear()
+    policy.eval()
+    policy(batch)
+    assert captured and all((features == 1).all() for features in captured)
 
 
 @pytest.mark.parametrize("stage", range(6))
@@ -327,3 +374,102 @@ def test_guided_prefix_does_not_advance_memory(monkeypatch):
     )
     assert guided.isfinite().all() and features.shape == (1, 512)
     assert writes == [1] and runtime.memory is memory
+
+
+def test_e5_asymmetric_vision_and_peft(monkeypatch, tmp_path):
+    """保留 E5 的实际图像尺寸，用小型 ViT 验证分视角梯度和部署合并结果。"""
+    from copy import deepcopy
+
+    import timm
+    from peft import LoraConfig, PeftModel, get_peft_model
+    from timm.models.vision_transformer import VisionTransformer
+    from transformers import AutoConfig, AutoTokenizer, Qwen2Config
+
+    def small_tower(name, pretrained, num_classes, **kwargs):
+        """沿用实际 patch 边长和位置插值，只缩小宽度和深度。"""
+        return VisionTransformer(
+            patch_size=14, embed_dim=24, num_heads=4, depth=3, num_classes=num_classes, **kwargs
+        )
+
+    monkeypatch.setattr(timm, "create_model", small_tower)
+
+    class TinyTokenizer(list):
+        """仅提供初始化 Qwen 嵌入层所需的词表接口。"""
+
+        add_tokens = list.extend
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **k: TinyTokenizer())
+    monkeypatch.setattr(
+        AutoConfig,
+        "from_pretrained",
+        lambda *a, **k: Qwen2Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+        ),
+    )
+
+    app = AppConfig.load("configs/ms_vla_e5.yaml")
+    config = make_policy_config(app.policy, TRAJ_VLA_QWEN)
+    config.load_base_weights = config.load_prismatic_weights = False
+    config.num_vlm_layers = config.num_expert_layers = 2
+    config.use_state_history = False
+    config.input_features = {
+        key: PolicyFeature(FeatureType.VISUAL, (3, 480, 640)) for key in config.geometry_camera_keys
+    }
+    config.output_features = {"action": PolicyFeature(FeatureType.ACTION, (9,))}
+    policy = modeling.TrajVLAQwenPolicy(config).float()
+    base = deepcopy(policy)
+    peft = LoraConfig(r=2, **policy._get_default_peft_targets())
+    wrapped = get_peft_model(policy, peft)
+    batch = inputs()
+    for key in config.geometry_camera_keys:
+        batch[key] = torch.rand(1, 3, 480, 640)
+    images, masks, *rest = policy.model_inputs(batch)
+    assert [x.shape[-1] for x in images] == [224, 224, 336]
+    original = batch["observation.images.wrist"][:, :, 120:376, 224:480]
+    expected = torch.nn.functional.interpolate(
+        original, size=336, mode="bicubic", align_corners=False, antialias=True
+    )
+    torch.testing.assert_close(images[2], expected.clamp(0, 1))
+    context = policy.model.encode_context(images, masks, *rest)
+    geometry = context.expert_context
+    assert geometry.condition_start == 64 + 256
+    assert geometry.patch_tokens.shape[1:3] == (2, 256)
+    assert geometry.wrist_roi_tokens.shape[1] == 576
+    assert context.auxiliary_outputs["rl_features"].shape == (1, 512)
+    assert policy.model.spatial.modules_to_save["default"].control.queries.shape == (8, 512)
+    # 只反传 ROI 路径，确保只调用腕部 DINO 的 LoRA，避免全局与局部梯度串用。
+    geometry.wrist_roi_tokens.square().mean().backward()
+    grads = [n for n, p in wrapped.named_parameters() if p.grad is not None]
+    assert grads and all("wrist_proj.lora_" in n and "dino_featurizer" in n for n in grads)
+    # 用动作损失检查所有视角均获得有效梯度，包括仅由语义路径使用的 SigLIP。
+    wrapped.zero_grad(set_to_none=True)
+    config.memory_burn_in, config.memory_unroll = 0, 1
+    batch[VALID] = torch.tensor([True])
+    batch[TARGETS] = torch.tensor([[2.0, 0.3, 0.0]])
+    batch["action"] = torch.randn(1, 20, 9)
+    batch["action_is_pad"] = torch.zeros(1, 20, dtype=torch.bool)
+    loss, _ = wrapped(batch)
+    loss.backward()
+    updates = [v.grad for n, v in wrapped.named_parameters() if "lora_B" in n]
+    assert len(updates) == 16 and all(g is not None and g.abs().sum() > 0 for g in updates)
+    # 让两组增量非零，验证标准 PEFT 合并不会把不同视角的更新叠加。
+    with torch.no_grad():
+        for name, param in wrapped.named_parameters():
+            if "lora_B" in name:
+                param.normal_(std=0.01)
+        expected = policy.model.encode_context(images, masks, *rest)
+        wrapped.save_pretrained(tmp_path)
+        merged = PeftModel.from_pretrained(base, tmp_path).merge_and_unload()
+        result = merged.model.encode_context(images, masks, *rest)
+    torch.testing.assert_close(result.embeddings, expected.embeddings, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(
+        result.expert_context.wrist_roi_tokens,
+        expected.expert_context.wrist_roi_tokens,
+        atol=1e-5,
+        rtol=1e-4,
+    )
