@@ -24,3 +24,5 @@ line2/
 trash/
 
 mean_compare_out/
+
+*.pdf
