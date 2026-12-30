@@ -21,7 +21,7 @@
 | `sim-replay` | `replay_episode.py` | 同步回放双相机视频 |
 | `rerender-dataset` | `rerender_dataset.py` | 按旧状态原地重渲染 raw 或 LeRobot 视觉数据 |
 | `data-validate` | `validate_dataset.py` | 汇总原始数据质量状态 |
-| `export-lerobot` | `export_lerobot.py` | 单源或多源导出 LeRobot Dataset v3 |
+| `export-lerobot` | `export_lerobot.py` | 单源或多源导出 LeRobot Dataset v3（支持 `--lerobot_export.trim_leading_idle_frames` / `trim_trailing_idle_frames` 关键帧对齐去静止段裁剪） |
 | `upload-lerobot` | `upload_lerobot_dataset.py` | 上传已经完成的 LeRobot 数据集 |
 | `policy-data-check` | `check_policy_data.py` | 检查数据 schema、规模和策略输入契约 |
 | `record-real` | `record_real.py` → 原生 `lerobot_record.record` | 薄配置扩展，附加方向/自定义标签并被动采集完整路径 |
@@ -33,7 +33,10 @@
 | `train-policy` | `train_policy.py` | 单进程训练、恢复训练或命令预览 |
 | `train-policy-2gpu` | `train_policy.py` | 用 Accelerate 启动两个 DDP 进程 |
 | `policy-evaluate` | `evaluate_policy.py` | 在 LeRobot 留出数据上评估 checkpoint |
-| `policy-sim-deploy` | `deploy_simulation_policy.py` | 在 robosuite 中执行[闭环 rollout](simulation-deployment.md) |
+| `policy-sim-deploy` | `deploy_simulation_policy.py` | 在 robosuite 中执行[闭环 rollout](simulation-deployment.md)（支持 `full_cycle` / `track_handoff` 协议与 Sim-RTC 延迟） |
+| — | `evaluate_sim2real_suite.py` | 单次加载模型执行[五层 Sim2Real 闭环与真机锚点评测](fixed-scene-evaluation.md)（`T0/T1/T2/T3/real_anchor`），支持在线高效录制与自动轨迹诊断图 |
+| — | `visualize_rollouts.py` | 从已有 `rollout.npz` 离线高保真还原双相机预览视频（`preview.mp4` / `global+wrist`）与按任务轨迹诊断总览图（无需重新推理 VLA） |
+| — | `generate_evaluation_scenes.py` | 生成 v3 分层固定场景库 `configs/evaluation_scenes_v3.json`（每任务 8 `T0` + 4 `T1`、正反 50/50、工作区与腕部可见性标注） |
 | `evaluate-episode` | `evaluate.py --mode=episode` | 计算单条仿真或真机 episode 指标 |
 | `evaluate-dataset` | `evaluate.py --mode=dataset` | 聚合原始数据集指标 |
 | `robot-config` | `show_robot_config.py` | 输出机器人、安装外参与安全配置 |

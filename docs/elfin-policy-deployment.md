@@ -539,6 +539,8 @@ pixi run --no-install --frozen python scripts/benchmark_inference.py \
 3. **轨迹连续性与引导诊断**：输出换块位置/姿态跳变（及与块内单步步长的比值 `Ratio`）、前缀对齐误差、轨迹平滑度（二阶差分）、数据集真值误差（`Pos MAE / Rot MAE / Action MSE`），本地 `guided` 模式额外采集 `Weight Clip%` 与修正/速度比 `Corr/Vel`。
 4. **多组参数 Sweep 横向对比表**：同一随机种子下并排对比不同 `weight` 与 `schedule` 的平滑度、前缀对齐与真值精度。
 
+> **联动仿真 `T2` 延迟保真验证**：将上述 `--json_out` 导出的延迟档案直接传入 `scripts/evaluate_sim2real_suite.py --t2_delay_mode=profile --t2_latency_profile=<bench.json> [--t2_simulate_remote_jpeg=true]`，即可在离线仿真中精准复现当前部署方案的真实推理/网络延迟分布，详见[v3 固定场景与分层 Sim2Real 评测指南](fixed-scene-evaluation.md#24-将实测远端推理延迟档案与-jpeg-压缩注入-t2)。
+
 ---
 
 ## 五、调整上层 VLA 控制频率（如 30 Hz → 20 Hz）

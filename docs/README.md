@@ -10,7 +10,8 @@
 3. [数据采集与训练工作流](data-training-workflow.md)：从仿真采集到 LeRobot 导出、训练和上传。
 4. [工件与焊缝任务](simulation/workpieces.md)：五类现有任务及新增任务的边界。
 5. [仿真策略部署](simulation-deployment.md)：checkpoint 加载、闭环控制、安全门、输出和排错。
-6. [评估规范](evaluation.md)：ESR、ICR、PCR、CTE、姿态、速度、平滑性与真机日志。
+6. [v3 固定场景与分层 Sim2Real 评测](fixed-scene-evaluation.md)：`T0–T3` + `real_anchor` 五层套件、Sim-RTC 与 50 ms 伺服滞后、精焊主标准及全部 CLI 参数说明。
+7. [评估规范](evaluation.md)：ESR、ICR、PCR、CTE、姿态、速度、平滑性与真机日志。
 
 ## 按主题查找
 
@@ -26,6 +27,7 @@
 | 仿真任务 | [工件与焊缝任务](simulation/workpieces.md) | L 型、管底、管口、曲线平板和三面角工件 |
 | 场景布局 | [真实照片对齐布局](simulation/photo-layout.md) | 桌面、机器人、相机和坐标近似 |
 | 仿真部署 | [闭环 Rollout](simulation-deployment.md) | checkpoint、动作处理、安全门、终止、输出与排错 |
+| Sim2Real 评测 | [v3 分层固定场景评测](fixed-scene-evaluation.md) | 48 条 v3 分层场景库、`T0–T3` + `real_anchor` 五层套件、因果预热 `track_handoff`、Sim-RTC 延迟与精焊分解指标 |
 | Elfin 策略控制 | [ServoP 本地与远程部署](elfin-policy-deployment.md) | `test_elfin_control`、`lerobot-rollout` 本地/RTC 部署、GPU 服务端远程分离部署与控制频率调整清单 |
 | 真机强化学习 V1 | [pipe_top 真机 FlexRLT 定稿](flexrlt-real-v1.md) | 当前首版的范围、统一推理、回放归属与真机验收条件 |
 | 真机强化学习扩展 | [多任务 FlexRLT 扩展设计](flexrlt-real-implementation.md) | 结构化动作、多任务联合训练与后续扩展 |

@@ -1,7 +1,11 @@
 # 仿真策略部署与闭环 Rollout
 
-论文模型对比默认使用[固定可行场景评价](fixed-scene-evaluation.md)：每任务 25 条、统一闭环主结果
-与控制协议。部署默认按 `deployment.scene_bank_path` 指向的固定场景清单执行；需要随机生成场景时
+v3 正式模型对比与 Sim2Real 保真评估默认使用[v3 固定场景与分层 Sim2Real 评测指南](fixed-scene-evaluation.md)：
+固定场景库 `configs/evaluation_scenes_v3.json`（4 任务 × 12 条 = 48 条，每任务 `8 T0 + 4 T1`、正反 50/50），
+支持全流程 `full_cycle`、因果预热跟踪专项 `track_handoff`、Sim-RTC 异步延迟与 50 ms 伺服滞后。
+需要一键运行 `T0/T1/T2/T3 + real_anchor` 五层套件并生成 Markdown 报告时，优先使用
+`scripts/evaluate_sim2real_suite.py`；需要单层自定义参数或录制双相机视频时，使用下文的
+`scripts/deploy_simulation_policy.py`（`pixi run policy-sim-deploy`）。需要随机生成场景时
 使用 `--deployment.mode=random`。
 
 `deploy_simulation_policy.py` 将训练完成的 LeRobot checkpoint 放入项目的 robosuite / MuJoCo
@@ -18,23 +22,32 @@
 
 ## 1. 快速开始
 
-优先使用已经组合好“基础场景 + 策略 checkpoint + 任务”的部署配置：
+v3 四任务（`pipe_top`、`path_plate`、`trihedral_vertical`、`square_tube_corner`，20 Hz）推荐优先使用
+v3 部署入口 `configs/deploy/smolvla_v3*.yaml` 或五层一键套件 `scripts/evaluate_sim2real_suite.py`：
 
 ```bash
-pixi run policy-sim-deploy \
-  --config_path=configs/deploy/smolvla_l_joint.yaml \
-  --deployment.include_tasks='["l_joint"]' \
-  --deployment.episodes=5
+# 方式一（推荐）：一键跑完 T0 / T1 / T2 / T3 + 真机开环锚点，生成 suite_report.md
+CUDA_VISIBLE_DEVICES=0 MUJOCO_EGL_DEVICE_ID=0 MUJOCO_GL=egl \
+.pixi/envs/default/bin/python scripts/evaluate_sim2real_suite.py \
+  --app_config=configs/deploy/smolvla_v3.yaml \
+  --checkpoint=outputs/train/smolvla_sim_all_v3/checkpoints/130000/pretrained_model
+
+# 方式二：直接用 deploy_simulation_policy.py 跑固定场景或录制视频
+CUDA_VISIBLE_DEVICES=0 MUJOCO_EGL_DEVICE_ID=0 MUJOCO_GL=egl \
+.pixi/envs/default/bin/python scripts/deploy_simulation_policy.py \
+  --config_path=configs/deploy/smolvla_v3_pipe_top.yaml \
+  --policy.checkpoint=outputs/train/smolvla_sim_all_v3/checkpoints/130000/pretrained_model \
+  --deployment.scene_limit=2 \
+  --deployment.record_video=true
 ```
 
-临时更换 checkpoint：
+若使用传统 Pixi 任务调用：
 
 ```bash
 pixi run policy-sim-deploy \
-  --config_path=configs/deploy/smolvla_pipe_top.yaml \
-  --policy.checkpoint=outputs/train/RUN/checkpoints/last/pretrained_model \
+  --config_path=configs/deploy/smolvla_v3.yaml \
   --deployment.include_tasks='["pipe_top"]' \
-  --deployment.episodes=5
+  --deployment.scene_limit=2
 ```
 
 输出目录会自动使用 checkpoint 的实验目录名。上述 checkpoint 会写入
@@ -100,16 +113,30 @@ includes:
 | `policy.checkpoint` | 待加载的 LeRobot checkpoint；部署时必须提供 |
 | `policy.device` | 首选推理设备，例如 `cuda`；不可用时自动选择可用设备 |
 | `camera.render_gpu_device_id` | EGL 离屏渲染使用的 GPU；默认 1，与 GPU 0 上的策略推理解耦 |
-| `deployment.mode` | `scene` 使用固定场景清单，`random` 随机生成场景 |
+| `deployment.mode` | 默认 `scene`（固定场景库 `configs/evaluation_scenes_v3.json`）；传 `random` 切换随机场景 |
 | `deployment.output_root` | checkpoint 实验目录的公共根目录，固定为 `outputs/deploy` |
-| `deployment.scene_bank_path` | 固定场景清单路径；随机模式不读取 |
+| `deployment.scene_bank_path` | 固定场景清单路径（v3 默认 `configs/evaluation_scenes_v3.json`）；随机模式不读取 |
 | `deployment.include_tasks` | scene 和 random 模式通用的任务 ID 过滤器；空列表表示全部任务，不会改变 `deployment.mode` |
+| `deployment.include_tiers` | scene 模式按 `metadata.tier` 筛选分层（如 `'["T0"]'` 或 `'["T1"]'`）；空列表跑全部 |
 | `deployment.episodes` | random 模式连续执行的 episode 数量；scene 模式不使用此字段 |
 | `deployment.scene_limit` | scene 模式每任务只运行前 N 个固定场景；默认 null，执行全部场景 |
+| `deployment.protocol` | `full_cycle`（端到端全流程）或 `track_handoff`（专家因果预热到起焊点后交策略接管） |
+| `deployment.handoff_position_offset_m` | `track_handoff` 起焊入口无碰撞位置扰动（米，如 `0.005`） |
+| `deployment.handoff_rotation_offset_deg` | `track_handoff` 起焊入口无碰撞姿态扰动（度，如 `3.0`） |
+| `deployment.handoff_clear_state_history` | 默认 `true`，成功施加偏置后清空短时运动历史，保留本地任务记忆。用 `false` 复现原接管方式。套件参数为 `--t3_clear_state_history`。 |
+| `deployment.sim_delay_mode` | Sim-RTC 异步推理延迟：`off`（同步）/ `fixed`（固定步数）/ `profile`（实测延迟分布） |
+| `deployment.sim_delay_steps` | `sim_delay_mode=fixed` 时的固定延迟步数（20 Hz 下每步 50 ms） |
+| `deployment.sim_latency_profile` | `sim_delay_mode=profile` 时读取的 `benchmark_inference.py` JSON 路径；留空自动本机测速 |
+| `deployment.sim_servo_lookahead_s` | 模拟真机 `ServoP` 前瞻滞后（秒；`0.05` 对齐真机 50 ms，`0.0` 关闭） |
+| `deployment.simulate_remote_jpeg` | 是否叠加远端 `serve_policy` 同款长边缩放 + JPEG 有损压缩伪影 |
+| `deployment.check_real_base_fence` | 是否按真机 Elfin Base 软围栏统计越界步数 `base_fence_violations` |
 | `deployment.profile` | 将阶段耗时、实际预测次数与动作复用率写入 episode summary |
-| `deployment.max_steps` | 每条 episode 的最大策略步数 |
+| `deployment.max_steps` | 每条 episode 的最大策略步数（`track_handoff` 仅计入接管后的策略步数） |
 | `deployment.seed` | 随机模式第 0 条 episode 的随机种子 |
-| `deployment.record_video` | 是否录制全局与腕部相机视频 |
+| `deployment.record_video` | 是否录制视频（默认采用极速 `preview` H.264 异步编码档位） |
+| `deployment.video_layout` | `split`（`global.mp4` + `wrist.mp4`）或 `side_by_side`（单文件双视角+HUD `preview.mp4`） |
+| `deployment.video_stride` | 视频抽帧步长（`1` 为全帧率，`2` 为半帧率轻量预览） |
+| `deployment.video_keep_only_failed` | 为 `true` 时仅保留未通过 `success` 的失败回合视频，成功回合自动清理 |
 
 焊缝完成判定阈值和碰撞帧保留时间由
 [`src/welding_path_vla/core/deployment_rules.py`](../src/welding_path_vla/core/deployment_rules.py)
@@ -223,23 +250,21 @@ preprocessor。是否由 processor 添加 batch 维、图像 resize 和语言 to
 
 ## 6. 动作执行与多速率控制
 
-默认时序为：
+v3 默认时序为（可在 `configs/base.yaml` 的 `timing:` 查看）：
 
 ```text
-策略 / RGB：30 Hz
+策略 / RGB：20 Hz（双相机独立 600 Hz 硬件延迟回溯：全局 30–62 ms，腕部 10–30 ms）
 关节控制：120 Hz
 MuJoCo 物理：600 Hz
 ```
 
-每个 30 Hz 策略目标进入环境前依次经过：
+每个 20 Hz 策略目标进入环境前依次经过：
 
-1. **动作解码**：检查 6D rotation 能否转换为有效姿态；
-2. **平移增量限制**：单步最大平移量为
-   `safety.tcp_speed_limit_m_s / timing.policy_hz`；
-3. **IK**：把绝对 TCP 位姿变为六关节目标；
-4. **安全门**：检查当前状态和关节命令是否越过带余量的关节范围；
-5. **控制插值**：一个策略周期内以 120 Hz 更新中间 TCP/关节目标；
-6. **物理步进**：MuJoCo 以 600 Hz 执行动力学和接触计算。
+1. **动作获取与可选 Sim-RTC 异步延迟**：同步模式直接弹出 `ActionQueue`；当 `sim_delay_mode != off` 或启用 `deployment.rtc` 时，由 `SimRTCDriver` 按实测/固定延迟消耗旧队列并调用 `predict_rtc_chunk` 合并新块；
+2. **动作解码与平移增量限制**：检查 6D rotation 有效性，单步最大平移量为 `deployment.max_target_increment_m` 或 `safety.tcp_speed_limit_m_s / timing.policy_hz`；
+3. **可选真机 Base 软围栏检测与伺服滞后**：`check_real_base_fence=true` 时记录越界诊断；`sim_servo_lookahead_s > 0` 时由 `ServoLagFilter` 施加指数 SLERP 前瞻滞后；
+4. **IK 与安全门**：把执行位姿变为六关节目标并检查残差与关节软限位；
+5. **控制插值与物理步进**：一个策略周期内以 120 Hz 更新关节目标、600 Hz 执行 MuJoCo 动力学与接触检测。
 
 平移目标过大时不会立即终止。程序会把目标裁剪到单步上限，设置
 `action_increment=true`，在 `step_error` 中记录裁剪前后数值，然后继续闭环。这能避免模型
@@ -297,15 +322,14 @@ random 模式使用同一判据。
 | `action_violation` | 9D 动作无法转换为有效位姿等动作错误 |
 | `safety_violation: ...` | IK 残差过大、关节命令越界或其他安全门异常 |
 
-必须区分三个字段：
+必须区分四个字段：
 
 - `completed`：是否以 `termination_reason == completed` 自然退出；
 - `diagnostics.termination.natural`：同一自然退出状态的诊断表示；
-- `evaluation.success`：是否同时满足完成度、方向、位置、姿态、速度、安全和正常终止条件。
+- `evaluation.success`：**主任务成功率**（到达起焊 ≤ 10 mm、走至末端 5% 区域且闭环须经中段、5 mm 覆盖 ≥ 85%、方向 ≥ 80%、无硬碰撞/违规）；
+- `evaluation.precision_success`：**精焊进阶参考档**，在 `success` 基础上额外要求纯跟踪核心窗口内 `3 mm 覆盖 ≥ 85%`、`CTE P95 ≤ 2.5 mm`、`CTE Max ≤ 5.0 mm` 且 `姿态 P95 ≤ 3.0°`。
 
-因此视频看起来顺利且 `completed=true`，也可能因为 CTE、速度误差、动作裁剪、关节速度或
-加速度越界而得到 `evaluation.success=false`。论文主表应使用 `evaluation.success`，自然退出
-只用于判断策略是否走到了任务末端。完整指标定义见[评估规范](evaluation.md)。
+因此视频看起来顺利且 `completed=true`，仍可能因覆盖不足、方向偏差或精焊误差超限导致 `evaluation.success=false` 或 `evaluation.precision_success=false`。完整精焊分解指标与分层汇报结构见[v3 固定场景与分层 Sim2Real 评测指南](fixed-scene-evaluation.md#4-评测指标字典与报告解读)。
 
 ## 8. 自动评价何时触发
 
@@ -433,35 +457,32 @@ episode 报告包含：
 
 ## 10. 切换策略与任务
 
-现有 SmolVLA、Trajectory-VLA、π0 和 π0.5 均提供模块化部署入口。任务后缀包括：
+v3 四任务部署入口位于 `configs/deploy/smolvla_v3*.yaml`，对应任务 ID：
 
 ```text
-l_joint
-pipe_bottom
 pipe_top
-curve_plate
-trihedral_horizontal
+path_plate
 trihedral_vertical
+square_tube_corner
 ```
 
 例如：
 
 ```bash
-# 同一个 SmolVLA checkpoint 切换任务
-pixi run policy-sim-deploy \
-  --config_path=configs/deploy/smolvla_curve_plate.yaml
+# 运行全部 4 个 v3 任务（默认读取 configs/evaluation_scenes_v3.json）
+CUDA_VISIBLE_DEVICES=0 MUJOCO_EGL_DEVICE_ID=0 MUJOCO_GL=egl \
+.pixi/envs/default/bin/python scripts/deploy_simulation_policy.py \
+  --config_path=configs/deploy/smolvla_v3.yaml
 
-# 同一个任务切换策略
-pixi run policy-sim-deploy \
-  --config_path=configs/deploy/trajectory_vla_curve_plate.yaml
-```
-
-默认即执行全部任务；只运行曲线平板任务时：
-
-```bash
-pixi run policy-sim-deploy \
-  --config_path=configs/deploy/trajectory_vla.yaml \
-  --deployment.include_tasks='["curve_plate"]'
+# 只运行平板对接焊任务的 T0 分层，并叠加 Sim-RTC 固定 2 步延迟与 50 ms 伺服滞后
+CUDA_VISIBLE_DEVICES=0 MUJOCO_EGL_DEVICE_ID=0 MUJOCO_GL=egl \
+.pixi/envs/default/bin/python scripts/deploy_simulation_policy.py \
+  --config_path=configs/deploy/smolvla_v3_path_plate.yaml \
+  --deployment.include_tiers='["T0"]' \
+  --deployment.sim_delay_mode=fixed \
+  --deployment.sim_delay_steps=2 \
+  --deployment.sim_servo_lookahead_s=0.05 \
+  --deployment.check_real_base_fence=true
 ```
 
 程序按文件名排序读取 `configs/tasks/*.yaml`，保留相同的模型、checkpoint、episode 数和安全

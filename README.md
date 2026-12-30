@@ -72,7 +72,9 @@ scripts/
 ├── show_policy_config.py       # 策略配置检查
 ├── train_policy.py             # 模型训练
 ├── evaluate_policy.py          # 留出数据离线评估
-└── deploy_simulation_policy.py # robosuite 闭环部署
+├── deploy_simulation_policy.py # robosuite 单层闭环部署与录制
+├── evaluate_sim2real_suite.py  # v3 五层 Sim2Real 闭环与真机锚点评测套件
+└── generate_evaluation_scenes.py # v3 分层固定场景库生成
 ```
 
 仿真原始 episode 是唯一事实源，使用 `trajectory.npz + global.mp4 + wrist.mp4 + metadata.json`。实际 TCP、专家参考和安全命令均保存为绝对轨迹；动作同时保存 seam、robot base 和 world frame 表达。`build_relative_actions` 可构造相对预测时刻 TCP、共享同一锚点的 9D future chunk 与有效 mask。每条记录包含 N 个命令与 N+1 个同步状态/图像。
@@ -125,18 +127,21 @@ pixi run policy-sim-deploy --config_path=configs/act.yaml --policy.checkpoint=ou
 
 完整的数据约定、checkpoint、日志和评估说明见 [ACT pipeline](docs/act-pipeline.md)。
 
-SmolVLA 基线可使用统一的多任务 LeRobot 数据集和相同入口：
+SmolVLA 基线可使用统一的多任务 LeRobot 数据集和相同入口（v3 20 Hz 四任务闭环评估优先使用[v3 固定场景与分层 Sim2Real 评测指南](docs/fixed-scene-evaluation.md)）：
 
 ```bash
-pixi run policy-data-check --config_path=configs/smolvla.yaml
-pixi run train-policy --config_path=configs/smolvla.yaml
-pixi run policy-evaluate --config_path=configs/smolvla.yaml --policy.checkpoint=CHECKPOINT
-pixi run policy-sim-deploy --config_path=configs/deploy/smolvla_l_joint.yaml
-pixi run policy-sim-deploy --config_path=configs/deploy/smolvla_pipe_bottom.yaml
-pixi run policy-sim-deploy --config_path=configs/deploy/smolvla_pipe_top.yaml
-pixi run policy-sim-deploy --config_path=configs/deploy/smolvla_curve_plate.yaml
-pixi run policy-sim-deploy --config_path=configs/deploy/smolvla_trihedral_vertical.yaml
-pixi run policy-sim-deploy --config_path=configs/deploy/smolvla_trihedral_horizontal.yaml
+pixi run policy-data-check --config_path=configs/smolvla_sim_all_v3.yaml
+pixi run train-policy --config_path=configs/smolvla_sim_all_v3.yaml
+# 一键运行 T0 / T1 / T2 / T3 + 真机开环锚点，输出 suite_report.md 与 suite_report.json
+CUDA_VISIBLE_DEVICES=0 MUJOCO_EGL_DEVICE_ID=0 MUJOCO_GL=egl \
+.pixi/envs/default/bin/python scripts/evaluate_sim2real_suite.py \
+  --app_config=configs/deploy/smolvla_v3.yaml \
+  --checkpoint=outputs/train/smolvla_sim_all_v3/checkpoints/130000/pretrained_model
+# 单层自定义参数或录制双相机视频
+CUDA_VISIBLE_DEVICES=0 MUJOCO_EGL_DEVICE_ID=0 MUJOCO_GL=egl \
+.pixi/envs/default/bin/python scripts/deploy_simulation_policy.py \
+  --config_path=configs/deploy/smolvla_v3_pipe_top.yaml \
+  --deployment.record_video=true
 ```
 
 配置由 `base.yaml`、`tasks/`、`policies/` 和 `deploy/` 分层组合；部署时更换一个入口
