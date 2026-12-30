@@ -39,7 +39,7 @@ def is_within_base_fence(position_mm: np.ndarray) -> bool:
     """判断 Base 系 TCP 位置是否处于工作区软围栏内。"""
     x, y, z = position_mm
     return bool(
-        np.isfinite(position_mm).all() and -400 <= x <= 300 and 200 <= y <= 500 and z >= -13
+        np.isfinite(position_mm).all() and -400 <= x <= 300 and 200 <= y <= 600 and z >= -13
     )
 
 
