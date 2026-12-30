@@ -303,8 +303,14 @@ class LeRobotRuntime:
         self.queue_clear_count = 0
         self.memory = self.last_prediction = None
         self.memory_timestamp = self.memory_task = None
-        if self.state_history is not None:
-            self.state_history.samples.clear()
+        self.clear_state_history()
+
+    def clear_state_history(self) -> bool:
+        """只丢弃短时运动样本，返回是否清除了历史，保留任务记忆。"""
+        if self.state_history is None or not self.state_history.samples:
+            return False
+        self.state_history.samples.clear()
+        return True
 
     def runtime_info(self) -> dict[str, Any]:
         """返回与远端服务和统一部署入口对齐的模型能力元数据。"""
@@ -430,8 +436,7 @@ class LeRobotRuntime:
                 self.memory_timestamp = None
                 self.memory_task = task
                 self.action_queue.clear()
-                if self.state_history is not None:
-                    self.state_history.samples.clear()
+                self.clear_state_history()
             if self.memory_timestamp is not None and observation.timestamp < self.memory_timestamp:
                 raise ValueError("Out-of-order observation: reset before replaying an episode")
         config = getattr(self.policy, "config", None)
@@ -440,6 +445,26 @@ class LeRobotRuntime:
         if self.state_history is None:
             self.state_history = RobotStateHistory(tuple(config.state_history_offsets_s))
         self.state_history.record(observation.timestamp, observation.state)
+
+    def observe_warmup(self, observation: Observation, step_index: int = 0) -> None:
+        """在专家因果预热期间推进状态历史与递归任务记忆，不产生或缓存动作。
+
+        Args:
+            observation: 预热步骤产生的真实环境观测。
+            step_index: 预热阶段步序号，用于按 ``n_action_steps`` 节拍推进递归记忆。
+        """
+        self.record_state(observation)
+        if not self.uses_memory:
+            return
+        stride = max(1, int(getattr(self.policy.config, "n_action_steps", 1)))
+        if step_index % stride != 0:
+            return
+        import torch
+
+        with torch.no_grad(), self.autocast_context():
+            processed = self.preprocessor(self.observation_sample(observation))
+            self.memory = self.policy.observe_memory(processed, self.memory)
+            self.memory_timestamp = observation.timestamp
 
     def discard_pending_actions(self) -> None:
         """限幅后丢弃旧锚点的余下动作，下一步依据真实 TCP 重新预测。"""

@@ -604,6 +604,25 @@ class DeploymentConfig:
     zero_pair_residual: bool = False
     max_ik_residual: float | None = None
     max_target_increment_m: float | None = None
+    # 评测协议：full_cycle（全流程主榜单）或 track_handoff（专家因果预热接管跟踪专项）。
+    protocol: str = "full_cycle"
+    # track_handoff 接管点叠加的受控初始位置/姿态偏差，模拟靠近不准后的纠偏场景。
+    handoff_position_offset_m: float = 0.0
+    handoff_rotation_offset_deg: float = 0.0
+    # 成功施加瞬时偏置后只清空短时运动历史，保留预热的任务记忆。
+    handoff_clear_state_history: bool = True
+    # 场景库分层筛选：空列表跑全部；可指定 ["T0"] 或 ["T1"]。
+    include_tiers: list[str] = field(default_factory=list)
+    # Sim-RTC 异步推理延迟模式：off（同步）/ fixed（固定步数）/ profile（按实测分布采样）。
+    sim_delay_mode: str = "off"
+    sim_delay_steps: int = 0
+    sim_latency_profile: str | None = None
+    # 模拟真机 ServoP 前瞻滞后（秒；0.0 关闭，0.05 对齐真机 50 ms lookahead）。
+    sim_servo_lookahead_s: float = 0.0
+    # 仿真送入模型前可选叠加远端 serve_policy 的长边缩放 + JPEG 压缩伪影。
+    simulate_remote_jpeg: bool = False
+    # 是否按真机 Base 软围栏做越界诊断。
+    check_real_base_fence: bool = False
 
 
 @dataclass(slots=True)
@@ -704,6 +723,17 @@ class AppConfig:
             raise ValueError("camera.offscreen_backend must be egl, glfw, or osmesa")
         if self.camera.render_gpu_device_id < -1:
             raise ValueError("camera.render_gpu_device_id must be -1 or a non-negative GPU index")
+        if self.deployment.protocol not in {"full_cycle", "track_handoff"}:
+            raise ValueError("deployment.protocol must be full_cycle or track_handoff")
+        if self.deployment.sim_delay_mode not in {"off", "fixed", "profile"}:
+            raise ValueError("deployment.sim_delay_mode must be off, fixed, or profile")
+        if (
+            self.deployment.sim_delay_steps < 0
+            or self.deployment.sim_servo_lookahead_s < 0
+            or self.deployment.handoff_position_offset_m < 0
+            or self.deployment.handoff_rotation_offset_deg < 0
+        ):
+            raise ValueError("deployment delay, lookahead, and handoff offsets must be nonnegative")
         if any(len(value) != 3 for value in asdict(self.scene).values() if isinstance(value, list)):
             raise ValueError("scene vectors must contain three values")
         if not 0 <= self.randomization.recovery_probability <= 1:

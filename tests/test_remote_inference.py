@@ -457,6 +457,9 @@ def test_remote_runtime_forwards_state_history_for_traj_vla() -> None:
     client = RemoteLeRobotRuntime(f"http://127.0.0.1:{server.bound_port}", timeout_s=3.0)
     try:
         assert client.state_history_offsets_s == [-8 / 30, -4 / 30, 0.0]
+        # T3 扰动前缓存的接近帧不应进入接管后的首次远端请求。
+        client.record_state(make_sample_observation("forward", timestamp=-0.1))
+        assert client.clear_state_history() and not client.pending_state_history
         # 前 3 步消费第 1 块，第 4 步触发第 2 次远端预测时应携带前 3 步的中间状态。
         for step in range(4):
             client.select_action(make_sample_observation("forward", timestamp=step / 30.0))

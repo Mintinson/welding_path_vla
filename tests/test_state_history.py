@@ -158,6 +158,11 @@ def test_runtime_records_every_tick_with_eight_step_action_queue():
     assert chunk.shape == (8, 9) and not runtime.action_queue
     assert runtime.prediction_count == 3
     torch.testing.assert_close(batches[-1][OBS_STATE][0], state_sequence([1 / 30, 5 / 30, time]))
+    memory = runtime.memory = torch.ones(1, 8, 16)
+    runtime.memory_timestamp = time
+    assert runtime.clear_state_history()
+    assert runtime.memory is memory and runtime.memory_timestamp == time
+    assert not runtime.clear_state_history()
     runtime.preprocessor = SimpleNamespace(reset=lambda: None)
     runtime.postprocessor = SimpleNamespace(reset=lambda: None)
     runtime.reset()

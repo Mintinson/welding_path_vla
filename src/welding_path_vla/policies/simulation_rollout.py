@@ -36,6 +36,8 @@ from welding_path_vla.dataset.video import VideoRecorder
 from welding_path_vla.evaluation import evaluate_trace
 from welding_path_vla.evaluation.adapters import SAFETY_SIGNALS
 from welding_path_vla.evaluation.rollout_metrics import evaluate_rollout
+from welding_path_vla.evaluation.rollout_summary import rollout_metric_summary
+from welding_path_vla.evaluation.rollout_visualizer import compose_preview_frame
 from welding_path_vla.evaluation.schema import (
     EvaluationTrace,
     InstructionAssessment,
@@ -43,18 +45,26 @@ from welding_path_vla.evaluation.schema import (
     Termination,
 )
 from welding_path_vla.policies.base import Observation, Policy
+from welding_path_vla.policies.remote import detect_image_max_side
 from welding_path_vla.policies.rollout_diagnostics import (
     RolloutCompletion,
     build_rollout_diagnostics,
     new_rollout_arrays,
 )
 from welding_path_vla.policies.rollout_performance import RolloutPerformance
+from welding_path_vla.policies.sim_rtc import (
+    ServoLagFilter,
+    SimRTCDriver,
+    apply_remote_jpeg_compression,
+    pose_within_real_base_fence,
+)
 from welding_path_vla.robot import SafetyMonitor, SafetyViolation
 from welding_path_vla.simulation import ExpertTrajectory, WeldingEnv
 from welding_path_vla.simulation.evaluation_scenes import (
     config_for_scene,
     load_scene_bank,
     replay_scene,
+    scene_metadata,
     scene_task_ids,
 )
 from welding_path_vla.simulation.task_sampling import (
@@ -123,6 +133,80 @@ def terminal_video_frame_count(
     return max(1, round(COLLISION_FRAME_HOLD_S * fps))
 
 
+def run_track_handoff_warmup(
+    simulation: WeldingEnv,
+    config: AppConfig,
+    runtime: Any,
+    expert: ExpertTrajectory,
+    rng: np.random.Generator,
+) -> tuple[Any, int, float, float]:
+    """用专家轨迹走完接近段并因果喂入观测，使记忆、状态历史与相机延迟处于真实预热态。
+
+    Args:
+        simulation: 已重置到初始关节角的仿真环境。
+        config: 当前回合配置，包含接管点可选的位置与姿态偏置幅值。
+        runtime: 待接管的策略运行时。
+        expert: 当前场景对应的专家参考轨迹。
+        rng: 确定性随机数生成器，用于采样无碰撞接管偏置方向。
+
+    Returns:
+        ``(接管时刻观测, 预热步数, 实际位置偏置毫米, 实际姿态偏置度)``。
+    """
+    suite_observation = simulation.observe()
+    observe_warmup = getattr(runtime, "observe_warmup", None)
+    record_state = getattr(runtime, "record_state", None)
+    warmup_steps = 0
+    for frame in expert.frames:
+        if frame.phase is not Phase.APPROACH:
+            break
+        state = simulation.state()
+        images = simulation.images_from_observation(suite_observation)
+        obs = Observation.from_state(
+            warmup_steps / config.timing.policy_hz,
+            images,
+            np.concatenate(
+                (state.joint_position, state.tcp.position, state.tcp.quaternion_wxyz)
+            ).astype(np.float32),
+            config.task,
+        )
+        if callable(observe_warmup):
+            observe_warmup(obs, warmup_steps)
+        elif callable(record_state):
+            record_state(obs)
+        pose_action = np.concatenate([frame.pose.position, frame.pose.quaternion_wxyz])
+        suite_observation = simulation.step(pose_action)[0]
+        warmup_steps += 1
+
+    # 在起焊入口可选施加无碰撞受控偏置（T3 纠偏测试），模拟“靠近略不准”。
+    pos_off_m = float(config.deployment.handoff_position_offset_m)
+    rot_off_deg = float(config.deployment.handoff_rotation_offset_deg)
+    applied_pos_mm = 0.0
+    applied_rot_deg = 0.0
+    if pos_off_m > 0.0 or rot_off_deg > 0.0:
+        for _ in range(24):
+            pos_vec = np.zeros(3, dtype=np.float64)
+            if pos_off_m > 0.0:
+                direction = rng.standard_normal(3)
+                direction[2] = abs(direction[2])  # 偏向抬高，降低直接插进工件的概率。
+                norm = float(np.linalg.norm(direction))
+                if norm > 1e-6:
+                    pos_vec = direction / norm * pos_off_m
+            rot_vec = None
+            if rot_off_deg > 0.0:
+                axis = rng.standard_normal(3)
+                axis_norm = float(np.linalg.norm(axis))
+                if axis_norm > 1e-6:
+                    rot_vec = axis / axis_norm * np.radians(rot_off_deg)
+            if simulation.perturb_tcp(pos_vec, rot_vec):
+                applied_pos_mm = float(np.linalg.norm(pos_vec) * 1000.0)
+                applied_rot_deg = float(
+                    np.degrees(np.linalg.norm(rot_vec)) if rot_vec is not None else 0.0
+                )
+                suite_observation = simulation.observe()
+                break
+    return suite_observation, warmup_steps, applied_pos_mm, applied_rot_deg
+
+
 def rollout_episode(
     config: AppConfig,
     runtime: Policy,
@@ -166,24 +250,59 @@ def rollout_episode(
     rng = np.random.default_rng(seed)
     performance = RolloutPerformance(config.deployment.profile)
     with performance.measure("environment_init"):
-        simulation = WeldingEnv(config, seed)
+        # rollout_episode 自行管理终止，避免 track_handoff 预热提前耗尽 robosuite horizon。
+        simulation = WeldingEnv(config, seed, ignore_done=True)
     output.mkdir(parents=True, exist_ok=False)
     (output / "config.json").write_text(
         json.dumps(config.as_dict(), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
-    # 可选视频录制：按配置的相机名称和控制频率启动。
+    # 可选视频录制：采用 preview 极速异步编码档位，支持单路双画面+HUD 或双路分文件及抽帧。
     camera_names = (config.camera.global_name, config.camera.wrist_name)
+    video_layout = config.deployment.video_layout
+    video_stride = config.deployment.video_stride
+    video_fps = max(1, round(config.timing.policy_hz / video_stride))
+    recorder_channels = ("preview",) if video_layout == "side_by_side" else camera_names
     recorder = (
-        VideoRecorder.start(output, camera_names, config.timing.policy_hz)
+        VideoRecorder.start(output, recorder_channels, video_fps, profile="preview")
         if config.deployment.record_video
         else None
     )
+    meta_for_hud = scene_metadata(scene)
+    hud_tier = str(meta_for_hud.get("tier", "sim"))
+    hud_dir = "fwd" if config.task.direction == "forward" else "rev"
+
+    def encode_video_payload(
+        frame_images: dict[str, np.ndarray],
+        step_idx: int,
+        status_tag: str,
+        dist_mm: float | None,
+        prog_val: float | None,
+        is_tracking_frame: bool = False,
+        is_collision_frame: bool = False,
+        coll_text: str = "",
+    ) -> dict[str, np.ndarray]:
+        """按布局生成送入异步编码器的单步画面字典。"""
+        if video_layout != "side_by_side":
+            return frame_images
+        preview = compose_preview_frame(
+            frame_images[camera_names[0]],
+            frame_images[camera_names[1]],
+            title=f"{config.task.task_id} ep{episode:02d} [{hud_dir}/{hud_tier}] step {step_idx}",
+            status=status_tag,
+            seam_distance_mm=dist_mm,
+            seam_progress=prog_val,
+            collision_text=coll_text,
+            is_tracking=is_tracking_frame,
+            is_collision=is_collision_frame,
+        )
+        return {"preview": preview}
 
     # 初始化轨迹数组：所有需要的字段都是 list，便于逐步 append，最后转 np.ndarray。
     arrays = new_rollout_arrays()
     termination_reason = "timeout"
+    sim_rtc_driver: SimRTCDriver | None = None
     try:
         # ---------- 任务准备 ----------
         setup_started = performance.start()
@@ -226,31 +345,104 @@ def rollout_episode(
         # 上一帧关节速度（用于加速度超限检测）和上一帧焊缝进度（用于投影单调性）。
         previous_velocity: np.ndarray | None = None
         previous_progress = 0.0
-        suite_observation = simulation.observe()
+        warmup_steps = 0
+        handoff_pos_mm = 0.0
+        handoff_rot_deg = 0.0
+        history_cleared = False
+        if config.deployment.protocol == "track_handoff":
+            suite_observation, warmup_steps, handoff_pos_mm, handoff_rot_deg = (
+                run_track_handoff_warmup(simulation, config, runtime, expert, rng)
+            )
+            # 仅成功瞬移才会引入非物理速度。首个策略观测将成为新历史的起点。
+            if config.deployment.handoff_clear_state_history and (
+                handoff_pos_mm or handoff_rot_deg
+            ):
+                clear_history = getattr(runtime, "clear_state_history", None)
+                if callable(clear_history):
+                    history_cleared = clear_history()
+        else:
+            suite_observation = simulation.observe()
+
+        use_sim_rtc = config.deployment.sim_delay_mode != "off" or (
+            config.deployment.rtc is not None and config.deployment.rtc.mode != "off"
+        )
+        sim_rtc_driver = (
+            SimRTCDriver(
+                runtime,
+                config.deployment,
+                config.timing.policy_hz,
+                inference_seed if inference_seed is not None else seed,
+            )
+            if use_sim_rtc
+            else None
+        )
+        if sim_rtc_driver is not None:
+            sim_rtc_driver.reset()
+        servo_lag = ServoLagFilter(
+            config.deployment.sim_servo_lookahead_s,
+            1.0 / config.timing.policy_hz,
+        )
+        servo_lag.reset(simulation.tcp_pose())
+        base_rotation = simulation.base_rotation()
+        base_position = np.asarray(config.scene.robot_base_position_m, dtype=np.float64)
+        base_fence_violations = 0
+        chunk_boundaries: list[bool] = []
+        policy_cfg = getattr(getattr(runtime, "policy", None), "config", None)
+        jpeg_max_side = config.deployment.remote_image_size or (
+            detect_image_max_side(policy_cfg) if policy_cfg is not None else None
+        )
         performance.record("scene_setup", setup_started)
 
         # ---------- 主控制循环 ----------
         loop_started = performance.start()
+        last_dist_mm: float | None = None
+        last_prog: float | None = 0.0
+        last_track = False
         for step in range(config.deployment.max_steps):
             # 每步开始时获取当前状态和图像，构造策略输入。
             state = simulation.state()
             images = simulation.images_from_observation(suite_observation)
-            if recorder:
+            if recorder and step % video_stride == 0:
                 with performance.measure("video_append"):
-                    recorder.append(images)
+                    recorder.append(
+                        encode_video_payload(
+                            images,
+                            step,
+                            "TRACK" if last_track else "APPROACH",
+                            last_dist_mm,
+                            last_prog,
+                            is_tracking_frame=last_track,
+                        )
+                    )
 
             # 构造统一的 Observation：包含时间、图像、状态向量、任务指令和工艺参数。
             observation = Observation.from_state(
-                step / config.timing.policy_hz,
+                (warmup_steps + step) / config.timing.policy_hz,
                 images,
                 np.concatenate(
                     (state.joint_position, state.tcp.position, state.tcp.quaternion_wxyz)
                 ).astype(np.float32),
                 config.task,
             )
-            # 策略推理：返回绝对末端执行器动作（位置 + rotation-6D）。
+            # 策略推理：返回绝对末端执行器动作（位置 + rotation-6D），同步记录换块时刻。
             with performance.measure("policy"):
-                action = runtime.select_action(observation)
+                if sim_rtc_driver is not None:
+                    action = sim_rtc_driver.select_action(observation)
+                    is_boundary = sim_rtc_driver.last_step_was_boundary
+                else:
+                    policy_obs = (
+                        apply_remote_jpeg_compression(
+                            observation,
+                            jpeg_max_side,
+                            config.deployment.remote_jpeg_quality,
+                        )
+                        if config.deployment.simulate_remote_jpeg
+                        else observation
+                    )
+                    before_preds = int(getattr(runtime, "prediction_count", 0))
+                    action = runtime.select_action(policy_obs)
+                    is_boundary = int(getattr(runtime, "prediction_count", 0)) > before_preds
+            chunk_boundaries.append(is_boundary)
 
             # 初始化本步诊断变量；若执行失败，这些字段保持默认值（NaN/False/空）。
             command_position = np.full(3, np.nan)
@@ -283,21 +475,32 @@ def rollout_episode(
                     )
                     # 后续绝对目标仍以旧 TCP 为锚点；限幅后立即丢弃策略缓存的动作，
                     # 以免策略内部仍按未限幅的目标计算，导致误差累积。
-                    discard_pending = getattr(runtime, "discard_pending_actions", None)
-                    if callable(discard_pending):
-                        discard_pending()
+                    if sim_rtc_driver is not None:
+                        sim_rtc_driver.discard_pending_actions()
+                    else:
+                        discard_pending = getattr(runtime, "discard_pending_actions", None)
+                        if callable(discard_pending):
+                            discard_pending()
 
-                # 记录最终命令位姿（限幅后的）。
-                command_position = command_pose.position
-                command_quaternion = command_pose.quaternion_wxyz
+                if config.deployment.check_real_base_fence and not pose_within_real_base_fence(
+                    command_pose, base_rotation, base_position
+                ):
+                    base_fence_violations += 1
+
+                # 可选施加真机 ServoP 前瞻滞后平滑，复现 50 ms 伺服跟踪滞后。
+                executed_pose = servo_lag.apply(command_pose)
+                command_position = executed_pose.position
+                command_quaternion = executed_pose.quaternion_wxyz
 
                 # IK 求解：从目标位姿求关节指令，残差过大视为安全违规。
-                joint_command, residual = simulation.solve_ik(command_pose)
+                joint_command, residual = simulation.solve_ik(executed_pose)
                 if residual > max_ik_residual:
                     raise SafetyViolation(f"IK residual too large: {residual:.6f}")
                 safety.validate_state(state)
                 safety.validate_joint_command(joint_command)
-                pose_action = np.concatenate([command_pose.position, command_pose.quaternion_wxyz])
+                pose_action = np.concatenate(
+                    [executed_pose.position, executed_pose.quaternion_wxyz]
+                )
                 with performance.measure("simulation"):
                     suite_observation = simulation.step(pose_action)[0]
                 collision_pairs = simulation.last_collision_pairs
@@ -376,6 +579,9 @@ def rollout_episode(
             arrays["action_increment"].append(action_increment)
             arrays["step_error"].append(step_error)
             arrays["track_mask"].append(track)
+            last_dist_mm = float(seam_distance * 1000.0)
+            last_prog = float(alpha)
+            last_track = bool(track)
 
             # ---------- 终止判定 ----------
             # 硬失败（碰撞/动作违规/安全违规）立即终止。
@@ -399,10 +605,31 @@ def rollout_episode(
             terminal_images = simulation.images_from_observation(suite_observation)
             terminal_frames = terminal_video_frame_count(
                 termination_reason,
-                config.timing.policy_hz,
+                video_fps,
+            )
+            term_collision = termination_reason == "collision"
+            term_pairs = str(arrays["collision_pairs"][-1]) if arrays["collision_pairs"] else ""
+            term_status = (
+                "COLLISION"
+                if term_collision
+                else (
+                    "COMPLETED"
+                    if termination_reason == "completed"
+                    else ("TIMEOUT" if termination_reason == "timeout" else "STOPPED")
+                )
+            )
+            term_payload = encode_video_payload(
+                terminal_images,
+                len(arrays["timestamp"]),
+                term_status,
+                last_dist_mm,
+                last_prog,
+                is_tracking_frame=last_track,
+                is_collision_frame=term_collision,
+                coll_text=term_pairs,
             )
             for _ in range(terminal_frames):
-                recorder.append(terminal_images)
+                recorder.append(term_payload)
         trajectory = {name: np.asarray(values) for name, values in arrays.items()}
         trace_path = output / "rollout.npz"
         np.savez_compressed(
@@ -411,9 +638,21 @@ def rollout_episode(
         )
         track_frames = [frame for frame in expert.frames if frame.phase is Phase.TRACK]
         seam_points = np.stack([frame.pose.position for frame in track_frames])
+        seam_quaternions = np.stack([frame.pose.quaternion_wxyz for frame in track_frames])
+        seam_normals = np.stack([seam.sample(frame.seam_progress).normal for frame in track_frames])
         # 轨迹包含策略执行前的 TCP，避免第一步跨过起端窗口时误判为从未进入焊缝。
         metric_positions = np.concatenate(
             (trajectory["observation_tcp_position"][:1], trajectory["tcp_position"])
+        )
+        metric_quaternions = np.concatenate(
+            (
+                trajectory["observation_tcp_quaternion_wxyz"][:1],
+                trajectory["tcp_quaternion_wxyz"],
+            )
+        )
+        metric_timestamps = np.concatenate((np.array([0.0]), trajectory["timestamp"]))
+        metric_boundaries = np.concatenate(
+            (np.array([False]), np.asarray(chunk_boundaries, dtype=bool))
         )
         evaluation = evaluate_rollout(
             metric_positions,
@@ -422,6 +661,13 @@ def rollout_episode(
             config.evaluation,
             np.concatenate((np.array([False]), trajectory["track_mask"])),
             seam_is_closed=seam.is_closed,
+            quaternions_wxyz=metric_quaternions,
+            seam_quaternions_wxyz=seam_quaternions,
+            seam_normals=seam_normals,
+            timestamps=metric_timestamps,
+            desired_speed_mps=config.task.speed_mps,
+            chunk_boundaries=metric_boundaries,
+            seam_id=seam.seam_id,
         ).as_dict()
         if config.evaluation.report_detailed_metrics and np.sum(trajectory["track_mask"]) >= 2:
             safety_signals = {
@@ -472,9 +718,35 @@ def rollout_episode(
             }
         )
         diagnostics["deployment_rules"] = deployment_rules_metadata()
+        diagnostics["protocol"] = config.deployment.protocol
+        meta = scene_metadata(scene)
+        if meta:
+            diagnostics["scene_metadata"] = meta
+        if config.deployment.protocol == "track_handoff":
+            diagnostics["handoff"] = {
+                "warmup_steps": warmup_steps,
+                "position_offset_mm": round(handoff_pos_mm, 3),
+                "rotation_offset_deg": round(handoff_rot_deg, 3),
+                "clear_state_history": config.deployment.handoff_clear_state_history,
+                "state_history_cleared": history_cleared,
+            }
+        if sim_rtc_driver is not None:
+            diagnostics["sim_rtc"] = sim_rtc_driver.telemetry_summary()
+        if config.deployment.sim_servo_lookahead_s > 0.0:
+            diagnostics["sim_servo_lookahead_s"] = config.deployment.sim_servo_lookahead_s
+        if config.deployment.check_real_base_fence:
+            diagnostics["base_fence_violations"] = base_fence_violations
         if detailed is not None:
             diagnostics["detailed_evaluation"] = detailed
         videos = recorder.finish() if recorder else ()
+        if (
+            videos
+            and config.deployment.video_keep_only_failed
+            and bool(evaluation.get("success", False))
+        ):
+            for video_file in videos:
+                Path(video_file).unlink(missing_ok=True)
+            videos = ()
         performance.record("finalization", finalization_started)
         if config.deployment.profile:
             from OpenGL.GL import GL_RENDERER, glGetString
@@ -503,6 +775,8 @@ def rollout_episode(
         )
         return report
     finally:
+        if sim_rtc_driver is not None:
+            sim_rtc_driver.close()
         if recorder:
             recorder.close()
         simulation.close()
@@ -546,82 +820,6 @@ def deployment_output_dir(config: AppConfig) -> Path:
         / checkpoint_experiment_name(config.policy.checkpoint)
         / datetime.now().strftime("%Y-%m-%d-%H-%M")
     )
-
-
-def rollout_metric_summary(
-    config: AppConfig,
-    reports: list[SimulationRolloutReport],
-) -> dict[str, Any]:
-    """汇总部署来源、整体指标和 episode 分类索引。
-
-    关键点：分母是 len(reports)（全部计划 episode），而非仅有评估的 episode。
-    这样 setup 失败、无评估的 episode 也会拉低成功率，避免"失败被剔除"导致指标虚高。
-
-    Args:
-        config: 本次部署使用的模型与入口配置。
-        reports: 全部 episode 的报告列表。
-
-    Returns:
-        指标在前、episode 分类索引在后的可比较字典。
-    """
-    metrics = [report.evaluation or {} for report in reports]
-    cte = [item["cte_p95_m"] for item in metrics if item.get("cte_p95_m") is not None]
-    count = len(reports)
-    evaluated = [report.evaluation for report in reports if report.evaluation is not None]
-    complete = [report for report in reports if report.completed]
-    success = [
-        report
-        for report in reports
-        if report.evaluation and bool(report.evaluation.get("success", False))
-    ]
-    timeout = [report for report in reports if report.termination_reason == "timeout"]
-    collision = [report for report in reports if report.collision]
-
-    def episode_refs(items: list[SimulationRolloutReport]) -> list[dict[str, str | int]]:
-        """返回跨任务也不会混淆的 episode 索引。"""
-        return [{"task": report.task, "episode": report.episode} for report in items]
-
-    return {
-        "checkpoint": config.policy.checkpoint,
-        "config_path": config.source_config_path,
-        **({"scene_limit": config.deployment.scene_limit} if config.deployment.scene_limit else {}),
-        "metrics": {
-            "episodes": count,
-            "complete_rate": len(complete) / count if count else 0.0,
-            "complete_episodes": len(complete),
-            "success_rate": len(success) / count if count else 0.0,
-            "success_episodes": len(success),
-            "arrival_rate": sum(bool(item.get("reached_start", False)) for item in metrics) / count
-            if count
-            else 0.0,
-            "arrival_episodes": sum(bool(item.get("reached_start", False)) for item in metrics),
-            "timeout_rate": len(timeout) / count if count else 0.0,
-            "timeout_episodes": len(timeout),
-            "collision_rate": len(collision) / count if count else 0.0,
-            "collision_episodes": len(collision),
-            "coverage_ratio_mean": sum(float(item.get("coverage_ratio", 0.0)) for item in metrics)
-            / count
-            if count
-            else 0.0,
-            "direction_ratio_mean": sum(float(item.get("direction_ratio", 0.0)) for item in metrics)
-            / count
-            if count
-            else 0.0,
-            "cte_p95_mean_m": float(np.mean(cte)) if cte else None,
-            "cte_observed_episodes": len(cte),
-            "tracking_frames_mean": float(
-                np.mean([int(item.get("tracking_frames", 0)) for item in evaluated])
-            )
-            if evaluated
-            else 0.0,
-        },
-        "episode_groups": {
-            "complete": episode_refs(complete),
-            "success": episode_refs(success),
-            "timeout": episode_refs(timeout),
-            "collision": episode_refs(collision),
-        },
-    }
 
 
 def deploy_task_episodes(
@@ -702,22 +900,20 @@ def deploy_episodes(config: AppConfig, runtime: Policy) -> list[SimulationRollou
     if config.deployment.mode == "scene":
         if not config.deployment.scene_bank_path:
             raise ValueError("scene mode requires deployment.scene_bank_path")
-        # 场景库模式：加载银行，确定要执行的任务列表。
+        # 场景库模式：加载银行，按任务与可选分层（T0/T1）筛选后执行。
         bank = load_scene_bank(config.deployment.scene_bank_path)
         tasks = scene_task_ids(config, bank)
-        # 按任务筛选 scenes，逐个任务执行。
-        reports = [
-            report
-            for task in tasks
-            for report in deploy_task_episodes(
-                config,
-                runtime,
-                [scene for scene in bank["scenes"] if scene["task"]["task_id"] == task][
-                    : config.deployment.scene_limit
-                ],
-                root,
-            )
-        ]
+        allowed_tiers = set(config.deployment.include_tiers)
+        reports = []
+        for task in tasks:
+            selected = [
+                scene
+                for scene in bank["scenes"]
+                if scene["task"]["task_id"] == task
+                and (not allowed_tiers or scene_metadata(scene).get("tier") in allowed_tiers)
+            ][: config.deployment.scene_limit]
+            if selected:
+                reports.extend(deploy_task_episodes(config, runtime, selected, root))
     elif config.deployment.mode == "random":
         reports = [
             report

@@ -522,6 +522,12 @@ class RemoteLeRobotRuntime:
         if len(self.pending_state_history) > 64:
             self.pending_state_history = self.pending_state_history[-64:]
 
+    def clear_state_history(self) -> bool:
+        """T3 预热样本在首次请求前仅缓存在本地，清除后不再发给服务端。"""
+        had_history = bool(self.pending_state_history)
+        self.pending_state_history.clear()
+        return had_history
+
     def discard_pending_actions(self) -> None:
         """限幅后清空旧锚点的余下动作，下拍依据最新实测位姿重新请求。"""
         self.action_queue.clear()
@@ -534,7 +540,7 @@ class RemoteLeRobotRuntime:
     def reset(self) -> None:
         """清空本地队列与状态历史缓存，并通知远端服务端重置策略状态。"""
         self.action_queue.clear()
-        self.pending_state_history.clear()
+        self.clear_state_history()
         self.prediction_count = 0
         self.queue_clear_count = 0
         self.send_http("POST", "/reset", b"")
