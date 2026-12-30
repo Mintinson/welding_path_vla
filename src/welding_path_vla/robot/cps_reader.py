@@ -143,6 +143,51 @@ class CPSStateReader:
         values = np.concatenate((np.deg2rad(joints), position, matrix_to_quaternion(rotation)))
         return CapturedState(values.astype(np.float32), started, perf_counter())
 
+    def read_command(self) -> CapturedState:
+        """读取控制器内部命令关节角与 Base 系命令 TCP，并转换到世界系。
+
+        说明：官方 Python SDK 中 ``HRIF_ReadCmdTcpPos`` 会误删后 6 维空间坐标，
+        因此这里直接调用发送 ``ReadCmdPos,rbtID,;`` 的 ``HRIF_ReadCmdJointPos``，
+        一次查询同时获取全部 12 维命令状态（前 6 维关节度、后 6 维 Base 系 mm/度）。
+        """
+        started = perf_counter()
+        result: list[str] = []
+        self.check(
+            self.client.HRIF_ReadCmdJointPos(self.box_id, self.rbt_id, result),
+            "HRIF_ReadCmdPos",
+        )
+        raw = np.asarray(result[:12], dtype=np.float64)
+        if raw.shape != (12,) or not np.isfinite(raw).all():
+            raise ValueError(f"ReadCmdPos 必须返回 12 个有限数值, 实际收到 {len(result)} 个")
+        joints, base_pose = raw[:6], raw[6:12]
+        rotation = self.base_rotation @ quaternion_to_matrix(
+            rpy_degrees_to_quaternion(*base_pose[3:])
+        )
+        position = self.base_rotation @ (base_pose[:3] / 1000) + self.base_position
+        values = np.concatenate((np.deg2rad(joints), position, matrix_to_quaternion(rotation)))
+        return CapturedState(values.astype(np.float32), started, perf_counter())
+
+    def read_version(self) -> dict[str, str] | None:
+        """读取华沿控制器与固件版本号（只读）；底层客户端不支持时返回 ``None``。"""
+        if getattr_static(self.client, "HRIF_ReadVersion", None) is None:
+            return None
+        result: list[str] = []
+        self.check(
+            self.client.HRIF_ReadVersion(self.box_id, self.rbt_id, result),
+            "HRIF_ReadVersion",
+        )
+        keys = (
+            "whole",
+            "cps",
+            "controller",
+            "control_box",
+            "board_1",
+            "board_2",
+            "algorithm",
+            "firmware",
+        )
+        return {key: str(value) for key, value in zip(keys, result, strict=False)}
+
     def close(self) -> None:
         """仅关闭通信，不向外部控制中的机械臂发送停止命令。"""
         if self.connected:
