@@ -59,6 +59,7 @@
                   <inertial pos="-1.59842e-05 -0.000344918 0.128922" mass="0.281755" diaginertia="0.000141507 0.000144516 0.000252051"/>
                   <joint name="elfin_joint6" axis="0 0 1" range="-3.14 3.14" actuatorfrcrange="-69 69"/>
                   <geom name="elfin_link6_visual" class="visual" mesh="elfin_link6"/>
+                  <geom name="elfin_link6_collision" class="robot_collision" type="cylinder" pos="0 0 0.108" size="0.0445 0.062"/>
                   <geom name="torch_flange" class="tool" type="cylinder" pos="0 0 0.1665" size="0.018 0.010" rgba="0.35 0.37 0.39 1"/>
                   <geom name="torch_tube_1" class="tool" type="capsule" fromto="0 0 0.1765 0 0 0.205" size="0.009" rgba="0.035 0.040 0.045 1"/>
                   <geom name="torch_tube_2" class="tool" type="capsule" fromto="0 0 0.205 -0.012 0.003 0.240" size="0.009" rgba="0.035 0.040 0.045 1"/>

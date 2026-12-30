@@ -75,8 +75,8 @@ safety:
   tcp_speed_limit_m_s: 0.40
   command_timeout_s: 0.10
   # 亚毫米穿透属于离散仿真的数值擦碰；更深接触再依据接触力判断。
-  tip_contact_penetration_limit_m: 0.0005
-  tip_contact_force_limit_n: 3.0
+  tip_contact_penetration_limit_m: 0.0001
+  tip_contact_force_limit_n: 0.5
 
 randomization:
   xy_m: 0.24

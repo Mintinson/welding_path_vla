@@ -358,8 +358,8 @@ class SafetyConfig:
     joint_velocity_limit_rad_s: float = 1.57
     tcp_speed_limit_m_s: float = 0.20
     command_timeout_s: float = 0.10
-    tip_contact_penetration_limit_m: float = 0.0005
-    tip_contact_force_limit_n: float = 3.0
+    tip_contact_penetration_limit_m: float = 0.0001
+    tip_contact_force_limit_n: float = 0.5
 
 
 @dataclass(slots=True)

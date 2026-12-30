@@ -226,8 +226,58 @@ def test_stylus_body_and_tip_collisions_are_detected() -> None:
         mujoco.mj_forward(simulation.mj_model, simulation.mj_data)
         assert simulation.collision
         assert any("torch_tip" in pair for pair in simulation.collision_pairs)
+
+        # 验证高接触力浅穿透（刚体求解器把穿透压在 0.1 mm 以内但接触力远超 0.5 N）不能漏报。
+        simulation.reset()
+        tip_pos = simulation.mj_data.site_xpos[simulation.tcp_id].copy()
+        plate_half_z = config.workpiece.flat_plate_size_m[2] / 2.0
+        simulation.mj_model.body_pos[simulation.workpiece_id] = tip_pos + np.array(
+            [0.025, 0.0, -plate_half_z - 0.001]
+        )
+        mujoco.mj_forward(simulation.mj_model, simulation.mj_data)
+        push_pose = simulation.tcp_pose()
+        push_pose.position[2] -= 0.008
+        action = np.concatenate([push_pose.position, push_pose.quaternion_wxyz])
+        _, _, _, info = simulation.step(action)
+        assert info["collision"] is True
+        assert any("torch_tip" in pair for pair in info["collision_pairs"])
+
+        # 验证探针锥尖上段碰撞体（torch_tip_cone_*）与视觉外廓齐平，侧碰立即报错。
+        cone_id = simulation.name_id(mujoco.mjtObj.mjOBJ_GEOM, "torch_tip_cone_0")
+        assert simulation.mj_model.geom_contype[cone_id] != 0
+        simulation.reset()
+        simulation.mj_model.body_pos[simulation.workpiece_id] = simulation.mj_data.geom_xpos[
+            cone_id
+        ] + np.array([0.025, 0.0, 0.0])
+        mujoco.mj_forward(simulation.mj_model, simulation.mj_data)
+        assert simulation.collision
+        assert any("torch_tip_cone_" in g for pair in simulation.collision_pairs for g in pair)
+
+        # 验证手腕筒体碰撞体（elfin_link6_collision）已启用，手腕撞件能被及时拦截。
+        wrist_col_id = simulation.name_id(mujoco.mjtObj.mjOBJ_GEOM, "elfin_link6_collision")
+        assert simulation.mj_model.geom_contype[wrist_col_id] != 0
+        simulation.reset()
+        simulation.mj_model.body_pos[simulation.workpiece_id] = simulation.mj_data.geom_xpos[
+            wrist_col_id
+        ] + np.array([0.03, 0.0, 0.0])
+        mujoco.mj_forward(simulation.mj_model, simulation.mj_data)
+        assert simulation.collision
+        assert any("elfin_link6_collision" in pair for pair in simulation.collision_pairs)
     finally:
         simulation.close()
+
+    # 验证方管 90° 圆角拐角处焊道具备碰撞体（不漏拐角）。
+    sq_cfg = AppConfig.load("configs/square_v3.yaml")
+    sq_env = WeldingEnv(sq_cfg, camera_observations=False)
+    try:
+        weld_col_names = [
+            mujoco.mj_id2name(sq_env.mj_model, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
+            for gid in sq_env.workpiece_geom_ids
+            if sq_env.mj_model.geom_contype[gid] != 0
+        ]
+        assert sum(name.startswith("square_weld_col_") for name in weld_col_names) >= 20
+    finally:
+        sq_env.close()
 
 
 @pytest.mark.parametrize("config_path", V3_CONFIGS)

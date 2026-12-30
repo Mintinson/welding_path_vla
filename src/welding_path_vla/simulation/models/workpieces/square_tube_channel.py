@@ -90,24 +90,27 @@ class SquareTubeChannelSpec(WorkpieceSpec):
                     size=array_to_string([corner_r, tube_h / 2.0]),
                 )
 
-        weld_off_x, weld_off_y = hx + weld_s * 0.42, hy + weld_s * 0.42
-        weld_z = base_h + weld_s * 0.45
-        span_x, span_y = max(hx - corner_r, 0.005), max(hy - corner_r, 0.005)
-        for idx, seg in enumerate(
-            (
-                [weld_off_x, -span_y, weld_z, weld_off_x, span_y, weld_z],
-                [-weld_off_x, -span_y, weld_z, -weld_off_x, span_y, weld_z],
-                [-span_x, weld_off_y, weld_z, span_x, weld_off_y, weld_z],
-                [-span_x, -weld_off_y, weld_z, span_x, -weld_off_y, weld_z],
-            )
-        ):
-            collision(
-                body,
-                f"square_weld_col_{idx}",
-                "capsule",
-                fromto=array_to_string(seg),
-                size="0.0022",
-            )
+        # 沿完整圆角方管外轮廓（含 4 条直边与 4 个 90° 圆角）构建双层阶梯角焊道碰撞体，
+        # 与视觉 5×5 mm 梯形角焊道外轮廓严密贴合，杜绝拐角及斜坡区穿模漏检。
+        col_xy, col_n, _ = rounded_square_contour(hx, hy, corner_r, per_corner=4)
+        ring_specs = (
+            ("upper", weld_s * 0.28, weld_s * 0.42, weld_s * 0.39),
+            ("lower", weld_s * 0.62, weld_s * 0.25, weld_s * 0.27),
+        )
+        for ring_name, d_out, dz, radius in ring_specs:
+            ring_pts = col_xy + d_out * col_n
+            z_ring = base_h + dz
+            for idx in range(len(ring_pts) - 1):
+                p0, p1 = ring_pts[idx], ring_pts[idx + 1]
+                if float(np.linalg.norm(p1 - p0)) < 1e-5:
+                    continue
+                collision(
+                    body,
+                    f"square_weld_col_{ring_name}_{idx:02d}",
+                    "capsule",
+                    fromto=array_to_string([p0[0], p0[1], z_ring, p1[0], p1[1], z_ring]),
+                    size=f"{radius:.5f}",
+                )
 
     def decorate_visuals(self, root: ET.Element, config: AppConfig) -> None:
         asset = element(root, "asset")

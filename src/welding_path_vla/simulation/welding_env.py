@@ -637,25 +637,32 @@ class WeldingEnv(MujocoEnv):
         return self.collision_pairs_for(self.mj_data)
 
     def collision_pairs_for(self, data: mujoco.MjData) -> tuple[tuple[str, str], ...]:
-        """过滤探针尖端在容差内的轻微正常接触，返回真实碰撞几何体名称对。"""
+        """检测所有有效碰撞几何体对。
+
+        探针尖端与工件仅在“穿透深度不超过容差 **且** 接触合力低于阈值”时视为可忽略的
+        数值微擦；任一项越限（如刚体求解器压住了穿透但接触力超限，或静态预检出现深穿透）
+        均判定为真实碰撞。其余任何几何体对接触一律判为碰撞。
+        """
         pairs: list[tuple[str, str]] = []
+        pen_limit = self.config.safety.tip_contact_penetration_limit_m
+        force_limit = self.config.safety.tip_contact_force_limit_n
         for index, contact in enumerate(data.contact):
             geom_ids = (contact.geom1, contact.geom2)
             if self.torch_tip_id in geom_ids:
                 other_id = contact.geom2 if contact.geom1 == self.torch_tip_id else contact.geom1
                 if other_id in self.workpiece_geom_ids:
-                    if contact.dist >= -self.config.safety.tip_contact_penetration_limit_m:
-                        continue
+                    penetration = -float(contact.dist)
                     force = np.zeros(6)
                     mujoco.mj_contactForce(self.mj_model, data, index, force)
-                    if np.linalg.norm(force[:3]) < self.config.safety.tip_contact_force_limit_n:
+                    contact_force = float(np.linalg.norm(force[:3]))
+                    if penetration <= pen_limit and contact_force < force_limit:
                         continue
             names = tuple(
                 mujoco.mj_id2name(self.mj_model, mujoco.mjtObj.mjOBJ_GEOM, gid) or f"geom_{gid}"
                 for gid in geom_ids
             )
             pairs.append((names[0], names[1]))
-        return tuple(pairs)
+        return tuple(dict.fromkeys(pairs))
 
 
 register_env(WeldingEnv)

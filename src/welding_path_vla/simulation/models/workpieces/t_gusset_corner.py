@@ -111,13 +111,46 @@ class TGussetCornerSpec(WorkpieceSpec):
             },
         )
         for label, side in (("pos", 1.0), ("neg", -1.0)):
-            bx, by = half_t + 0.0015, side * (half_t + 0.0015)
+            bx, by = half_t + 0.0012, side * (half_t + 0.0012)
             collision(
                 body,
                 f"t_gusset_bead_{label}",
                 "capsule",
-                fromto=array_to_string([bx, by, half_t + 0.003, bx, by, half_t + wall_h - 0.007]),
-                size="0.0028",
+                fromto=array_to_string([bx, by, half_t + 0.003, bx, by, half_t + wall_h - 0.006]),
+                size="0.0032",
+            )
+            # 补充底面与立板/三角筋连接处的水平焊道碰撞体，避免竖焊到底时视觉穿模漏检。
+            collision(
+                body,
+                f"t_gusset_horiz_wall_bead_col_{label}",
+                "capsule",
+                fromto=array_to_string(
+                    [
+                        half_t + 0.0011,
+                        side * (half_t + 0.002),
+                        half_t + 0.0011,
+                        half_t + 0.0011,
+                        side * (floor_y / 2.0 - 0.004),
+                        half_t + 0.0011,
+                    ]
+                ),
+                size="0.0033",
+            )
+            collision(
+                body,
+                f"t_gusset_horiz_fin_bead_col_{label}",
+                "capsule",
+                fromto=array_to_string(
+                    [
+                        half_t + 0.002,
+                        side * (half_t + 0.0011),
+                        half_t + 0.0011,
+                        floor_x - half_t - 0.005,
+                        side * (half_t + 0.0011),
+                        half_t + 0.0011,
+                    ]
+                ),
+                size="0.0033",
             )
 
     def decorate_visuals(self, root: ET.Element, config: AppConfig) -> None:

@@ -303,15 +303,36 @@ def build_flange_and_stylus(link: ET.Element) -> None:
         )
         tube.attrib.pop("fromto", None)
 
-    # 两段式圆锥探针尖端（顶点精确落在 TCP）。
+    # 两段式圆锥探针尖端（顶点精确落在 TCP）：
+    # 末端 3.8 mm 细针尖沿用 torch_tip，上方锥形金属体补充三段同轴碰撞圆柱以对齐视觉外廓。
+    z0, z1 = z_flange + 0.1005, float(TCP[2])
+    z_tip_start = z1 - 0.0038
     element(link, "geom[@name='torch_tip']").attrib.update(
         type="cylinder",
-        fromto=array_to_string([tx, ty, z_flange + 0.1005, tx, ty, float(TCP[2])]),
-        size="0.00025",
+        fromto=array_to_string([tx, ty, z_tip_start, tx, ty, z1]),
+        size="0.00045",
         rgba=DARK_STEEL,
         material="satin",
     )
-    z0, z1 = z_flange + 0.1005, float(TCP[2])
+    cone_span = z_tip_start - z0
+    for idx, (f0, f1, rad) in enumerate(
+        ((0.0, 0.34, 0.00215), (0.34, 0.68, 0.00150), (0.68, 1.0, 0.00090))
+    ):
+        ET.SubElement(
+            link,
+            "geom",
+            name=f"torch_tip_cone_{idx}",
+            type="cylinder",
+            fromto=array_to_string(
+                [tx, ty, z0 + f0 * cone_span, tx, ty, z0 + f1 * cone_span]
+            ),
+            size=f"{rad:.5f}",
+            rgba="0 0 0 0",
+            group="0",
+            contype="1",
+            conaffinity="2",
+            mass="0",
+        )
     steps = 12
     dz = (z1 - z0) / steps
     for step in range(steps):
