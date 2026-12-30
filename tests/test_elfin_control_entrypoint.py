@@ -27,6 +27,7 @@ class FakeCPS:
 
     def __init__(self):
         self.pose = [-191.673, 365.479, 164.605, 0.0, 0.0, 0.0]
+        self.tcp = [1.242, 0.833, 113.804, 0.0, 0.0, -158.159]
         self.host = None
         self.calls = []
         self.targets = []
@@ -40,7 +41,7 @@ class FakeCPS:
         return 0
 
     def HRIF_ReadActPos(self, box, robot, result):
-        result.extend([0.0] * 6 + self.pose + [0.0] * 12)
+        result.extend([0.0] * 6 + self.pose + self.tcp + [0.0] * 6)
         return 0
 
     def HRIF_StartServo(self, box, robot, period, lookahead):

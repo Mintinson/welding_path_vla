@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from inspect import getattr_static
 from time import perf_counter
@@ -44,15 +45,49 @@ class CPSStateReader:
         rbt_id: int = 0,
         *,
         lock_calibration: bool = True,
+        expected_tcp_mm_deg: Sequence[float] | None = None,
+        tcp_position_tolerance_mm: float = 2.0,
+        tcp_angle_tolerance_deg: float = 2.0,
     ):
         self.client = client
         self.box_id, self.rbt_id = box_id, rbt_id
         self.base_rotation = yaw_degrees_to_matrix(scene.robot_base_yaw_deg)
         self.base_position = np.asarray(scene.robot_base_position_m)
         self.lock_calibration = lock_calibration
+        self.expected_tcp_mm_deg = (
+            np.asarray(expected_tcp_mm_deg, dtype=np.float64)
+            if expected_tcp_mm_deg is not None
+            else None
+        )
+        if self.expected_tcp_mm_deg is not None and self.expected_tcp_mm_deg.shape != (6,):
+            raise ValueError("expected_tcp_mm_deg must contain 6 values [x,y,z,rx,ry,rz]")
+        self.tcp_position_tolerance_mm = float(tcp_position_tolerance_mm)
+        self.tcp_angle_tolerance_deg = float(tcp_angle_tolerance_deg)
         self.tcp: np.ndarray | None = None
         self.ucs: np.ndarray | None = None
         self.connected = False
+
+    def verify_expected_tcp(self, actual_tcp: np.ndarray) -> None:
+        """核对控制器当前激活的 TCP 是否与配置预期一致，避免错用旧末端标定。"""
+        if self.expected_tcp_mm_deg is None:
+            return
+        pos_err_mm = float(np.linalg.norm(actual_tcp[:3] - self.expected_tcp_mm_deg[:3]))
+        rot_actual = quaternion_to_matrix(rpy_degrees_to_quaternion(*actual_tcp[3:]))
+        rot_expected = quaternion_to_matrix(
+            rpy_degrees_to_quaternion(*self.expected_tcp_mm_deg[3:])
+        )
+        rel = rot_expected.T @ rot_actual
+        rot_err_deg = float(np.degrees(np.arccos(np.clip((np.trace(rel) - 1.0) * 0.5, -1.0, 1.0))))
+        if (
+            pos_err_mm > self.tcp_position_tolerance_mm
+            or rot_err_deg > self.tcp_angle_tolerance_deg
+        ):
+            raise RuntimeError(
+                "控制器当前激活的 TCP 与配置预期不符, 请先在示教器切换正确工具坐标系 "
+                f"(actual={actual_tcp.round(3).tolist()}, "
+                f"expected={self.expected_tcp_mm_deg.round(3).tolist()}, "
+                f"pos_err={pos_err_mm:.2f}mm, rot_err={rot_err_deg:.2f}deg)"
+            )
 
     def check(self, code: int, operation: str) -> None:
         """保留 SDK 原始错误码与控制器文字说明，失败时停止采集。"""
@@ -89,6 +124,7 @@ class CPSStateReader:
         if raw.shape != (24,) or not np.isfinite(raw).all():
             raise ValueError("HRIF_ReadActPos 必须返回 24 个有限数值")
         joints, base_pose, tcp, ucs = raw.reshape(4, 6)
+        self.verify_expected_tcp(tcp)
         if not self.lock_calibration or self.tcp is None or self.ucs is None:
             self.tcp, self.ucs = tcp.copy(), ucs.copy()
         elif not (

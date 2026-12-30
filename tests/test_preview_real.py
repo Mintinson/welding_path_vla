@@ -38,6 +38,9 @@ def preview(monkeypatch, tmp_path):
         lambda mode, **values: observations.append(values["observation"]),
     )
     settings = yaml.safe_load(Path("configs/real_record.yaml").read_text())
+    expected_tcp = settings["robot"].get("expected_tcp_mm_deg")
+    if expected_tcp is not None:
+        cps.tcp = list(expected_tcp)
     dataset = tmp_path / "dataset"
     settings["dataset"]["root"] = str(dataset)
     settings["dataset"]["rgb_encoder"]["vcodec"] = "not_a_codec"

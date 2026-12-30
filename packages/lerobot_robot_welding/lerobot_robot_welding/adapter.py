@@ -60,6 +60,10 @@ class ElfinWeldingConfig(RobotConfig):
     fps: int = 30
     bridge_id: str = "elfin"
     active: bool = False
+    # 可选启动 TCP 校验守卫（mm, deg）：连接控制器读取首帧时核对当前激活工具坐标系。
+    expected_tcp_mm_deg: list[float] | None = None
+    tcp_position_tolerance_mm: float = 2.0
+    tcp_angle_tolerance_deg: float = 2.0
     cameras: dict[str, CameraConfig] = field(
         default_factory=lambda: {
             "global": OpenCVCameraConfig(index_or_path=0, fps=30, width=640, height=480),
@@ -113,6 +117,9 @@ class ElfinWelding(Robot):
             config.box_id,
             config.rbt_id,
             lock_calibration=not config.active,
+            expected_tcp_mm_deg=config.expected_tcp_mm_deg,
+            tcp_position_tolerance_mm=config.tcp_position_tolerance_mm,
+            tcp_angle_tolerance_deg=config.tcp_angle_tolerance_deg,
         )
         self.servo = CPSServo(self.reader) if config.active else None
         self.rollout_servo: RolloutServo | None = None

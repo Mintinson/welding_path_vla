@@ -20,6 +20,14 @@
     - `Y`：`[200, 450] mm`
     - `Z`：`>= -15 mm`
     - 越界时拒发目标并立即停止 `ServoP`。
+  - **启动 TCP 校验守卫（防旧焊枪坐标系错配）**：`configs/real_record.yaml` 中已配置 v3 探针标称工具坐标系：
+    ```yaml
+    robot:
+      expected_tcp_mm_deg: [1.242, 0.833, 113.804, 0.0, 0.0, -158.159]
+      tcp_position_tolerance_mm: 2.0
+      tcp_angle_tolerance_deg: 2.0
+    ```
+    连接控制器读取首帧状态时，`CPSStateReader.verify_expected_tcp()` 会校验控制器当前激活 TCP 与配置预期的位置误差（≤ 2 mm）及 SO(3) 测地旋转角误差（≤ 2°）。若示教器仍激活旧焊枪 TCP，会在 `record-real`、`preview-real`、`test_elfin_control.py` 或 `lerobot-rollout` 启动首帧直接抛出 `RuntimeError` 拦截，避免无声输出异常位姿。
   - 原有 LeRobot 数据采集默认使用被动模式；真机每次切换模型、任务或方向后，建议先用 `--execute=false` 只读自检，确认相机均为 `device` 且推理链路正常后再上机运动。
 
 ---

@@ -5,12 +5,17 @@ robot:
   host: 192.168.10.10
   port: 10003
   scene_config: configs/base.yaml
-  fps: 30
+  fps: 20
+  # v3 探针末端启动 TCP 校验守卫（mm, deg），防止控制器误激活旧焊枪坐标系。
+  expected_tcp_mm_deg: [1.242, 0.833, 113.804, 0.0, 0.0, -158.159]
+  tcp_position_tolerance_mm: 2.0
+  tcp_angle_tolerance_deg: 2.0
   cameras:
     global:
       type: opencv
       # RealSense 彩色接口 1.3；按 USB 物理端口绑定，避免 video 编号变化及 by-id 接口重名。
-      index_or_path: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:6:1.3-video-index0
+      # index_or_path: /dev/v4l/by-path/pci-0000:00:14.0-usb-0:6:1.3-video-index0
+      index_or_path: /dev/video4
       backend: 200  # V4L2，避免自动回退到无法设置采集模式的 FFMPEG。
       fourcc: YUYV  # RealSense 当前彩色采集模式；这里只取 RGB，不采集深度。
       width: 640
@@ -18,19 +23,20 @@ robot:
       fps: 30
     wrist:
       type: opencv
-      index_or_path: /dev/v4l/by-id/usb-LRCP_ZWAK_LRCP_U3-JX02_SN0001-video-index0
+      # Orbbec Gemini 305 彩色流接口 1.4；按 USB 物理路径绑定，避免 video 编号漂移。
+      index_or_path: /dev/v4l/by-path/pci-0000:80:14.0-usb-0:2:1.4-video-index0
       backend: 200  # V4L2；使用图像采集节点 video-index0。
-      fourcc: MJPG  # LRCP 在 640x480 下使用 MJPG 才能设置 30 FPS。
+      fourcc: YUYV  # USB 3.0 无损 4:2:2，解码更快、锐度更高且无 JPEG 坏帧风险。
       width: 640
       height: 480
-      fps: 30
+      fps: 60  # 高于控制频率以降低最新帧陈旧延迟（约 16.7 ms 上限）。
 teleop:
   type: elfin_passive
 dataset:
   repo_id: huayan/elfin_welding_path_v1
-  root: datasets/real/elfin_welding_path_plate
+  root: datasets/real/elfin_welding_path_plate_v3
   single_task: Weld along the straight butt seam between the two flat plates.
-  fps: 30
+  fps: 20
   num_episodes: 10
   episode_time_s: 300
   reset_time_s: 300
