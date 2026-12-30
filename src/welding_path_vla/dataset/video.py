@@ -13,8 +13,28 @@ from lerobot.configs import RGBEncoderConfig
 from lerobot.datasets.video_utils import StreamingVideoEncoder
 
 
-def video_codec_settings() -> dict[str, int | str]:
-    """返回 rollout 使用的 H.264 编码参数。"""
+def video_codec_settings(profile: str = "dataset") -> dict[str, int | str]:
+    """返回视频编码参数。
+
+    Args:
+        profile: ``dataset`` 使用 GOP=2 的 H.264 参数以兼容 LeRobot 无损直通导出；
+            ``preview`` 使用大关键帧间隔与 ``ultrafast`` 预设，面向评测预览提速 3–5 倍。
+
+    Returns:
+        传给 ``RGBEncoderConfig`` 与 ``StreamingVideoEncoder`` 的编码参数字典。
+    """
+    if profile == "preview":
+        return {
+            "vcodec": "h264",
+            "pix_fmt": "yuv420p",
+            "g": 20,
+            "bf": 0,
+            "crf": 26,
+            "preset": "ultrafast",
+            "threads": 2,
+        }
+    if profile != "dataset":
+        raise ValueError(f"unsupported video codec profile: {profile}")
     return {
         "vcodec": "h264",
         "pix_fmt": "yuv420p",
@@ -36,13 +56,20 @@ class VideoRecorder:
     restore_logging_callback: Callable[[], None] | None
 
     @classmethod
-    def start(cls, root: Path, names: tuple[str, ...], fps: int) -> VideoRecorder:
+    def start(
+        cls,
+        root: Path,
+        names: tuple[str, ...],
+        fps: int,
+        profile: str = "dataset",
+    ) -> VideoRecorder:
         """启动多相机异步录制会话。
 
         Args:
             root: 最终视频所在目录。
-            names: 相机名称，同时作为 MP4 文件名。
+            names: 相机或拼屏通道名称，同时作为 MP4 文件名。
             fps: 图像采样与视频播放帧率。
+            profile: 编码档位（``dataset`` 或 ``preview``）。
 
         Returns:
             已启动的录制器。
@@ -55,7 +82,7 @@ class VideoRecorder:
 
         av_logging.set_level(av_logging.ERROR)
         av_logging.restore_default_callback = keep_python_callback
-        settings = video_codec_settings()
+        settings = video_codec_settings(profile)
         video_config = RGBEncoderConfig(
             vcodec=str(settings["vcodec"]),
             pix_fmt=str(settings["pix_fmt"]),

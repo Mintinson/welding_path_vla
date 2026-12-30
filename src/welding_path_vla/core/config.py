@@ -582,6 +582,12 @@ class DeploymentConfig:
     task_group_size: int = 2
     balance_directions: bool = True
     record_video: bool = True
+    # 录制画面布局：split（global.mp4 + wrist.mp4）或 side_by_side（双画面+HUD preview.mp4）。
+    video_layout: str = "split"
+    # 视频抽帧步长（1 表示全帧率 20 Hz；2 表示 10 Hz，编码耗时与体积减半）。
+    video_stride: int = 1
+    # 仅保留未达到精焊主标准（success=false）的回合视频，通过的回合在完成后自动删除。
+    video_keep_only_failed: bool = False
     action_steps: int | None = None
     inference_steps: int | None = None
     inference_dtype: str | None = None
@@ -860,6 +866,10 @@ class AppConfig:
             raise ValueError("deployment counts must be positive")
         if self.deployment.mode not in {"scene", "random"}:
             raise ValueError("deployment.mode must be scene or random")
+        if self.deployment.video_layout not in {"split", "side_by_side"}:
+            raise ValueError("deployment.video_layout must be split or side_by_side")
+        if self.deployment.video_stride < 1:
+            raise ValueError("deployment.video_stride must be at least 1")
         if self.deployment.scene_limit is not None and self.deployment.scene_limit < 1:
             raise ValueError("deployment.scene_limit must be positive or null")
         if self.deployment.inference_seed is not None and self.deployment.inference_seed < 0:
