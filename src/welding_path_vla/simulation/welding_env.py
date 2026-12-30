@@ -78,6 +78,9 @@ class WeldingEnv(MujocoEnv):
         self.last_camera_delays_ms: dict[str, float] = {}
         self.camera_delay_params: dict[str, Any] = {}
         self.camera_effect_params: dict[str, Any] = {}
+        self.has_pendant: bool = True
+        self.table_lighting_scale: float = 1.0
+        self.table_lighting_tint: list[float] = [1.0, 1.0, 1.0]
         self.last_collision_pairs: tuple[tuple[str, str], ...] = ()
         self.last_joint_command = np.radians(config.robot.initial_joint_deg)
         self.last_ik_residual = float("nan")

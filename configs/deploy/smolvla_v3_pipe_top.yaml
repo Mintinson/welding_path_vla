@@ -1,0 +1,6 @@
+includes:
+  - smolvla_v3.yaml
+  - ../tasks/pipe_top.yaml
+
+deployment:
+  include_tasks: [pipe_top]

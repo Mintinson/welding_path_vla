@@ -1,0 +1,24 @@
+includes:
+  - ../base.yaml
+  - ../policies/smolvla.yaml
+
+# v3 四任务 20 Hz 统一仿真部署与评估入口（复用 configs/evaluation_scenes_v3.json）。
+timing:
+  policy_hz: 20
+
+policy:
+  checkpoint: outputs/train/smolvla_sim_all_v3/checkpoints/130000/pretrained_model
+  action_horizon: 20
+  action_steps: 8
+  action_source: executed
+  welding_prompt_fields: [direction]
+
+training:
+  resume: false
+
+deployment:
+  mode: scene
+  scene_bank_path: configs/evaluation_scenes_v3.json
+  include_tasks: []
+  max_steps: 1800
+  record_video: false

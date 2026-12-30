@@ -113,6 +113,9 @@ def randomize_scene_appearance(env: WeldingEnv, rng: np.random.Generator) -> dic
         env.steel_table.set_lighting_variation(
             light_scale * (1.0 + table_shift), tint, has_pendant=has_pendant
         )
+    env.table_lighting_scale = light_scale * (1.0 + table_shift)
+    env.table_lighting_tint = tint.tolist()
+    env.has_pendant = has_pendant
 
     # 5. 双相机延迟相位与光学退化按回合固定随机化。
     env.camera_delay_params = env.camera_delay.reset(rng)
@@ -151,7 +154,12 @@ def export_scene_state(env: WeldingEnv) -> dict[str, Any]:
                 "global_camera_target_table_m": scene_cfg.global_camera_target_table_m,
                 "global_camera_up_table": scene_cfg.global_camera_up_table,
             },
-            "camera": {"global_fovy_deg": env.config.camera.global_fovy_deg},
+            "camera": {
+                "global_fovy_deg": env.config.camera.global_fovy_deg,
+                "wrist_fovy_deg": env.config.camera.wrist_fovy_deg,
+                "delay": env.camera_delay.export_state(),
+                "effects": env.camera_effects.export_state(),
+            },
             "lighting": {
                 "diffuse": model.light_diffuse.tolist(),
                 "position": model.light_pos.tolist(),
@@ -165,6 +173,11 @@ def export_scene_state(env: WeldingEnv) -> dict[str, Any]:
                 "floor_rgb": model.geom_rgba[env.floor_visual_id, :3].tolist(),
                 "pendant_pos": model.body_pos[env.pendant_id].tolist(),
                 "pendant_quat": model.body_quat[env.pendant_id].tolist(),
+                "has_pendant": bool(
+                    getattr(env, "has_pendant", model.body_pos[env.pendant_id][2] > -1.0)
+                ),
+                "table_lighting_scale": float(getattr(env, "table_lighting_scale", 1.0)),
+                "table_lighting_tint": list(getattr(env, "table_lighting_tint", [1.0, 1.0, 1.0])),
             },
         },
         "robot": {
@@ -208,6 +221,23 @@ def apply_scene_state(env: WeldingEnv, state: dict[str, Any]) -> None:
         model.body_pos[env.pendant_id] = background["pendant_pos"]
     if "pendant_quat" in background:
         model.body_quat[env.pendant_id] = background["pendant_quat"]
+    has_pendant = bool(
+        background.get("has_pendant", float(model.body_pos[env.pendant_id][2]) > -1.0)
+    )
+    table_scale = float(background.get("table_lighting_scale", 1.0))
+    raw_tint = background.get("table_lighting_tint", [1.0, 1.0, 1.0])
+    table_tint = np.asarray(raw_tint, dtype=np.float32)
+    env.has_pendant = has_pendant
+    env.table_lighting_scale = table_scale
+    env.table_lighting_tint = table_tint.tolist()
+    if env.steel_table is not None:
+        env.steel_table.set_lighting_variation(table_scale, table_tint, has_pendant=has_pendant)
+
+    camera_state = state["scene"].get("camera", {})
+    if "delay" in camera_state:
+        env.camera_delay.apply_state(camera_state["delay"])
+    if "effects" in camera_state:
+        env.camera_effects.apply_state(camera_state["effects"])
 
     model.body_pos[env.workpiece_id] = workpiece["pose"]["position_m"]
     model.body_quat[env.workpiece_id] = workpiece["pose"]["quaternion_wxyz"]

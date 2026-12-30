@@ -1,0 +1,6 @@
+includes:
+  - smolvla_v3.yaml
+  - ../tasks/trihedral_vertical.yaml
+
+deployment:
+  include_tasks: [trihedral_vertical]

@@ -224,7 +224,7 @@ lerobot_export:
   video_preset: 12
 
 deployment:
-  mode: random
+  mode: scene
   output_root: outputs/deploy
   scene_bank_path: configs/evaluation_scenes_v3.json
   include_tasks: []

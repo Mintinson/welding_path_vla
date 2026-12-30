@@ -1,0 +1,6 @@
+includes:
+  - smolvla_v3.yaml
+  - ../tasks/path_plate.yaml
+
+deployment:
+  include_tasks: [path_plate]

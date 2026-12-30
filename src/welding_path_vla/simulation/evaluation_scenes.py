@@ -50,10 +50,26 @@ def config_for_scene(model_config: AppConfig, scene: dict[str, Any]) -> AppConfi
     values["scene"] = fixed_scene["layout"]
     values["scene"]["workpiece_position_m"] = workpiece["pose"]["position_m"]
     values["camera"]["global_fovy_deg"] = fixed_scene["camera"]["global_fovy_deg"]
+    if "wrist_fovy_deg" in fixed_scene["camera"]:
+        values["camera"]["wrist_fovy_deg"] = fixed_scene["camera"]["wrist_fovy_deg"]
     values["workpiece"] = workpiece["geometry"]
     values["task"] = scene["task"]
     values["robot"]["initial_joint_deg"] = np.degrees(robot["joint_position_rad"]).tolist()
     return AppConfig.from_dict(values)
+
+
+def scene_metadata(scene: dict[str, Any] | None) -> dict[str, Any]:
+    """提取固定场景的分层标签与初始腕部视野可见性元信息。"""
+    if not scene:
+        return {}
+    meta = scene.get("metadata", {})
+    if not isinstance(meta, dict):
+        return {}
+    return {
+        key: meta[key]
+        for key in ("tier", "workspace_zone", "wrist_visible_at_start")
+        if key in meta
+    }
 
 
 def scene_task_ids(config: AppConfig, bank: dict[str, Any]) -> list[str]:

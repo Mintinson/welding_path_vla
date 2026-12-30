@@ -1,0 +1,6 @@
+includes:
+  - smolvla_v3.yaml
+  - ../tasks/square_tube_corner.yaml
+
+deployment:
+  include_tasks: [square_tube_corner]

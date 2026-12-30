@@ -64,6 +64,7 @@ class CameraDelayModel:
             ),
         }
         self.rng = np.random.default_rng(0)
+        self.rng_seed = 0
         self.channels: dict[str, ChannelDelayState] = {}
         self.reset(np.random.default_rng(0))
 
@@ -87,7 +88,8 @@ class CameraDelayModel:
         Returns:
             用于写入 episode 元数据的时序延迟参数摘要。
         """
-        self.rng = np.random.default_rng(int(rng.integers(0, 2**32)))
+        self.rng_seed = int(rng.integers(0, 2**32))
+        self.rng = np.random.default_rng(self.rng_seed)
         summary: dict[str, Any] = {}
         for name, (low_ms, high_ms, cam_fps) in self.channel_specs.items():
             span = max(0.0, high_ms - low_ms)
@@ -151,6 +153,40 @@ class CameraDelayModel:
         steps = round(delay_ms * self.physics_hz / 1000.0)
         return steps, delay_ms
 
+    def export_state(self) -> dict[str, Any]:
+        """导出当前回合的双相机延迟相位与随机种子，供固定场景精确复现。"""
+        return {
+            "rng_seed": self.rng_seed,
+            "channels": {
+                name: {
+                    "low_ms": state.low_ms,
+                    "high_ms": state.high_ms,
+                    "pipe_ms": state.pipe_ms,
+                    "period_ms": state.period_ms,
+                    "phase_ms": state.phase_ms,
+                    "jitter_std_ms": state.jitter_std_ms,
+                    "clock_drift": state.clock_drift,
+                }
+                for name, state in self.channels.items()
+            },
+        }
+
+    def apply_state(self, state: dict[str, Any]) -> None:
+        """从固定场景恢复双相机延迟状态并重置抖动随机流。"""
+        self.rng_seed = int(state.get("rng_seed", 0))
+        self.rng = np.random.default_rng(self.rng_seed)
+        channels = state.get("channels", {})
+        for name, values in channels.items():
+            self.channels[name] = ChannelDelayState(
+                low_ms=float(values["low_ms"]),
+                high_ms=float(values["high_ms"]),
+                pipe_ms=float(values["pipe_ms"]),
+                period_ms=float(values["period_ms"]),
+                phase_ms=float(values["phase_ms"]),
+                jitter_std_ms=float(values["jitter_std_ms"]),
+                clock_drift=float(values["clock_drift"]),
+            )
+
 
 @dataclass(slots=True)
 class ChannelOpticalParams:
@@ -180,6 +216,7 @@ class CameraEffects:
         self.enabled = bool(config.camera.effects_enabled)
         self.saturation = float(config.camera.color_saturation)
         self.led_bloom_strength = float(config.camera.led_bloom_strength)
+        self.noise_seed = 0
         self.noise_rng = np.random.default_rng(0)
         self.params: dict[str, ChannelOpticalParams] = {}
         self.wrist_shading = self.build_wrist_shading(config.camera.height, config.camera.width)
@@ -229,7 +266,8 @@ class CameraEffects:
         """
         cam = self.config.camera
         rand = self.config.randomization
-        self.noise_rng = np.random.default_rng(int(rng.integers(0, 2**32)))
+        self.noise_seed = int(rng.integers(0, 2**32))
+        self.noise_rng = np.random.default_rng(self.noise_seed)
         self.saturation = float(
             np.clip(
                 cam.color_saturation
@@ -286,6 +324,40 @@ class CameraEffects:
                 "noise_std": round(noise_std, 4),
             }
         return summary
+
+    def export_state(self) -> dict[str, Any]:
+        """导出当前回合的相机光学退化参数与噪声随机种子。"""
+        return {
+            "enabled": self.enabled,
+            "saturation": self.saturation,
+            "led_bloom_strength": self.led_bloom_strength,
+            "noise_seed": self.noise_seed,
+            "channels": {
+                name: {
+                    "exposure": item.exposure,
+                    "white_balance": item.white_balance.tolist(),
+                    "blur_sigma": item.blur_sigma,
+                    "noise_std": item.noise_std,
+                }
+                for name, item in self.params.items()
+            },
+        }
+
+    def apply_state(self, state: dict[str, Any]) -> None:
+        """恢复固定场景保存的相机光学退化参数并重置读出噪声随机流。"""
+        self.enabled = bool(state.get("enabled", self.enabled))
+        self.saturation = float(state.get("saturation", self.saturation))
+        self.led_bloom_strength = float(state.get("led_bloom_strength", self.led_bloom_strength))
+        self.noise_seed = int(state.get("noise_seed", 0))
+        self.noise_rng = np.random.default_rng(self.noise_seed)
+        channels = state.get("channels", {})
+        for name, values in channels.items():
+            self.params[name] = ChannelOpticalParams(
+                exposure=float(values["exposure"]),
+                white_balance=np.asarray(values["white_balance"], dtype=np.float32),
+                blur_sigma=float(values["blur_sigma"]),
+                noise_std=float(values["noise_std"]),
+            )
 
     def apply(self, image_rgb: np.ndarray, camera_name: str) -> np.ndarray:
         """对单帧 RGB 图像应用真实的相机光学退化与色调模拟。
