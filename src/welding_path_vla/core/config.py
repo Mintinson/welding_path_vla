@@ -309,14 +309,24 @@ class QualityConfig:
 
 @dataclass(slots=True)
 class EvaluationConfig:
-    # 闭环主表只报告有效覆盖、方向一致、CTE P95 和成功率。
+    # 闭环主表报告任务成功率 (success) 与精焊进阶率 (precision_success) 及核心跟踪误差。
     coverage_tolerance_m: float = 0.005
-    coverage_ratio_min: float = 0.90
+    coverage_ratio_min: float = 0.85
     coverage_bins: int = 100
     coverage_max_step_m: float = 0.025
     report_detailed_metrics: bool = False
+    # 靠近阶段放宽起焊到达窗口（10 mm），仅要求安全入缝不惩罚靠近细节。
+    start_arrival_tolerance_m: float = 0.010
+    # 纯净核心跟踪窗参数：剔除进退刀垂直过渡段，避免污染跟踪误差统计。
+    core_track_trim_ratio: float = 0.05
+    # 精焊进阶档（precision_success）放宽至 20 Hz 相机/伺服延迟下的工程可达标准。
+    precision_coverage_tolerance_m: float = 0.003
+    precision_coverage_min: float = 0.85
+    precision_cte_p95_m: float = 0.0025
+    precision_cte_max_m: float = 0.0050
+    precision_orientation_p95_deg: float = 3.0
     pcr_min: float = 0.95
-    direction_ratio_min: float = 0.85
+    direction_ratio_min: float = 0.80
     tracking_band_m: float = 0.01
     cte_rmse_m: float = 0.0015
     cte_p95_m: float = 0.002

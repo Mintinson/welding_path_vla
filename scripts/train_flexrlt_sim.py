@@ -105,9 +105,10 @@ def aggregate_eval_summaries(summaries: list[Any]) -> dict[str, float]:
     """汇总评测回合的成功率、几何跟踪误差与平均回报。"""
     count = max(1, len(summaries))
     ctes_rmse = [
-        float(item.evaluation["cte_rmse_m"]) * 1000.0
+        float(item.detailed["tracking"]["cte_rmse_m"]) * 1000.0
         for item in summaries
-        if item.evaluation.get("cte_rmse_m") is not None
+        if item.detailed is not None
+        and item.detailed.get("tracking", {}).get("cte_rmse_m") is not None
     ]
     ctes_p95 = [
         float(item.evaluation["cte_p95_m"]) * 1000.0

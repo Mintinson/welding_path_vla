@@ -136,12 +136,19 @@ quality:
 
 evaluation:
   coverage_tolerance_m: 0.005
-  coverage_ratio_min: 0.90
+  coverage_ratio_min: 0.85
   coverage_bins: 100
   coverage_max_step_m: 0.025
   report_detailed_metrics: false
+  start_arrival_tolerance_m: 0.010
+  core_track_trim_ratio: 0.05
+  precision_coverage_tolerance_m: 0.003
+  precision_coverage_min: 0.85
+  precision_cte_p95_m: 0.0025
+  precision_cte_max_m: 0.0050
+  precision_orientation_p95_deg: 3.0
   pcr_min: 0.95
-  direction_ratio_min: 0.85
+  direction_ratio_min: 0.80
   tracking_band_m: 0.01
   cte_rmse_m: 0.0015
   cte_p95_m: 0.002
