@@ -234,6 +234,8 @@ def test_window_boundaries_and_filtered_indices():
 
     config = SimpleNamespace(n_action_steps=2, memory_burn_in=1, memory_unroll=2)
     dataset = DecisionWindows(Frames(), config, torch.arange(10))
+    assert dataset.num_frames == len(dataset) == 3
+    assert dataset.dataset.num_frames == 5
     assert [row[VALID] for row in dataset[0]] == [False, True, True]
     assert [row[VALID] for row in dataset[1]] == [True, True, False]
     assert [row["index"] for row in dataset[1]] == [2, 4, 4]

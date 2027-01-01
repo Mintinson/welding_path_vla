@@ -24,7 +24,7 @@ class DecisionWindows(Dataset):
         self.dataset = dataset
         self.meta, self.episodes = dataset.meta, dataset.episodes
         self.absolute_to_relative_idx = dataset.absolute_to_relative_idx
-        self.num_episodes, self.num_frames = dataset.num_episodes, dataset.num_frames
+        self.num_episodes = dataset.num_episodes
         self.labels = labels
         self.stride = stride = config.n_action_steps
         self.burn, self.steps = config.memory_burn_in, config.memory_unroll
@@ -35,6 +35,8 @@ class DecisionWindows(Dataset):
             for offset in range(stride):
                 for anchor in range(start + offset, end, stride * config.memory_unroll):
                     self.windows.append((start, anchor, end))
+        # LeRobot 按采样窗口数计算训练轮次，原始帧数仍可从底层数据集读取。
+        self.num_frames = len(self.windows)
 
     def __len__(self):
         return len(self.windows)
