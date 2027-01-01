@@ -12,7 +12,7 @@ policy:
   parameters:
     # E0–E5 的视觉语义和文本输入均保留原始幅值，不额外乘以 √896。
     scale_context_embeddings: false
-    # E0 默认只使用当前状态。历史对照通过训练命令启用，采样间隔保持不变。
+    # E0–E5 默认关闭短时运动输入，递归任务记忆由各实验单独控制。
     use_state_history: false
     state_history_dropout: 0.0
     state_history_offsets_s: [-0.4, -0.2, 0.0]

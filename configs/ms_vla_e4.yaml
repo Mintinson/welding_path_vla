@@ -4,7 +4,6 @@ training:
   output_dir: outputs/train/ms_vla_e4
 policy:
   parameters:
-    use_state_history: true
     use_wrist_roi: true
     use_control_readout: true
     control_queries: 8

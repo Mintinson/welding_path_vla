@@ -56,7 +56,8 @@ def policy_for(monkeypatch, stage=5, history=False):
     monkeypatch.setattr(modeling, "PrismaticQwenWithExpert", TinyBackbone)
     app = AppConfig.load(f"configs/ms_vla_e{stage}.yaml")
     config = make_policy_config(app.policy, TRAJ_VLA_QWEN)
-    config.use_state_history = history
+    if history:
+        config.use_state_history = True
     config.input_features = {
         key: PolicyFeature(FeatureType.VISUAL, (3, 8, 8))
         for key in reversed(config.geometry_camera_keys)
@@ -86,13 +87,14 @@ def inputs(n=1):
     }
 
 
-def test_e0_history_defaults():
-    """E0–E5 均关闭语义缩放，只有 E0 默认关闭短时历史。"""
+def test_ms_vla_history_defaults():
+    """E0–E5 均关闭语义缩放和短时运动，E1、E3、E5 保留递归任务记忆。"""
     for stage in range(6):
         app = AppConfig.load(f"configs/ms_vla_e{stage}.yaml")
         config = make_policy_config(app.policy, TRAJ_VLA_QWEN)
         assert config.scale_context_embeddings is False
-        assert config.use_state_history == (stage != 0)
+        assert config.use_state_history is False
+        assert config.use_task_memory == (stage in (1, 3, 5))
         assert config.state_history_dropout == 0
 
 
@@ -418,7 +420,6 @@ def test_e5_asymmetric_vision_and_peft(monkeypatch, tmp_path):
     config = make_policy_config(app.policy, TRAJ_VLA_QWEN)
     config.load_base_weights = config.load_prismatic_weights = False
     config.num_vlm_layers = config.num_expert_layers = 2
-    config.use_state_history = False
     config.input_features = {
         key: PolicyFeature(FeatureType.VISUAL, (3, 480, 640)) for key in config.geometry_camera_keys
     }
