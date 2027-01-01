@@ -17,11 +17,11 @@
 | [E6 残差基线](../configs/ms_vla_e6.yaml) | 冻结 E0，用展平的动作块训练残差策略。 | 与冻结的 E0 比较完成率、碰撞率和横向跟踪误差（CTE）。 |
 | [E7 控制特征](../configs/ms_vla_e7.yaml) | 冻结 E5，用控制特征训练残差策略。 | 先与冻结的 E5 比较，再与相同交互和更新预算下的 E6 比较。 |
 
-在同一组独立仿真场景上比较各组。当前配置关闭自动留出和训练中评估，320 个回合全部参与训练。E0–E5 各自从 Prismatic 初始化，YAML 的 `includes` 只继承配置。E6、E7 分别加载 E0、E5 的 `checkpoints/last/pretrained_model`。若要单独衡量控制特征的收益，用同一 E5 权重增跑一次 E7，追加 `--feature_mode=action_chunk --output_dir=outputs/flexrlt/ms_vla_e7_action`。
+在同一组独立仿真场景上比较各组。当前配置关闭自动留出和训练中评估。E5 使用 v3.5 的全部 920 个回合，E0–E4 仍使用 v3 的 320 个回合。跨版本结果同时反映数据与架构变化，单模块消融应使用同一份数据。E0–E5 各自从 Prismatic 初始化，YAML 的 `includes` 只继承配置。E6、E7 分别加载 E0、E5 的 `checkpoints/last/pretrained_model`。若要单独衡量控制特征的收益，用同一 E5 权重增跑一次 E7，追加 `--feature_mode=action_chunk --output_dir=outputs/flexrlt/ms_vla_e7_action`。
 
 ## 1. 准备监督数据
 
-当前默认数据为 `datasets/lerobot/weldpath_all_v3`，四任务共 320 个回合，首尾静止帧裁剪后共 153,661 帧。20 Hz，每次生成 20 个 9 维动作，默认执行 8 步后重新决策。启用短时运动时，状态采样时刻为 −0.4、−0.2 和 0 秒。
+E5 使用 `datasets/lerobot/weldpath_all_v3_5`，四任务共 920 个回合、425,050 帧。20 Hz，每次生成 20 个 9 维动作，默认执行 8 步后重新决策。启用短时运动时，状态采样时刻为 −0.4、−0.2 和 0 秒。
 
 以下命令均在服务器仓库根目录执行。每个新开的 Zsh 终端先激活环境。
 
@@ -29,27 +29,33 @@
 micromamba activate welding_vla
 ```
 
-E1、E3、E5 需要数据集内的 `meta/memory_targets.npz`。上传服务器时将它与本次导出的数据一起复制。重新裁剪或追加回合后需重新生成，旧文件请先移走。若文件缺失，在有原始轨迹和双相机视频的机器上执行以下命令。
+E5 的记忆监督文件已生成在 `datasets/lerobot/weldpath_all_v3_5/meta/memory_targets.npz`。**Git 不同步 datasets 目录**，请把该文件随同一版数据复制到服务器的相同位置。E1、E3 使用各自数据集下的同名文件，不能跨版本复用。
+
+只有重新导出、裁剪或缺失标注时才需要重建。脚本拒绝覆盖已有文件，可用 `--output` 另存。v3.5 合并了 v3 和 v3.5 共 8 个原始来源，重建需保留导出清单列出的原始轨迹和双相机视频。
 
 ```zsh
-python scripts/build_memory_targets.py --dataset-root datasets/lerobot/weldpath_all_v3 --raw-root datasets
+python scripts/build_memory_targets.py --dataset-root datasets/lerobot/weldpath_all_v3_5 --raw-root datasets
 ```
 
-脚本按导出清单的 `idle_trim` 和 `video_storage` 复现每个回合的保留区间。当前配置在运动前后分别保留 2 帧和 4 帧静止画面，H.264 直通模式还会把起点回退到双相机共同关键帧。旧清单没有 `idle_trim` 时使用完整轨迹。
+脚本按导出清单的 `idle_trim` 和 `video_storage` 复现每个回合的保留区间。v3.5 清单在运动前后分别保留 0 帧和 4 帧静止画面，H.264 直通模式还会把起点回退到双相机共同关键帧。旧清单没有 `idle_trim` 时使用完整轨迹。
 
 原始命令 i 指向下一状态，因此脚本先将命令 i−1 的进度对齐到观测 i，再按导出区间截取并逐帧核对阶段和 TCP 位置。只有原始首帧补零。进度来自专家计划，实际回退或偏轨时可能与沿缝投影不同。
 
 | 数组 | 形状 | 语义 |
 | --- | --- | --- |
-| phase | [N] | 0 接近，1 对准，2 跟踪，3 退出。现有仿真只监督 0、2、3。 |
+| phase | [N] | 0 接近，1 避障预对准，2 跟踪（含入缝纠偏），3 退出。 |
 | progress | [N] | 有向参考弧长进度，范围 0 到 1。 |
 | completion | [N] | 跟踪结束后为 1，仿真以进入退出段为准。 |
+| recovery_window | [N] | 专家逐帧纠偏标记，供核验和分组统计，不输入模型。 |
 
-N 为 LeRobot 全局帧数。原三类 `phase_index.npz` 不变。真机数据需要独立生成同格式的标注，使用可靠的阶段信号和连续的沿缝投影。缺少对准正样本时不能将四类输出用于自动切换阶段。三个数组只用于监督，部署无需参考焊缝或进度标签。
+N 为 LeRobot 总帧数，原三类 `phase_index.npz` 保持不变。普通示范 522 条，含纠偏的示范 398 条。阶段与窗口以当前命令为准，只有进度使用上一条命令。训练仍从前三个数组读取监督，部署无需这些标签。
+
+- **避障预对准**共 237 条。只把 `pre_align` 横移窗口的 3,462 帧标为对准，其后的正常下探恢复为接近。
+- **入缝纠偏**共 161 条。`entry_recovery` 的 2,970 帧已沿焊缝前进，保留跟踪阶段和参考进度。纠偏结束不触发完成，进入退出段才标记完成。
 
 ## 2. E0–E5 单机双卡监督训练
 
-E0–E5 新训练默认使用 `policy.parameters.scale_context_embeddings: false`。送入 Qwen 的语义图像和文本向量不再额外乘以 √896，独立 DINO 几何分支和机器人状态保持原有尺度。无需追加命令行参数。旧检查点推理和续训沿用其保存的设置，比较历史输入时应确保各组缩放设置一致。
+E0–E5 新训练默认关闭短时运动输入（`use_state_history: false`）和额外语义缩放（`scale_context_embeddings: false`）。送入 Qwen 的语义图像和文本向量不再额外乘以 √896，独立 DINO 几何分支和机器人状态保持原有尺度。无需追加命令行参数。旧检查点推理和续训沿用其保存的设置，比较历史输入时应确保各组缩放设置一致。
 
 ### E0 状态历史对照
 
@@ -80,18 +86,19 @@ CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
   --training.resume=false --training.output_dir=outputs/train/ms_vla_e0_history_dropout
 ```
 
-训练入口只覆盖指定的历史参数。恢复同一组训练时指定对应的 `--training.output_dir` 和 `--training.resume=true`，去掉两个历史参数，由检查点恢复。若要训练完整历史对照，使用第二条命令并将概率改为 0、输出目录改为新的空目录。E1–E5 仍保留原来的完整历史。比较记忆、路由或局部视觉的单独收益时，应与历史设置一致的 E0 比较。
+训练入口只覆盖指定的历史参数。恢复同一组训练时指定对应的 `--training.output_dir` 和 `--training.resume=true`，去掉两个历史参数，由检查点恢复。若要训练完整历史对照，使用第二条命令并将概率改为 0、输出目录改为新的空目录。比较 E1–E5 与 E0 时，使用同样关闭短时运动输入和额外缩放的 E0 权重。
 
 ### 直接训练当前 E5
 
-在服务器仓库根目录执行。E5 从 Prismatic 和视觉预训练权重初始化，不需要先训练 E0–E4。先核对数据和合并后的配置，确认 `merge_global_only` 和 `vision_lora_per_view` 已开启，`wrist_roi_size=336`、`control_query_dim=512`。
+在服务器仓库根目录执行。E5 从 Prismatic 和视觉预训练权重初始化，不需要先训练 E0–E4。预览应显示 920 个回合、425,050 帧，`steps` 和 `scheduler_decay_steps` 均为 150190，输出目录为 `outputs/train/ms_vla_e5_v3_5`。先核对训练预览，确认 `use_state_history` 和 `scale_context_embeddings` 都为 `false`，`use_task_memory`、`use_view_router`、`merge_global_only` 和 `vision_lora_per_view` 已开启，`wrist_roi_size=336`、`control_query_dim=512`。
 
 ```zsh
 micromamba activate welding_vla
+sha256sum datasets/lerobot/weldpath_all_v3_5/meta/memory_targets.npz
 python scripts/train_policy.py --config_path=configs/ms_vla_e5.yaml --dry_run=true
 ```
 
-**新版 E5 需要重新训练。** 新旧版本的 LoRA 键名、局部网格与查询形状不同。若服务器已有旧的 `outputs/train/ms_vla_e5`，请先将其另行归档，保留旧权重与日志。以下命令使用 GPU 0、1 各一个进程，输出路径保持不变。
+本次生成的监督文件 SHA256 为 `6861a7417190e2bb62b1a583365b0069c2c7ba1a9236fb3efece6c868fc6f689`。核对无误后用两张 A100 从头训练，旧 v3 输出保留。
 
 ```zsh
 CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
@@ -100,13 +107,15 @@ CUDA_VISIBLE_DEVICES=0,1 accelerate launch \
   --training.resume=false
 ```
 
-训练 E1–E4 时，将命令中的 `ms_vla_e5.yaml` 换成对应配置。E7 仍从 `outputs/train/ms_vla_e5/checkpoints/last/pretrained_model` 读取新权重，需要重建回放特征并重新训练 Actor 和 Critic。
+训练 E1–E4 时，将命令中的 `ms_vla_e5.yaml` 换成对应配置。E7 对应的基座改从 `outputs/train/ms_vla_e5_v3_5/checkpoints/last/pretrained_model` 读取新权重，需要重建回放特征并重新训练 Actor 和 Critic。
 
-`training.batch_size` 按每卡计算。E0、E2、E4 每卡 16 帧，双卡每步共 32 帧。E1、E3、E5 每卡 1 条序列，双卡每步最多 32 个有效监督决策，预热和补帧不计入。默认训练 100,000 步，每 10,000 步保存到各自的 `outputs/train/ms_vla_e*/checkpoints/`。显存预算按 A100 配置，首次运行时检查两卡显存峰值和吞吐。
+**E5 默认训练 10 个完整 epoch。** v3.5 共 30,037 个决策窗口，双卡每卡 1 条，每轮最后一批补齐 1 条，每轮 15,019 步，共 150,190 步。学习率预热保持 1,000 步，余弦衰减持续到最后一步。训练日志中的 `epch` 按窗口数计算。更换数据、卡数或每卡批量后，按 `10 × ceil(窗口数 / 全局批量)` 同步调整总步数和衰减步数。
+
+`training.batch_size` 按每卡计算。E0、E2、E4 每卡 16 帧，双卡每步共 32 帧。E1、E3、E5 每卡 1 条序列，双卡每步最多 32 个有效监督决策，预热和补帧不计入。E0–E4 保持 100,000 步。各组每 10,000 步及训练结束时保存到各自的 `outputs/train/ms_vla_e*/checkpoints/`。
 
 ### 模块与训练细节
 
-- **记忆**使用 8 个 256 维查询，从全局和腕部 DINO 特征、语言、状态与实测运动中读取信息。每个决策只更新一次。池化状态注入动作专家，并预测阶段、进度和完成概率。默认在流匹配损失上分别加权 0.1、0.1、0.05。
+- **记忆**使用 8 个 256 维查询，从全局和腕部 DINO 特征、语言和当前状态中读取信息。关闭短时运动只会屏蔽第 5 路运动特征，跨决策的任务记忆照常更新。每个决策只更新一次。池化状态注入动作专家，并预测阶段、进度和完成概率。默认在流匹配损失上分别加权 0.1、0.1、0.05。
 - **序列**按每 8 帧一次的决策间隔切窗，枚举全部起始偏移。LeRobot 按窗口打乱和分片，单个窗口不会跨回合。带记忆时 batch_size 计序列数，默认每卡 1 条。前 16 步在无梯度模式恢复状态，随后 16 步做截断反传。越界补帧不更新状态，不计损失。不能与逐帧阶段重采样同时启用。
 - **长回合**默认 16 步预热覆盖 6.4 秒，窗口间不共享可变缓存。若需要复原完整历史，把 `memory_burn_in` 设为 `null`，将从该偏移的回合起点分块重建，增加解码和视觉计算开销。
 - **路由**在每层几何交叉注意力中分别对全局和腕部做 softmax。动作隐状态、语言和任务状态决定每个动作位置的权重。缺失视角被屏蔽。显式掩码下两路都无效时，几何融合输出为零。
@@ -152,15 +161,15 @@ wait
 
 ### 离线和开环验证
 
-以下以 E5 为例。评估其他阶段时，同步替换配置、权重和输出路径中的 `ms_vla_e5`，保持评估回合与 RTC 延迟一致。
+以下以 E5 v3.5 为例。评估其他阶段时，按实际使用的数据集、配置和检查点替换路径，保持评估回合与 RTC 延迟一致。
 
 ```zsh
-python scripts/evaluate_policy.py --config_path=configs/ms_vla_e5.yaml --policy.checkpoint=outputs/train/ms_vla_e5
-python scripts/open_loop_eval.py --config_path=configs/ms_vla_e5.yaml --checkpoint=outputs/train/ms_vla_e5 --episodes='[79]' --mode=sync --plot=false --output_dir=outputs/eval/ms_vla_e5
-python scripts/open_loop_eval.py --config_path=configs/ms_vla_e5.yaml --checkpoint=outputs/train/ms_vla_e5 --episodes='[79]' --mode=rtc --rtc_delay=1 --plot=false --output_dir=outputs/eval/ms_vla_e5
+python scripts/evaluate_policy.py --config_path=configs/ms_vla_e5.yaml --policy.checkpoint=outputs/train/ms_vla_e5_v3_5
+python scripts/open_loop_eval.py --config_path=configs/ms_vla_e5.yaml --checkpoint=outputs/train/ms_vla_e5_v3_5 --episodes='[79,80,82]' --mode=sync --plot=false --output_dir=outputs/eval/ms_vla_e5_v3_5
+python scripts/open_loop_eval.py --config_path=configs/ms_vla_e5.yaml --checkpoint=outputs/train/ms_vla_e5_v3_5 --episodes='[79,80,82]' --mode=rtc --rtc_delay=1 --plot=false --output_dir=outputs/eval/ms_vla_e5_v3_5
 ```
 
-示例回合 79 对应当前数据集的圆环。跨数据集比较时应确认回合与训练划分。离线抽帧评估先按回合恢复历史，只对目标帧计算流匹配损失与归一化动作 MAE。开环 NPZ 的 `phase_logits`、`progress`、`completion` 和 `view_weights` 随启用模块写出，第一维与 `chunk_starts` 对齐。视角权重取最后一次去噪的最后一层，末维顺序为全局、腕部。
+当前 v3.5 导出的管口示例中，回合 79 是普通示范，80 含预对准，82 含入缝纠偏。跨数据集比较时应确认回合与训练划分。离线抽帧评估先按回合恢复历史，只对目标帧计算流匹配损失与归一化动作 MAE。开环 NPZ 的 `phase_logits`、`progress`、`completion` 和 `view_weights` 随启用模块写出，第一维与 `chunk_starts` 对齐。视角权重取最后一次去噪的最后一层，末维顺序为全局、腕部。
 
 优先检查首尾阶段混淆、退出时机和换块跳变。同步与 RTC 在完全相同的实测观测序列上应给出相同的记忆进度。闭环精度和恢复能力需另在相同仿真场景比较完成率、CTE RMSE、CTE P95 与姿态误差。
 
@@ -190,7 +199,7 @@ python scripts/train_flexrlt_sim.py --config_path=configs/ms_vla_e7.yaml \
 
 - E0 无历史和 50% 历史屏蔽两组训练预览均读取 320 个回合、每卡 16 帧。对同一批两帧真实示范，分别读取 1 个和 3 个状态时刻，核对当前 13 维状态和全部 20 × 9 相对动作标签逐项一致。小模型验证了训练屏蔽、评测关闭、预热与监督共用窗口掩码。
 - 用原始 E0 100k 权重在同一个 `path_plate` 场景（种子 20260806）试跑 T3，偏置均为 5 mm / 3°。保留历史时第 31 步碰撞，清空时第 214 步碰撞。两次均未成功。该检查仅验证评测链路，新 E0 仍需独立训练和完整场景评测。
-- 裁剪后的 320 个回合均通过 TCP 和阶段对齐检查，进度从 0 单调非递减至 1。接近 65,151 帧、跟踪 77,321 帧、退出 11,189 帧，完成标签与退出阶段一致。
-- 新 E5 训练预览读到 320 个训练回合、0 个自动留出回合，每卡 1 条序列。工作站关闭外部预训练加载，按实际网络尺寸构建，PEFT 包装前共 1,281,465,152 个参数。包装后验证 32 个视觉 LoRA 投影，CPU BF16 下用一帧仿真数据和两次去噪得到有限的 20 × 9 动作、512 维特征、8 × 256 记忆及 20 × 2 视角权重。
+- 旧 v3 裁剪后的 320 个回合均通过 TCP 和阶段对齐检查，进度从 0 单调非递减至 1。接近 65,151 帧、跟踪 77,321 帧、退出 11,189 帧，完成标签与退出阶段一致。
+- E5 v3.5 共 30,037 个决策窗口。920 个回合均核对了 TCP、阶段、纠偏标记、进度和完成标签。进度均从 0 单调非递减至 1。接近 182,959 帧、对准 3,462 帧、跟踪 206,143 帧、退出 32,486 帧。已分别用两类纠偏的真实窗口验证完整预训练模型与 PEFT 的 BF16 前向，损失和各项输出均为有限值。
 - 缩小模型测试覆盖原图裁剪、视角梯度隔离、PEFT 保存与合并重载，以及记忆、路由和缓存。工作站以 CPU 和 Gloo 运行双进程 BF16 测试，完成两次优化更新并检查两份模型的 LoRA 参数校验值。因本机 oneDNN 不支持该反向路径，仅在测试进程中关闭了 oneDNN。
 - 完整预训练权重下的收敛、GPU 显存和延迟、跨任务效果与真机表现尚未验证。没有连接机械臂。

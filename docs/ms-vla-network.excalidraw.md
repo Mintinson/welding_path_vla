@@ -28,9 +28,9 @@ E5  非对称视觉编码 ^vm000006
 
 Qwen 分词  ·  最多 160 ^vm000030
 
-当前状态 + 短时运动 ^vm000038
+当前机器人状态 ^vm000038
 
-13 维 + 34 维  ·  最近 0.4 s ^vm000039
+13 维  ·  关节角与 TCP 位姿 ^vm000039
 
 腕部原图 ROI  ·  336 × 336 ^vm000047
 
@@ -58,15 +58,15 @@ Prismatic 投影前分路处理 ^vm000081
 
 腕部保留 256 ^vm000085
 
-320 个视觉 token + 文本 + 状态 + 运动 ^vm000086
+320 个视觉 token + 文本 + 当前状态 ^vm000086
 
 Qwen2.5-0.5B 上下文流 ^vm000089
 
 前 16 层  ·  宽度 896  ·  冻结 ^vm000090
 
-五类观测摘要 ^vm000092
+四类观测摘要 ^vm000092
 
-双路 DINO、语言、状态、运动 ^vm000093
+双路 DINO、语言、当前状态 ^vm000093
 
 M ^vm000096
 
@@ -122,7 +122,7 @@ CA   交叉注意力 ^vm000132
 
 独立任务条件 ^vm000136
 
-文本、状态和运动 ^vm000137
+文本与当前状态 ^vm000137
 
 局部几何 ^vm000138
 
@@ -1706,8 +1706,8 @@ V ^vm000270
       "updated": 1,
       "link": null,
       "locked": false,
-      "text": "当前状态 + 短时运动",
-      "originalText": "当前状态 + 短时运动",
+      "text": "当前机器人状态",
+      "originalText": "当前机器人状态",
       "fontSize": 27,
       "fontFamily": 2,
       "textAlign": "left",
@@ -1744,8 +1744,8 @@ V ^vm000270
       "updated": 1,
       "link": null,
       "locked": false,
-      "text": "13 维 + 34 维  ·  最近 0.4 s",
-      "originalText": "13 维 + 34 维  ·  最近 0.4 s",
+      "text": "13 维  ·  关节角与 TCP 位姿",
+      "originalText": "13 维  ·  关节角与 TCP 位姿",
       "fontSize": 21,
       "fontFamily": 2,
       "textAlign": "left",
@@ -3445,8 +3445,8 @@ V ^vm000270
       "updated": 1,
       "link": null,
       "locked": false,
-      "text": "320 个视觉 token + 文本 + 状态 + 运动",
-      "originalText": "320 个视觉 token + 文本 + 状态 + 运动",
+      "text": "320 个视觉 token + 文本 + 当前状态",
+      "originalText": "320 个视觉 token + 文本 + 当前状态",
       "fontSize": 22,
       "fontFamily": 2,
       "textAlign": "center",
@@ -3685,8 +3685,8 @@ V ^vm000270
       "updated": 1,
       "link": null,
       "locked": false,
-      "text": "五类观测摘要",
-      "originalText": "五类观测摘要",
+      "text": "四类观测摘要",
+      "originalText": "四类观测摘要",
       "fontSize": 28,
       "fontFamily": 2,
       "textAlign": "center",
@@ -3723,8 +3723,8 @@ V ^vm000270
       "updated": 1,
       "link": null,
       "locked": false,
-      "text": "双路 DINO、语言、状态、运动",
-      "originalText": "双路 DINO、语言、状态、运动",
+      "text": "双路 DINO、语言、当前状态",
+      "originalText": "双路 DINO、语言、当前状态",
       "fontSize": 22,
       "fontFamily": 2,
       "textAlign": "center",
@@ -5402,8 +5402,8 @@ V ^vm000270
       "updated": 1,
       "link": null,
       "locked": false,
-      "text": "文本、状态和运动",
-      "originalText": "文本、状态和运动",
+      "text": "文本与当前状态",
+      "originalText": "文本与当前状态",
       "fontSize": 21,
       "fontFamily": 2,
       "textAlign": "center",

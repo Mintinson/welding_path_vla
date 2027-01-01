@@ -169,10 +169,10 @@
         <mxCell id="m000037" value="" style="ellipse;fillColor=#FFFFFF;strokeColor=#2B5FC1;strokeWidth=3;" vertex="1" parent="m000023" connectable="0">
           <mxGeometry x="432" y="39" width="12" height="12" as="geometry" />
         </mxCell>
-        <mxCell id="m000038" value="当前状态 + 短时运动" style="text;html=0;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=27;fontColor=#122C45;fontStyle=1;" vertex="1" parent="m000023" connectable="0">
+        <mxCell id="m000038" value="当前机器人状态" style="text;html=0;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=27;fontColor=#122C45;fontStyle=1;" vertex="1" parent="m000023" connectable="0">
           <mxGeometry x="470" y="24.0" width="244" height="36" as="geometry" />
         </mxCell>
-        <mxCell id="m000039" value="13 维 + 34 维  ·  最近 0.4 s" style="text;html=0;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=21;fontColor=#2B5FC1;fontStyle=1;" vertex="1" parent="m000023" connectable="0">
+        <mxCell id="m000039" value="13 维  ·  关节角与 TCP 位姿" style="text;html=0;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=21;fontColor=#2B5FC1;fontStyle=1;" vertex="1" parent="m000023" connectable="0">
           <mxGeometry x="470" y="75.0" width="257" height="28" as="geometry" />
         </mxCell>
         <mxCell id="m000040" value="" style="rounded=1;absoluteArcSize=1;arcSize=36;recursiveResize=1;fillColor=#E3F6F1;strokeColor=#A4DCD2;strokeWidth=2;" vertex="1" parent="1" connectable="1">
@@ -344,7 +344,7 @@
         <mxCell id="m000085" value="腕部保留 256" style="text;html=0;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=21;fontColor=#007D79;fontStyle=1;" vertex="1" parent="m000077" connectable="0">
           <mxGeometry x="298.0" y="84.0" width="126" height="28" as="geometry" />
         </mxCell>
-        <mxCell id="m000086" value="320 个视觉 token + 文本 + 状态 + 运动" style="text;html=0;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=22;fontColor=#435B71;fontStyle=0;" vertex="1" parent="m000077" connectable="0">
+        <mxCell id="m000086" value="320 个视觉 token + 文本 + 当前状态" style="text;html=0;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=22;fontColor=#435B71;fontStyle=0;" vertex="1" parent="m000077" connectable="0">
           <mxGeometry x="70.5" y="137.5" width="369" height="29" as="geometry" />
         </mxCell>
         <mxCell id="m000087" value="" style="noEdgeStyle=1;edgeStyle=none;rounded=0;startArrow=none;endArrow=block;endFill=1;endSize=4;fillColor=none;strokeColor=#2B5FC1;strokeWidth=3;" edge="1" parent="m000077">
@@ -365,10 +365,10 @@
         <mxCell id="m000091" value="" style="rounded=1;absoluteArcSize=1;arcSize=36;recursiveResize=1;fillColor=#F3EEFD;strokeColor=#CDB9F0;strokeWidth=2;" vertex="1" parent="1" connectable="1">
           <mxGeometry x="1110" y="356" width="450" height="112" as="geometry" />
         </mxCell>
-        <mxCell id="m000092" value="五类观测摘要" style="text;html=0;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=28;fontColor=#7045B2;fontStyle=1;" vertex="1" parent="m000091" connectable="0">
+        <mxCell id="m000092" value="四类观测摘要" style="text;html=0;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=28;fontColor=#7045B2;fontStyle=1;" vertex="1" parent="m000091" connectable="0">
           <mxGeometry x="141.0" y="14.5" width="168" height="37" as="geometry" />
         </mxCell>
-        <mxCell id="m000093" value="双路 DINO、语言、状态、运动" style="text;html=0;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=22;fontColor=#435B71;fontStyle=0;" vertex="1" parent="m000091" connectable="0">
+        <mxCell id="m000093" value="双路 DINO、语言、当前状态" style="text;html=0;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=22;fontColor=#435B71;fontStyle=0;" vertex="1" parent="m000091" connectable="0">
           <mxGeometry x="74.5" y="59.5" width="301" height="29" as="geometry" />
         </mxCell>
         <mxCell id="m000094" value="" style="rounded=1;absoluteArcSize=1;arcSize=36;recursiveResize=1;fillColor=#FFFFFF;strokeColor=#CDB9F0;strokeWidth=2;" vertex="1" parent="1" connectable="1">
@@ -500,7 +500,7 @@
         <mxCell id="m000136" value="独立任务条件" style="text;html=0;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=25;fontColor=#2B5FC1;fontStyle=1;" vertex="1" parent="m000130" connectable="0">
           <mxGeometry x="766.0" y="19.5" width="150" height="33" as="geometry" />
         </mxCell>
-        <mxCell id="m000137" value="文本、状态和运动" style="text;html=0;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=21;fontColor=#435B71;fontStyle=0;" vertex="1" parent="m000130" connectable="0">
+        <mxCell id="m000137" value="文本与当前状态" style="text;html=0;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=21;fontColor=#435B71;fontStyle=0;" vertex="1" parent="m000130" connectable="0">
           <mxGeometry x="757.0" y="66.0" width="168" height="28" as="geometry" />
         </mxCell>
         <mxCell id="m000138" value="局部几何" style="text;html=0;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;spacing=0;whiteSpace=nowrap;overflow=visible;resizable=1;fontFamily=Noto Sans CJK SC;fontSize=25;fontColor=#007D79;fontStyle=1;" vertex="1" parent="m000130" connectable="0">

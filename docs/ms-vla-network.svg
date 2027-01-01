@@ -49,8 +49,8 @@
     <ellipse cx="1148.0" cy="211.0" rx="6.0" ry="6.0" stroke="#2B5FC1" stroke-width="3" fill="#FFFFFF" />
     <ellipse cx="1130.0" cy="195.0" rx="6.0" ry="6.0" stroke="#2B5FC1" stroke-width="3" fill="#FFFFFF" />
     <ellipse cx="1168.0" cy="195.0" rx="6.0" ry="6.0" stroke="#2B5FC1" stroke-width="3" fill="#FFFFFF" />
-    <text x="1200" y="201.85" text-anchor="start" font-size="27" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">当前状态 + 短时运动</text>
-    <text x="1200" y="246.66" text-anchor="start" font-size="21" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">13 维 + 34 维  ·  最近 0.4 s</text>
+    <text x="1200" y="201.85" text-anchor="start" font-size="27" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#122C45">当前机器人状态</text>
+    <text x="1200" y="246.66" text-anchor="start" font-size="21" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">13 维  ·  关节角与 TCP 位姿</text>
   </g>
   <g data-module="wrist">
     <rect x="1582" y="150" width="594" height="136" rx="18" stroke="#A4DCD2" stroke-width="2" fill="#E3F6F1" />
@@ -103,7 +103,7 @@
     <text x="677.0" y="461.67" text-anchor="middle" font-size="21" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">全局 256 → 64</text>
     <rect x="789" y="437" width="244" height="36" rx="9" stroke="none" stroke-width="0" fill="#E3F6F1" />
     <text x="911.0" y="461.67" text-anchor="middle" font-size="21" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">腕部保留 256</text>
-    <text x="805" y="516.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">320 个视觉 token + 文本 + 状态 + 运动</text>
+    <text x="805" y="516.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">320 个视觉 token + 文本 + 当前状态</text>
     <polyline points="805,535 805.0,553.32" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="none" stroke="#2B5FC1" stroke-width="3" fill="none" />
     <polygon points="811.0,548.0 805,562 799.0,548.0" fill="#2B5FC1" />
     <rect x="577" y="570" width="456" height="84" rx="10" stroke="none" stroke-width="0" fill="#EBF3FF" />
@@ -112,8 +112,8 @@
   </g>
   <g data-module="summary">
     <rect x="1110" y="356" width="450" height="112" rx="18" stroke="#CDB9F0" stroke-width="2" fill="#F3EEFD" />
-    <text x="1335" y="399.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#7045B2">五类观测摘要</text>
-    <text x="1335" y="438.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">双路 DINO、语言、状态、运动</text>
+    <text x="1335" y="399.22" text-anchor="middle" font-size="28" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#7045B2">四类观测摘要</text>
+    <text x="1335" y="438.03" text-anchor="middle" font-size="22" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">双路 DINO、语言、当前状态</text>
   </g>
   <g data-module="memory">
     <rect x="1110" y="520" width="450" height="154" rx="18" stroke="#CDB9F0" stroke-width="2" fill="#FFFFFF" />
@@ -173,7 +173,7 @@
     <text x="568" y="1065.12" text-anchor="middle" font-size="25" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">加权几何</text>
     <text x="568" y="1107.66" text-anchor="middle" font-size="21" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">全局与腕部按权重融合</text>
     <text x="944" y="1065.12" text-anchor="middle" font-size="25" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#2B5FC1">独立任务条件</text>
-    <text x="944" y="1107.66" text-anchor="middle" font-size="21" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">文本、状态和运动</text>
+    <text x="944" y="1107.66" text-anchor="middle" font-size="21" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">文本与当前状态</text>
     <text x="1327" y="1065.12" text-anchor="middle" font-size="25" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#007D79">局部几何</text>
     <text x="1327" y="1107.66" text-anchor="middle" font-size="21" font-weight="400" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#435B71">门控读取 576 个局部块</text>
     <text x="748" y="1089.41" text-anchor="middle" font-size="34" font-weight="700" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#62788D">+</text>
