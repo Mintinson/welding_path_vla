@@ -1,9 +1,15 @@
 includes:
   - ms_vla_e3.yaml
 training:
-  output_dir: outputs/train/ms_vla_e5
+  # 仅 E5 使用含避障预对准和入缝纠偏的四任务 v3.5 数据。
+  dataset_repo_id: huayan/weldpath_all_v3_5
+  dataset_root: datasets/lerobot/weldpath_all_v3_5
+  output_dir: outputs/train/ms_vla_e5_v3_5
+  # 双卡各 1 条序列，30,037 个窗口按每轮 15,019 步补齐，共训练 10 轮。
+  steps: 150190
 policy:
   parameters:
+    scheduler_decay_steps: 150190
     # 只合并全局语义网格，腕部全图及两路几何保留原始 16×16 网格。
     token_merge_factor: 2
     merge_global_only: true

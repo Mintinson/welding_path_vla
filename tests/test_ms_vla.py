@@ -251,6 +251,11 @@ def test_flexrlt_profiles():
         cfg = FlexRLTConfig.from_yaml(f"configs/ms_vla_e{stage}.yaml")
         assert cfg.feature_mode == mode
         assert cfg.chunk_len == AppConfig.load(cfg.app_config).policy.action_steps
+    training = AppConfig.load("configs/ms_vla_e5.yaml").training
+    assert training.dataset_root == "datasets/lerobot/weldpath_all_v3_5"
+    assert training.dataset_repo_id == "huayan/weldpath_all_v3_5"
+    e7 = FlexRLTConfig.from_yaml("configs/ms_vla_e7.yaml")
+    assert str(e7.base_checkpoint) == f"{training.output_dir}/checkpoints/last/pretrained_model"
 
 
 def test_exact_replay_and_truncated_gradient(monkeypatch):
