@@ -781,6 +781,41 @@ def test_memory_targets_follow_exported_frames(
         np.testing.assert_array_equal(targets["phase"], phase)
         np.testing.assert_allclose(targets["progress"], np.arange(start, end) / 26)
         np.testing.assert_array_equal(targets["completion"], phase == 3)
+        assert not targets["recovery_window"].any()
+
+
+def test_memory_targets_keep_recovery_windows(tmp_path: Path) -> None:
+    """预对准和入缝纠偏都按当前帧裁剪；只有前者改变阶段，进度仍取上一条命令。"""
+    source, output = tmp_path / "raw", tmp_path / "lerobot"
+    for index, mode in enumerate(("pre_align", "entry_recovery")):
+        folder = write_dwell_episode(source, index, 11, 6, 9, h264_gop2=True)
+        metadata = folder / "metadata.json"
+        data = json.loads(metadata.read_text())
+        data.update(recovery=True, recovery_mode=mode)
+        metadata.write_text(json.dumps(data))
+        path = folder / "trajectory.npz"
+        with np.load(path) as trajectory:
+            arrays = dict(trajectory)
+        window = np.zeros(26, dtype=bool)
+        window[9:11] = index == 0
+        window[11:13] = index == 1
+        np.savez_compressed(path, **arrays, recovery_window=window)
+
+    options = LeRobotExportConfig(
+        video_passthrough=True, trim_leading_idle_frames=2, trim_trailing_idle_frames=3
+    )
+    export_lerobot(source, output, "test/recovery", options, action_horizon=4, show_progress=False)
+    subprocess.run(
+        [sys.executable, "scripts/build_memory_targets.py", "--dataset-root", str(output)],
+        check=True,
+    )
+    # 共同关键帧回退后每回合保留原始 [8, 20)，两段标记都不能因进度错位而后移。
+    expected = np.array([0, 1, 1] + [2] * 6 + [3] * 3 + [0] * 3 + [2] * 6 + [3] * 3)
+    with np.load(output / "meta/memory_targets.npz") as targets:
+        np.testing.assert_array_equal(targets["phase"], expected)
+        np.testing.assert_array_equal(np.flatnonzero(targets["recovery_window"]), [1, 2, 15, 16])
+        np.testing.assert_allclose(targets["progress"], np.tile(np.arange(8, 20) / 26, 2))
+        np.testing.assert_array_equal(targets["completion"], expected == 3)
 
 
 def test_export_trims_leading_and_trailing_idle_frames_with_passthrough(tmp_path: Path) -> None:

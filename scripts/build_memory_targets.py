@@ -12,7 +12,12 @@ from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
 
 from welding_path_vla.core.config import LeRobotExportConfig
 from welding_path_vla.dataset.export_lerobot import MANIFEST_PATH, episode_export_data
-from welding_path_vla.dataset.phase_index import load_phase_index, phase_index_path, phase_values
+from welding_path_vla.dataset.phase_index import (
+    PHASE_CODES,
+    load_phase_index,
+    phase_index_path,
+    phase_values,
+)
 from welding_path_vla.dataset.raw_schema import EpisodeReader
 
 
@@ -30,6 +35,21 @@ def trim_options(manifest: dict) -> LeRobotExportConfig | None:
     )
 
 
+def recovery_window(raw: EpisodeReader, phases: np.ndarray) -> np.ndarray:
+    """校验专家逐帧纠偏标记。旧版普通示范允许缺少窗口和模式。"""
+    mode = raw.metadata.get("recovery_mode", "none")
+    window = raw.trajectory.get("recovery_window", np.zeros_like(phases, dtype=bool))
+    if window.shape != phases.shape or window.dtype != np.bool_:
+        raise ValueError(f"Invalid recovery_window: {raw.path}")
+    active = bool(window.any())
+    if raw.metadata.get("recovery", False) != active or (mode != "none") != active:
+        raise ValueError(f"Inconsistent recovery flag: {raw.path}")
+    expected = {"pre_align": PHASE_CODES["approach"], "entry_recovery": PHASE_CODES["track"]}
+    if active and (mode not in expected or np.any(phases[window] != expected[mode])):
+        raise ValueError(f"Inconsistent recovery mode {mode}: {raw.path}")
+    return window
+
+
 def build_targets(root: Path, raw_root: Path, output: Path) -> None:
     """按指令和导出顺序查找原轨迹，用实测 TCP 逐帧验证全局索引。
 
@@ -43,9 +63,12 @@ def build_targets(root: Path, raw_root: Path, output: Path) -> None:
     for episode in meta.episodes:
         rows[episode["tasks"][0]].append(episode)
     table = pq.read_table(root / "data", columns=["index", "observation.state"]).sort_by("index")
-    positions = np.asarray(table["observation.state"].to_pylist())[:, 6:9]
+    if not np.array_equal(table["index"].to_numpy(), np.arange(meta.total_frames)):
+        raise ValueError("Missing or duplicate LeRobot frame indices")
+    positions = np.stack(table["observation.state"].to_numpy())[:, 6:9]
     phases = load_phase_index(phase_index_path(root))
     progress = np.full(meta.total_frames, np.nan, np.float32)
+    recovery = np.zeros(meta.total_frames, dtype=bool)
     for source, names in manifest["sources"].items():
         for name in names:
             folder = raw_root / source.split("|")[0] / "episodes" / name
@@ -61,15 +84,23 @@ def build_targets(root: Path, raw_root: Path, output: Path) -> None:
                     positions[start:end], trajectory["tcp_position"][frames], atol=1e-6, rtol=0
                 ):
                     raise ValueError(f"Episode alignment mismatch: {folder}")
+                # 窗口和阶段都描述本次决策，只有观测进度需要取上一条命令。
+                recovery[start:end] = recovery_window(raw, raw_phase)[frames]
                 # 先对齐原始命令与观测，再裁剪，保留导出首帧对应的上一条命令。
                 progress[start:end] = np.r_[0, trajectory["seam_progress"][:-1]][frames]
     if len(phases) != meta.total_frames or not np.all((progress >= 0) & (progress <= 1)):
         raise ValueError("Invalid or incomplete memory targets")
-    # 0 接近、1 对准、2 跟踪、3 退出。仿真未显式标注对准，保留该类别供人工标注。
+    # 仅起焊前横移对准使用类别 1。入缝纠偏已沿缝前进，仍监督为跟踪。
     phase = np.array([0, 2, 3], np.int64)[phases]
+    phase[recovery & (phases == PHASE_CODES["approach"])] = 1
     output.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(output, phase=phase, progress=progress, completion=phase == 3)
-    print(f"Wrote {output} ({meta.total_episodes} episodes, {len(phase)} frames)")
+    np.savez_compressed(
+        output, phase=phase, progress=progress, completion=phase == 3, recovery_window=recovery
+    )
+    print(
+        f"Wrote {output} ({meta.total_episodes} episodes, {len(phase)} frames, "
+        f"{(phase == 1).sum()} pre-align, {(recovery & (phase == 2)).sum()} entry recovery)"
+    )
 
 
 if __name__ == "__main__":
